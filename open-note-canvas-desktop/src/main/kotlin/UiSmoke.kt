@@ -1,0 +1,321 @@
+import AppController
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.ImageComposeScene
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.PointerButton
+import androidx.compose.ui.input.pointer.PointerButtons
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.unit.Density
+import com.opennote.canvas.core.ObjectKind
+import com.opennote.canvas.core.RectI
+import com.opennote.canvas.core.Revision
+import com.opennote.canvas.core.CanvasObject
+import com.opennote.canvas.core.newId
+import com.opennote.canvas.core.toJson
+import data.ShapePayload
+import data.StickyPayload
+import data.StrokePayload
+import data.StrokePoint
+import data.ListPayload
+import data.PayloadCodec
+import data.TableCell
+import data.TextPayload
+import data.defaultTablePayload
+import data.listRect
+import data.strokeBounds
+import data.tableRect
+import kotlinx.coroutines.runBlocking
+import org.jetbrains.skia.EncodedImageFormat
+import ui.EditorScreen
+import ui.EditorTool
+import ui.OpenNoteApp
+import ui.OpenNoteTheme
+import ui.PairScreen
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.TimeUnit
+
+private fun pumpEdt(millis: Long = 120) {
+    runCatching { javax.swing.SwingUtilities.invokeAndWait { Thread.sleep(millis) } }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+private fun renderScene(
+    name: String,
+    width: Int,
+    height: Int,
+    outDir: File,
+    frames: Int = 5,
+    content: @Composable () -> Unit,
+): Pair<Int, ImageComposeScene> {
+    val scene = ImageComposeScene(width = width, height = height, density = Density(1f)) {
+        OpenNoteTheme {
+            Surface(modifier = Modifier.fillMaxSize()) {
+                content()
+            }
+        }
+    }
+    var lastSize = 0
+    var image: org.jetbrains.skia.Image? = null
+    for (i in 0 until frames) {
+        image?.close()
+        image = scene.render(i * 32_000_000L)
+        pumpEdt(160)
+    }
+    val img = image ?: error("scene produced no frame")
+    val data = img.encodeToData(EncodedImageFormat.PNG) ?: error("PNG encode failed for $name")
+    val bytes = data.bytes
+    outDir.mkdirs()
+    File(outDir, "$name.png").writeBytes(bytes)
+    lastSize = bytes.size
+    img.close()
+    return lastSize to scene
+}
+
+/**
+ * Offscreen UI smoke test (`--smoke-ui`): renders Pair, Library and Editor composables with
+ * Compose's ImageComposeScene to PNG files (no window/display needed) and simulates a pen drag
+ * with synthetic pointer events to verify that drawing persists a stroke object.
+ */
+fun runUiSmoke(args: Array<String>): Int {
+    var failures = 0
+    var passed = 0
+    fun pass(name: String, detail: String) {
+        passed++
+        println("PASS ui.$name — $detail")
+    }
+    fun fail(name: String, detail: String) {
+        failures++
+        println("FAIL ui.$name — $detail")
+    }
+
+    val tempRoot = Files.createTempDirectory("onc-desktop-uismoke").toFile()
+    val outDir = File(System.getProperty("user.dir"), "build/ui-smoke")
+    val port = 5056
+    val server = TestServer(tempRoot, port)
+    var controller: AppController? = null
+    var scene: ImageComposeScene? = null
+    try {
+        // 1) Pair screen (unpaired)
+        val ctl0 = AppController(AppPaths(File(tempRoot, "home-unpaired").apply { mkdirs() }))
+        val (pairSize, pairScene) = renderScene("01-pair", 1280, 800, outDir) { PairScreen(ctl0) }
+        pairScene.close()
+        ctl0.close()
+        if (pairSize > 5000) pass("pair.screen", "rendered 1280x800 PNG (${pairSize} bytes) -> ${File(outDir, "01-pair.png").absolutePath}")
+        else fail("pair.screen", "PNG too small ($pairSize bytes)")
+
+        // 2) Start private server, pair, seed a notebook/section/page with objects
+        val admin = run {
+            server.start(resolveServerDir(), File(tempRoot, "server-data").apply { mkdirs() })
+            adminToken(server.baseUrl)
+        }
+        val home = File(tempRoot, "home-ui").apply { mkdirs() }
+        val ctl = AppController(AppPaths(home))
+        controller = ctl
+        val err = runBlocking { ctl.pair(server.baseUrl, pairCode(server.baseUrl, admin), "Desktop UI Smoke") }
+        if (err != null) fail("ui.pair", "pair failed: $err")
+        var tableId = ""
+        var tableStartRect = RectI()
+        var listId = ""
+        runBlocking {
+            ctl.createNotebook("UI Smoke Notebook")
+            val nb = ctl.tree.first()
+            ctl.createSection(nb.id, "Section A")
+            val sec = ctl.findNotebook(nb.id)!!.sections.first()
+            ctl.createPage(nb.id, sec.id, "Smoke Page")
+            val pg = ctl.findNotebook(nb.id)!!.sections.first().pages.first()
+            val pts = listOf(StrokePoint(80.0, 120.0, 1.0, 0, 0.0), StrokePoint(160.0, 90.0, 1.0, 12, 0.0), StrokePoint(260.0, 170.0, 1.0, 30, 0.0), StrokePoint(360.0, 140.0, 1.0, 48, 0.0))
+            ctl.saveObjectNow(nb.id, pg.id, CanvasObject(id = newId(), kind = ObjectKind.STROKE, layerId = "ink", z = "1", rect = strokeBounds(pts, 4.0), payloadJson = StrokePayload(color = "#FF2563EB", width = 4.0, points = pts).toJson(), revision = Revision()))
+            ctl.saveObjectNow(nb.id, pg.id, CanvasObject(id = newId(), kind = ObjectKind.TEXT, layerId = "ink", z = "2", rect = RectI(420, 100, 300, 140), payloadJson = TextPayload(text = "Hello from Compose Canvas", color = "#FF111827", fontSize = 24.0).toJson(), revision = Revision()))
+            ctl.saveObjectNow(nb.id, pg.id, CanvasObject(id = newId(), kind = ObjectKind.STICKY, layerId = "ink", z = "3", rect = RectI(120, 300, 230, 160), payloadJson = StickyPayload(text = "Sticky note\non the canvas").toJson(), revision = Revision()))
+            ctl.saveObjectNow(nb.id, pg.id, CanvasObject(id = newId(), kind = ObjectKind.SHAPE, layerId = "ink", z = "4", rect = RectI(420, 300, 240, 150), payloadJson = ShapePayload(shape = "ellipse", stroke = "#FFDC2626", fill = "#FFDBEAFE", strokeWidth = 3.0).toJson(), revision = Revision()))
+            val tablePayload = defaultTablePayload().copy(
+                cells = listOf(
+                    TableCell(r = 0, c = 0, text = "Name"),
+                    TableCell(r = 0, c = 1, text = "Qty"),
+                    TableCell(r = 0, c = 2, text = "Price"),
+                    TableCell(r = 0, c = 3, text = "Total"),
+                    TableCell(r = 1, c = 0, text = "Apples"),
+                    TableCell(r = 1, c = 1, text = "3"),
+                    TableCell(r = 1, c = 2, text = "1.50"),
+                    TableCell(r = 1, c = 3, text = "4.50"),
+                    TableCell(r = 2, c = 0, text = "Pears"),
+                    TableCell(r = 2, c = 1, text = "2"),
+                    TableCell(r = 2, c = 2, text = "2.00"),
+                    TableCell(r = 2, c = 3, text = "4.00"),
+                ),
+            )
+            val tableObj = CanvasObject(
+                id = newId(),
+                kind = ObjectKind.TABLE,
+                layerId = "table",
+                z = "5",
+                rect = tableRect(60.0, 480.0, tablePayload),
+                payloadJson = tablePayload.toJson(),
+                revision = Revision(),
+            )
+            ctl.saveObjectNow(nb.id, pg.id, tableObj)
+            tableId = tableObj.id
+            tableStartRect = tableObj.rect ?: RectI()
+            val listPayload = ListPayload(
+                listStyle = "numbered",
+                items = listOf("First item", "Second item", "Third item"),
+                color = "#FF111827",
+                fontSize = 20.0,
+                itemSpacing = 6.0,
+            )
+            val listObj = CanvasObject(
+                id = newId(),
+                kind = ObjectKind.TEXT,
+                layerId = "ink",
+                z = "6",
+                rect = listRect(600.0, 500.0),
+                payloadJson = listPayload.toJson(),
+                revision = Revision(),
+            )
+            ctl.saveObjectNow(nb.id, pg.id, listObj)
+            listId = listObj.id
+        }
+        val nb = ctl.tree.first()
+        val page = nb.sections.first().pages.first()
+
+        // 3) Library screen
+        val (libSize, libScene) = renderScene("02-library", 1440, 900, outDir) { OpenNoteApp(ctl) }
+        libScene.close()
+        if (libSize > 5000) pass("library.screen", "rendered 1440x900 PNG (${libSize} bytes) -> ${File(outDir, "02-library.png").absolutePath}")
+        else fail("library.screen", "PNG too small ($libSize bytes)")
+
+        // 4) Editor screen + synthetic pen drag
+        val before = ctl.findPage(nb.id, page.id)?.objects?.count { it.kind == ObjectKind.STROKE } ?: 0
+        val (edSize, edScene) = renderScene("03-editor", 1440, 900, outDir) {
+            EditorScreen(ctl, nb.id, page.id, onBack = {}, onOpenPage = { _, _ -> })
+        }
+        scene = edScene
+        if (edSize > 5000) pass("editor.screen", "rendered 1440x900 PNG (${edSize} bytes) -> ${File(outDir, "03-editor.png").absolutePath}")
+        else fail("editor.screen", "PNG too small ($edSize bytes)")
+
+        // The canvas area sits between the 210dp page sidebar and the 280dp inspector; y below the two toolbars.
+        // Draw a stroke with synthetic left-button mouse events (Pen tool is the default).
+        var frameTime = 100_000_000L
+        fun send(type: PointerEventType, x: Float, y: Float, pressed: Boolean) {
+            edScene.sendPointerEvent(
+                eventType = type,
+                position = Offset(x, y),
+                timeMillis = frameTime / 1_000_000L,
+                type = androidx.compose.ui.input.pointer.PointerType.Mouse,
+                buttons = PointerButtons(isPrimaryPressed = pressed),
+                button = if (type == PointerEventType.Press || type == PointerEventType.Release) PointerButton.Primary else null,
+            )
+            frameTime += 16_000_000L
+            edScene.render(frameTime)
+            frameTime += 16_000_000L
+        }
+        val startX = 560f
+        val startY = 420f
+        send(PointerEventType.Press, startX, startY, true)
+        for (i in 1..12) {
+            send(PointerEventType.Move, startX + i * 14f, startY + i * 9f + (if (i % 2 == 0) 18f else -8f), true)
+        }
+        send(PointerEventType.Release, startX + 12 * 14f, startY + 12 * 9f, false)
+        pumpEdt(400)
+        repeat(4) { i ->
+            edScene.render(frameTime + i * 32_000_000L)
+            pumpEdt(150)
+        }
+        val after = ctl.findPage(nb.id, page.id)?.objects?.count { it.kind == ObjectKind.STROKE } ?: 0
+        if (after == before + 1) pass("editor.pen.drag", "synthetic pointer drag created a stroke (strokes $before -> $after, outbox=${ctl.outboxPending})")
+        else fail("editor.pen.drag", "expected stroke count ${before + 1}, got $after")
+
+        edScene.close()
+        scene = null
+
+        // 4b) Editor with SELECT tool: drag the seeded table and capture the final screenshot.
+        val (_, dragScene) = renderScene("tmp-editor-drag", 1440, 900, outDir) {
+            EditorScreen(ctl, nb.id, page.id, onBack = {}, onOpenPage = { _, _ -> }, initialTool = EditorTool.SELECT)
+        }
+        scene = dragScene
+        var dragTime = 200_000_000L
+        fun sendDrag(type: PointerEventType, x: Float, y: Float, pressed: Boolean) {
+            dragScene.sendPointerEvent(
+                eventType = type,
+                position = Offset(x, y),
+                timeMillis = dragTime / 1_000_000L,
+                type = androidx.compose.ui.input.pointer.PointerType.Mouse,
+                buttons = PointerButtons(isPrimaryPressed = pressed),
+                button = if (type == PointerEventType.Press || type == PointerEventType.Release) PointerButton.Primary else null,
+            )
+            dragTime += 16_000_000L
+            dragScene.render(dragTime)
+            dragTime += 16_000_000L
+        }
+        val pressX = 400f
+        val pressY = 640f
+        sendDrag(PointerEventType.Press, pressX, pressY, true)
+        for (i in 1..10) {
+            sendDrag(PointerEventType.Move, pressX + i * 5f, pressY + i * 4f, true)
+        }
+        sendDrag(PointerEventType.Release, pressX + 50f, pressY + 40f, false)
+        pumpEdt(400)
+        var finalImg: org.jetbrains.skia.Image? = null
+        repeat(5) { i ->
+            finalImg?.close()
+            finalImg = dragScene.render(dragTime + i * 32_000_000L)
+            pumpEdt(140)
+        }
+        dragTime += 5 * 32_000_000L
+        val finalImgRef = finalImg ?: error("drag scene produced no frame")
+        val finalData = finalImgRef.encodeToData(EncodedImageFormat.PNG) ?: error("PNG encode failed for 03-editor")
+        File(outDir, "03-editor.png").writeBytes(finalData.bytes)
+        val finalEditorSize = finalData.bytes.size
+        finalImgRef.close()
+        runCatching { File(outDir, "tmp-editor-drag.png").delete() }
+        dragScene.close()
+        scene = null
+
+        val tableAfter = ctl.findPage(nb.id, page.id)?.objects?.firstOrNull { it.id == tableId }
+        val listAfter = ctl.findPage(nb.id, page.id)?.objects?.firstOrNull { it.id == listId }
+        val movedDx = (tableAfter?.rect?.x ?: 0L) - tableStartRect.x
+        val movedDy = (tableAfter?.rect?.y ?: 0L) - tableStartRect.y
+        val tableAfterPayload = tableAfter?.let { PayloadCodec.table(it.payloadJson) }
+        val listAfterPayload = listAfter?.let { PayloadCodec.list(it.payloadJson) }
+        if (finalEditorSize > 5000 && listAfter != null && tableAfter != null) {
+            pass("editor.table.list.render", "03-editor.png re-rendered after drag (${finalEditorSize} bytes) with table rect=${tableAfter.rect} and list rect=${listAfter.rect} -> ${File(outDir, "03-editor.png").absolutePath}")
+        } else {
+            fail("editor.table.list.render", "table/list missing or PNG too small ($finalEditorSize bytes)")
+        }
+        if (movedDx == 50L && movedDy == 40L && tableAfterPayload?.rows == 4 && tableAfterPayload.cols == 4 &&
+            tableAfterPayload.cells.any { it.r == 0 && it.c == 0 && it.text == "Name" } &&
+            listAfterPayload?.listStyle == "numbered" && listAfterPayload.items.size == 3
+        ) {
+            pass("editor.table.drag", "synthetic SELECT drag moved table by ($movedDx,$movedDy): ${tableStartRect.x},${tableStartRect.y} -> ${tableAfter?.rect?.x},${tableAfter?.rect?.y}; payload preserved; outbox=${ctl.outboxPending}")
+        } else {
+            fail("editor.table.drag", "expected table move (+50,+40), got ($movedDx,$movedDy); rect=${tableAfter?.rect}; payloadRows=${tableAfterPayload?.rows}")
+        }
+
+        runBlocking { ctl.syncNow() }
+        if (ctl.outboxPending == 0L && ctl.status.error == null) pass("ui.sync", "synced after UI drawing: pushed=${ctl.status.pushed} cursor=${ctl.status.cursor} pending=${ctl.outboxPending}")
+        else fail("ui.sync", "sync failed: pending=${ctl.outboxPending} error=${ctl.status.error}")
+    } catch (e: Throwable) {
+        fail("exception", "${e.javaClass.simpleName}: ${e.message}")
+        e.stackTrace.take(6).forEach { println("    at $it") }
+    } finally {
+        runCatching { scene?.close() }
+        runCatching { controller?.close() }
+        server.stop()
+        var attempts = 0
+        while (tempRoot.exists() && attempts < 12) {
+            runCatching { tempRoot.deleteRecursively() }
+            if (tempRoot.exists()) {
+                attempts++
+                Thread.sleep(250)
+            }
+        }
+        println("UI smoke temp cleaned: ${!tempRoot.exists()}; screenshots in ${outDir.absolutePath}")
+    }
+    println("UI SMOKE RESULT: $passed passed, $failures failed")
+    return if (failures == 0) 0 else 1
+}

@@ -1,0 +1,652 @@
+package com.opennote.canvas.ui
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.opennote.canvas.AppState
+import com.opennote.canvas.TextRequest
+import com.opennote.canvas.core.CanvasObject
+import com.opennote.canvas.core.CanvasPage
+import com.opennote.canvas.core.ObjectKind
+import com.opennote.canvas.data.Cell
+import com.opennote.canvas.data.InkCodec
+import com.opennote.canvas.data.ListPayload
+import com.opennote.canvas.data.TableCellStyle
+import com.opennote.canvas.data.TableColumn
+import com.opennote.canvas.data.TablePayload
+import com.opennote.canvas.data.normalized
+import com.opennote.canvas.data.objectKindLabel
+import com.opennote.canvas.data.tableHeightOf
+import com.opennote.canvas.data.tableWidthOf
+import kotlin.math.roundToInt
+
+private sealed class EditorDialog {
+    object AddPage : EditorDialog()
+    data class RenamePage(val id: String, val current: String) : EditorDialog()
+    data class DeletePage(val id: String, val title: String) : EditorDialog()
+    data class EditTable(val obj: CanvasObject) : EditorDialog()
+    data class EditList(val obj: CanvasObject) : EditorDialog()
+}
+
+@Composable
+fun EditorScreen(app: AppState) {
+    val page = app.currentPage ?: return
+    val notebookId = app.openNotebookId ?: return
+    val sectionId = app.openSectionId ?: return
+
+    var tool by remember { mutableStateOf(Tool.PEN) }
+    var color by remember { mutableStateOf(InkPalette.colors[0].second) }
+    var strokeWidth by remember { mutableStateOf(4f) }
+    var showPages by remember { mutableStateOf(true) }
+    var dialog by remember { mutableStateOf<EditorDialog?>(null) }
+    val transform = remember(page.id) { CanvasTransform() }
+
+    val notebook = app.tree.firstOrNull { it.id == notebookId }
+    val section = notebook?.sections?.firstOrNull { it.id == sectionId }
+    val pages = section?.pages ?: emptyList()
+
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) app.insertImage(uri)
+    }
+    val pdfPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) app.loadPdf(uri)
+    }
+
+    Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+        Surface(color = MaterialTheme.colorScheme.surface, shadowElevation = 3.dp) {
+            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = { app.closeEditor() }, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                        Text("Back")
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = page.title.ifBlank { "(untitled page)" },
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "${notebook?.title.orEmpty()} / ${section?.title.orEmpty()} · ${page.objects.size} object(s) · pending ${app.pendingCount} · ${app.syncStatus}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    TextButton(onClick = { showPages = !showPages }, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                        Text(if (showPages) "Hide pages" else "Pages")
+                    }
+                    Button(onClick = { app.syncNow(showMessage = true) }, enabled = !app.syncing) {
+                        Text(if (app.syncing) "Syncing..." else "Sync")
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    for (t in Tool.entries) {
+                        ToolPill(label = t.label, selected = tool == t) {
+                            tool = t
+                            if (t != Tool.SELECT) app.selectObject(null)
+                        }
+                    }
+                    Spacer(Modifier.width(3.dp))
+                    Box(Modifier.width(1.dp).height(22.dp).background(MaterialTheme.colorScheme.surfaceVariant))
+                    Spacer(Modifier.width(3.dp))
+                    for ((_, c) in InkPalette.colors) {
+                        ColorDot(color = c, selected = color == c) { color = c }
+                    }
+                    Spacer(Modifier.width(3.dp))
+                    Box(Modifier.width(1.dp).height(22.dp).background(MaterialTheme.colorScheme.surfaceVariant))
+                    Spacer(Modifier.width(3.dp))
+                    for (w in InkPalette.widths) {
+                        WidthDot(width = w, selected = strokeWidth == w) { strokeWidth = w }
+                    }
+                    Spacer(Modifier.width(3.dp))
+                    Box(Modifier.width(1.dp).height(22.dp).background(MaterialTheme.colorScheme.surfaceVariant))
+                    Spacer(Modifier.width(1.dp))
+                    SmallButton("-") { transform.zoomBy(0.8f) }
+                    Text(
+                        text = "${(transform.scale * 100).roundToInt()}%",
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.padding(horizontal = 2.dp),
+                    )
+                    SmallButton("+") { transform.zoomBy(1.25f) }
+                    SmallButton("Reset") { transform.reset() }
+                }
+            }
+        }
+        HorizontalDivider()
+
+        Row(modifier = Modifier.fillMaxSize()) {
+            if (showPages) {
+                PageSidebar(
+                    app = app,
+                    pages = pages,
+                    notebookId = notebookId,
+                    sectionId = sectionId,
+                    onAddPage = { dialog = EditorDialog.AddPage },
+                    onRenamePage = { p -> dialog = EditorDialog.RenamePage(p.id, p.title) },
+                    onDeletePage = { p -> dialog = EditorDialog.DeletePage(p.id, p.title) },
+                    onInsertImage = { imagePicker.launch(arrayOf("image/*")) },
+                    onInsertPdf = { pdfPicker.launch(arrayOf("application/pdf")) },
+                )
+                VerticalDivider()
+            }
+
+            Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                CanvasView(
+                    page = page,
+                    assets = app.assets,
+                    tool = tool,
+                    color = color,
+                    strokeWidth = strokeWidth,
+                    selectedObjectId = app.selectedObjectId,
+                    transform = transform,
+                    onStroke = { pts, c, w -> app.addStroke(pts, c, w) },
+                    onShape = { x1, y1, x2, y2, shape, c, w -> app.addShape(x1, y1, x2, y2, shape, c, w) },
+                    onTapText = { x, y ->
+                        app.pendingText = TextRequest(
+                            x = x,
+                            y = y,
+                            kind = if (tool == Tool.STICKY) ObjectKind.STICKY else ObjectKind.TEXT,
+                        )
+                    },
+                    onAddTable = { x, y -> app.addTable(x, y) },
+                    onAddList = { x, y -> app.addList(x, y) },
+                    onMoveObject = { obj, dx, dy -> app.moveObject(page.id, obj, dx, dy) },
+                    onSelect = { obj -> app.selectObject(obj?.id) },
+                    onErase = { obj -> app.deleteObject(obj.id) },
+                )
+
+                val selected = app.selectedObjectId?.let { id -> page.objects.firstOrNull { it.id == id } }
+                if (selected != null) {
+                    val label = objectKindLabel(selected.kind, selected.payloadJson)
+                    val isTable = selected.kind == ObjectKind.TABLE
+                    val isList = selected.kind == ObjectKind.TEXT && InkCodec.listOf(selected.payloadJson) != null
+                    Surface(
+                        modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        shadowElevation = 3.dp,
+                        color = MaterialTheme.colorScheme.surface,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(start = 10.dp, end = 4.dp),
+                        ) {
+                            Text(
+                                text = "Selected: $label",
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                            if (isTable || isList) {
+                                TextButton(
+                                    onClick = {
+                                        if (isTable) dialog = EditorDialog.EditTable(selected)
+                                        else dialog = EditorDialog.EditList(selected)
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 6.dp),
+                                ) {
+                                    Text("Edit", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                            TextButton(
+                                onClick = { app.deleteObject(selected.id) },
+                                contentPadding = PaddingValues(horizontal = 6.dp),
+                            ) {
+                                Text("Delete", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.Bold)
+                            }
+                            TextButton(
+                                onClick = { app.selectObject(null) },
+                                contentPadding = PaddingValues(horizontal = 6.dp),
+                            ) { Text("Clear") }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    val currentDialog = dialog
+    when (currentDialog) {
+        null -> Unit
+        EditorDialog.AddPage -> TextInputDialog(
+            title = "New page",
+            label = "Title",
+            initial = "Page ${pages.size + 1}",
+            confirmLabel = "Create",
+            onDismiss = { dialog = null },
+            onConfirm = { title ->
+                dialog = null
+                app.createPage(notebookId, sectionId, title, open = true)
+            },
+        )
+        is EditorDialog.RenamePage -> TextInputDialog(
+            title = "Rename page",
+            label = "Title",
+            initial = currentDialog.current,
+            onDismiss = { dialog = null },
+            onConfirm = { title ->
+                dialog = null
+                app.renamePage(notebookId, currentDialog.id, title)
+            },
+        )
+        is EditorDialog.DeletePage -> ConfirmDialog(
+            title = "Delete page",
+            text = "Delete page \"${currentDialog.title}\"?",
+            onDismiss = { dialog = null },
+            onConfirm = {
+                dialog = null
+                app.deletePage(notebookId, sectionId, currentDialog.id)
+            },
+        )
+        is EditorDialog.EditTable -> TableEditDialog(
+            obj = currentDialog.obj,
+            onDismiss = { dialog = null },
+            onSave = { table ->
+                dialog = null
+                val latest = app.currentPage?.objects?.firstOrNull { it.id == currentDialog.obj.id } ?: currentDialog.obj
+                app.updateTable(latest, table)
+            },
+        )
+        is EditorDialog.EditList -> ListEditDialog(
+            obj = currentDialog.obj,
+            onDismiss = { dialog = null },
+            onSave = { list ->
+                dialog = null
+                val latest = app.currentPage?.objects?.firstOrNull { it.id == currentDialog.obj.id } ?: currentDialog.obj
+                app.updateList(latest, list)
+            },
+        )
+    }
+}
+
+private fun cellTextAt(t: TablePayload, r: Int, c: Int): String =
+    t.cells.lastOrNull { it.r == r && it.c == c }?.text ?: ""
+
+private fun setCellText(t: TablePayload, r: Int, c: Int, text: String): TablePayload {
+    val idx = t.cells.indexOfLast { it.r == r && it.c == c }
+    val cells = if (idx >= 0) {
+        t.cells.toMutableList().also { it[idx] = it[idx].copy(text = text) }
+    } else {
+        t.cells + Cell(r = r, c = c, rowSpan = 1, colSpan = 1, text = text, style = TableCellStyle())
+    }
+    return t.copy(cells = cells)
+}
+
+private fun addTableRow(t: TablePayload): TablePayload {
+    val n = t.normalized()
+    val h = n.rowHeights.lastOrNull() ?: 42f
+    return n.copy(rows = n.rows + 1, rowHeights = n.rowHeights + h)
+}
+
+private fun removeTableRow(t: TablePayload): TablePayload {
+    val n = t.normalized()
+    if (n.rows <= 1) return n
+    val rows = n.rows - 1
+    return n.copy(
+        rows = rows,
+        rowHeights = n.rowHeights.take(rows),
+        cells = n.cells.filter { it.r < rows && it.c < n.cols },
+    )
+}
+
+private fun addTableCol(t: TablePayload): TablePayload {
+    val n = t.normalized()
+    val w = n.columns.lastOrNull()?.width ?: 120f
+    return n.copy(cols = n.cols + 1, columns = n.columns + TableColumn(w))
+}
+
+private fun removeTableCol(t: TablePayload): TablePayload {
+    val n = t.normalized()
+    if (n.cols <= 1) return n
+    val cols = n.cols - 1
+    return n.copy(
+        cols = cols,
+        columns = n.columns.take(cols),
+        cells = n.cells.filter { it.r < n.rows && it.c < cols },
+    )
+}
+
+@Composable
+private fun TableEditDialog(
+    obj: CanvasObject,
+    onDismiss: () -> Unit,
+    onSave: (TablePayload) -> Unit,
+) {
+    var table by remember(obj.id, obj.revision.clock, obj.payloadJson) {
+        mutableStateOf((InkCodec.tableOf(obj.payloadJson) ?: TablePayload()).normalized())
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Edit table (${table.rows}x${table.cols})", fontSize = 16.sp) },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    DialogSmallButton("+ Row") { table = addTableRow(table) }
+                    DialogSmallButton("- Row") { table = removeTableRow(table) }
+                    DialogSmallButton("+ Col") { table = addTableCol(table) }
+                    DialogSmallButton("- Col") { table = removeTableCol(table) }
+                }
+                Text(
+                    text = "Rect ${tableWidthOf(table)}x${tableHeightOf(table)} · edit cells below",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(4.dp))
+                Column(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                    for (r in 0 until table.rows) {
+                        Row {
+                            for (c in 0 until table.cols) {
+                                val isHeader = r == 0
+                                BasicTextField(
+                                    value = cellTextAt(table, r, c),
+                                    onValueChange = { table = setCellText(table, r, c, it) },
+                                    singleLine = true,
+                                    textStyle = TextStyle(
+                                        fontSize = 12.sp,
+                                        color = Color(0xFF111827),
+                                        fontWeight = if (isHeader) FontWeight.Bold else FontWeight.Normal,
+                                    ),
+                                    modifier = Modifier
+                                        .padding(1.dp)
+                                        .width(72.dp)
+                                        .height(32.dp)
+                                        .background(if (isHeader) Color(0xFFF3F4F6) else Color.White)
+                                        .border(1.dp, Color(0xFF9CA3AF))
+                                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(table.normalized()) }) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun ListEditDialog(
+    obj: CanvasObject,
+    onDismiss: () -> Unit,
+    onSave: (ListPayload) -> Unit,
+) {
+    val initial = remember(obj.id, obj.revision.clock, obj.payloadJson) {
+        InkCodec.listOf(obj.payloadJson) ?: ListPayload()
+    }
+    var list by remember(initial) { mutableStateOf(initial) }
+    var itemsText by remember(initial) { mutableStateOf(initial.items.joinToString("\n")) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Edit list", fontSize = 16.sp) },
+        text = {
+            Column {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Style:", style = MaterialTheme.typography.labelMedium)
+                    Spacer(Modifier.width(6.dp))
+                    ToolPill(label = "Bullet", selected = list.listStyle != "numbered") {
+                        list = list.copy(listStyle = "bullet")
+                    }
+                    ToolPill(label = "Numbered", selected = list.listStyle == "numbered") {
+                        list = list.copy(listStyle = "numbered")
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Font size:", style = MaterialTheme.typography.labelMedium)
+                    DialogSmallButton("-") { list = list.copy(fontSize = (list.fontSize - 2f).coerceIn(8f, 96f)) }
+                    Text(
+                        text = "${list.fontSize.toInt()}",
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.padding(horizontal = 4.dp),
+                    )
+                    DialogSmallButton("+") { list = list.copy(fontSize = (list.fontSize + 2f).coerceIn(8f, 96f)) }
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "Items (one per line)",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.height(2.dp))
+                BasicTextField(
+                    value = itemsText,
+                    onValueChange = { itemsText = it },
+                    textStyle = TextStyle(fontSize = 14.sp, color = Color(0xFF111827)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(120.dp)
+                        .background(Color.White)
+                        .border(1.dp, Color(0xFF9CA3AF))
+                        .padding(6.dp),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val items = itemsText.split('\n')
+                onSave(list.copy(items = items))
+            }) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun DialogSmallButton(label: String, onClick: () -> Unit) {
+    TextButton(
+        onClick = onClick,
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+        modifier = Modifier.height(32.dp),
+    ) {
+        Text(label, fontSize = 12.sp)
+    }
+}
+
+@Composable
+private fun PageSidebar(
+    app: AppState,
+    pages: List<CanvasPage>,
+    notebookId: String,
+    sectionId: String,
+    onAddPage: () -> Unit,
+    onRenamePage: (CanvasPage) -> Unit,
+    onDeletePage: (CanvasPage) -> Unit,
+    onInsertImage: () -> Unit,
+    onInsertPdf: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .width(196.dp)
+            .fillMaxHeight()
+            .background(MaterialTheme.colorScheme.surface)
+            .padding(horizontal = 4.dp, vertical = 4.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "Pages (${pages.size})",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f).padding(start = 4.dp),
+            )
+            TextButton(onClick = onAddPage, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                Text("+ Add", fontSize = 12.sp)
+            }
+        }
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            items(pages, key = { it.id }) { p ->
+                val selected = p.id == app.openPageId
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                        .clickable { app.openPage(notebookId, sectionId, p.id) }
+                        .padding(start = 6.dp, end = 0.dp, top = 2.dp, bottom = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = p.title.ifBlank { "(untitled)" },
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = "${p.objects.size} obj" + if (!p.backgroundAssetId.isNullOrBlank()) " · bg" else "",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    TextButton(onClick = { onRenamePage(p) }, contentPadding = PaddingValues(horizontal = 3.dp)) {
+                        Text("E", fontSize = 11.sp)
+                    }
+                    TextButton(onClick = { onDeletePage(p) }, contentPadding = PaddingValues(horizontal = 3.dp)) {
+                        Text("X", fontSize = 11.sp, color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            }
+        }
+        HorizontalDivider()
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            TextButton(onClick = onInsertImage, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                Text("+ Image", fontSize = 12.sp)
+            }
+            TextButton(onClick = onInsertPdf, contentPadding = PaddingValues(horizontal = 4.dp)) {
+                Text("+ PDF", fontSize = 12.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolPill(label: String, selected: Boolean, onClick: () -> Unit) {
+    val background = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant
+    val foreground = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+    Box(
+        modifier = Modifier
+            .padding(horizontal = 2.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(background)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 5.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = foreground,
+            fontSize = 11.5.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+        )
+    }
+}
+
+@Composable
+private fun ColorDot(color: Long, selected: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .padding(horizontal = 1.dp)
+            .size(22.dp)
+            .clip(CircleShape)
+            .background(Color(color.toInt()))
+            .border(
+                width = if (selected) 2.5.dp else 1.dp,
+                color = if (selected) MaterialTheme.colorScheme.primary else Color(0x33000000),
+                shape = CircleShape,
+            )
+            .clickable(onClick = onClick),
+    )
+}
+
+@Composable
+private fun WidthDot(width: Float, selected: Boolean, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .padding(horizontal = 1.dp)
+            .size(22.dp)
+            .clip(CircleShape)
+            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant)
+            .border(
+                width = if (selected) 2.dp else 1.dp,
+                color = if (selected) MaterialTheme.colorScheme.primary else Color(0x22000000),
+                shape = CircleShape,
+            )
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size((4f + width).coerceAtMost(16f).dp)
+                .clip(CircleShape)
+                .background(Color(0xFF111827)),
+        )
+    }
+}
+
+@Composable
+private fun SmallButton(label: String, onClick: () -> Unit) {
+    TextButton(onClick = onClick, contentPadding = PaddingValues(horizontal = 3.dp)) {
+        Text(label, fontSize = 12.sp)
+    }
+}

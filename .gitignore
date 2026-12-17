@@ -1,0 +1,19 @@
+# Gradle / Kotlin
+.gradle/
+.kotlin/
+build/
+*.hprof
+
+# IDE / local machine
+.idea/
+*.iml
+.vscode/
+local.properties
+
+# OS / logs / temp
+.DS_Store
+Thumbs.db
+*.log
+
+# Local environments (should not live in this repo)
+.venv/
