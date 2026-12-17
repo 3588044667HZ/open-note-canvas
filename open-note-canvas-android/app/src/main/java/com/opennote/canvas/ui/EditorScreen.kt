@@ -28,6 +28,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -59,6 +60,8 @@ import com.opennote.canvas.data.ListPayload
 import com.opennote.canvas.data.TableCellStyle
 import com.opennote.canvas.data.TableColumn
 import com.opennote.canvas.data.TablePayload
+import com.opennote.canvas.data.TextPayload
+import com.opennote.canvas.data.isChecklist
 import com.opennote.canvas.data.normalized
 import com.opennote.canvas.data.objectKindLabel
 import com.opennote.canvas.data.tableHeightOf
@@ -71,6 +74,7 @@ private sealed class EditorDialog {
     data class DeletePage(val id: String, val title: String) : EditorDialog()
     data class EditTable(val obj: CanvasObject) : EditorDialog()
     data class EditList(val obj: CanvasObject) : EditorDialog()
+    data class EditText(val obj: CanvasObject) : EditorDialog()
 }
 
 @Composable
@@ -202,6 +206,7 @@ fun EditorScreen(app: AppState) {
                     },
                     onAddTable = { x, y -> app.addTable(x, y) },
                     onAddList = { x, y -> app.addList(x, y) },
+                    onAddChecklist = { x, y -> app.addChecklist(x, y) },
                     onMoveObject = { obj, dx, dy -> app.moveObject(page.id, obj, dx, dy) },
                     onSelect = { obj -> app.selectObject(obj?.id) },
                     onErase = { obj -> app.deleteObject(obj.id) },
@@ -212,6 +217,7 @@ fun EditorScreen(app: AppState) {
                     val label = objectKindLabel(selected.kind, selected.payloadJson)
                     val isTable = selected.kind == ObjectKind.TABLE
                     val isList = selected.kind == ObjectKind.TEXT && InkCodec.listOf(selected.payloadJson) != null
+                    val isText = selected.kind == ObjectKind.TEXT && !isList && InkCodec.textOf(selected.payloadJson) != null
                     Surface(
                         modifier = Modifier.align(Alignment.TopEnd).padding(8.dp),
                         shape = RoundedCornerShape(8.dp),
@@ -226,11 +232,14 @@ fun EditorScreen(app: AppState) {
                                 text = "Selected: $label",
                                 style = MaterialTheme.typography.labelMedium,
                             )
-                            if (isTable || isList) {
+                            if (isTable || isList || isText) {
                                 TextButton(
                                     onClick = {
-                                        if (isTable) dialog = EditorDialog.EditTable(selected)
-                                        else dialog = EditorDialog.EditList(selected)
+                                        dialog = when {
+                                            isTable -> EditorDialog.EditTable(selected)
+                                            isList -> EditorDialog.EditList(selected)
+                                            else -> EditorDialog.EditText(selected)
+                                        }
                                     },
                                     contentPadding = PaddingValues(horizontal = 6.dp),
                                 ) {
@@ -303,6 +312,15 @@ fun EditorScreen(app: AppState) {
                 dialog = null
                 val latest = app.currentPage?.objects?.firstOrNull { it.id == currentDialog.obj.id } ?: currentDialog.obj
                 app.updateList(latest, list)
+            },
+        )
+        is EditorDialog.EditText -> TextEditDialog(
+            obj = currentDialog.obj,
+            onDismiss = { dialog = null },
+            onSave = { payload ->
+                dialog = null
+                val latest = app.currentPage?.objects?.firstOrNull { it.id == currentDialog.obj.id } ?: currentDialog.obj
+                app.updateText(latest, payload)
             },
         )
     }
@@ -430,19 +448,27 @@ private fun ListEditDialog(
     }
     var list by remember(initial) { mutableStateOf(initial) }
     var itemsText by remember(initial) { mutableStateOf(initial.items.joinToString("\n")) }
+    val previewItems = itemsText.split('\n')
+    fun checkedSized(count: Int): List<Boolean> = List(count) { i -> list.checked.getOrNull(i) ?: false }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Edit list", fontSize = 16.sp) },
+        title = { Text(if (isChecklist(list)) "Edit checklist" else "Edit list", fontSize = 16.sp) },
         text = {
-            Column {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                ) {
                     Text("Style:", style = MaterialTheme.typography.labelMedium)
                     Spacer(Modifier.width(6.dp))
-                    ToolPill(label = "Bullet", selected = list.listStyle != "numbered") {
+                    ToolPill(label = "Bullet", selected = list.listStyle == "bullet") {
                         list = list.copy(listStyle = "bullet")
                     }
                     ToolPill(label = "Numbered", selected = list.listStyle == "numbered") {
                         list = list.copy(listStyle = "numbered")
+                    }
+                    ToolPill(label = "Checklist", selected = isChecklist(list)) {
+                        list = list.copy(listStyle = "checklist", checked = checkedSized(previewItems.size))
                     }
                 }
                 Spacer(Modifier.height(6.dp))
@@ -474,16 +500,127 @@ private fun ListEditDialog(
                         .border(1.dp, Color(0xFF9CA3AF))
                         .padding(6.dp),
                 )
+                if (isChecklist(list)) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = "Checked items",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    val checkedNow = checkedSized(previewItems.size)
+                    previewItems.forEachIndexed { idx, item ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = checkedNow.getOrNull(idx) ?: false,
+                                onCheckedChange = { value ->
+                                    val next = checkedNow.toMutableList()
+                                    next[idx] = value
+                                    list = list.copy(checked = next)
+                                },
+                            )
+                            Text(
+                                text = item.ifBlank { "(empty)" },
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
             }
         },
         confirmButton = {
             TextButton(onClick = {
                 val items = itemsText.split('\n')
-                onSave(list.copy(items = items))
+                val checked = List(items.size) { i -> list.checked.getOrNull(i) ?: false }
+                onSave(list.copy(items = items, checked = checked))
             }) { Text("Save") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
+}
+
+@Composable
+private fun TextEditDialog(
+    obj: CanvasObject,
+    onDismiss: () -> Unit,
+    onSave: (TextPayload) -> Unit,
+) {
+    val initial = remember(obj.id, obj.revision.clock, obj.payloadJson) {
+        InkCodec.textOf(obj.payloadJson) ?: TextPayload()
+    }
+    var payload by remember(initial) { mutableStateOf(initial) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Edit text", fontSize = 16.sp) },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                TextStyleControls(style = payload, onChange = { payload = it })
+                Spacer(Modifier.height(6.dp))
+                BasicTextField(
+                    value = payload.text,
+                    onValueChange = { payload = payload.copy(text = it) },
+                    textStyle = TextStyle(fontSize = 14.sp, color = Color(0xFF111827)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(96.dp)
+                        .background(Color.White)
+                        .border(1.dp, Color(0xFF9CA3AF))
+                        .padding(6.dp),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(payload) }) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+@Composable
+fun TextStyleControls(
+    style: TextPayload,
+    onChange: (TextPayload) -> Unit,
+) {
+    Column {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+        ) {
+            ToolPill(label = "Bold", selected = style.bold) { onChange(style.copy(bold = !style.bold)) }
+            ToolPill(label = "Italic", selected = style.italic) { onChange(style.copy(italic = !style.italic)) }
+            ToolPill(label = "Underline", selected = style.underline) { onChange(style.copy(underline = !style.underline)) }
+            Spacer(Modifier.width(6.dp))
+            Text("Size:", style = MaterialTheme.typography.labelMedium)
+            DialogSmallButton("-") { onChange(style.copy(fontSize = (style.fontSize - 2f).coerceIn(8f, 96f))) }
+            Text(
+                text = "${style.fontSize.toInt()}",
+                style = MaterialTheme.typography.labelMedium,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+            DialogSmallButton("+") { onChange(style.copy(fontSize = (style.fontSize + 2f).coerceIn(8f, 96f))) }
+        }
+        Spacer(Modifier.height(4.dp))
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+        ) {
+            Text("Highlight:", style = MaterialTheme.typography.labelMedium)
+            Spacer(Modifier.width(4.dp))
+            val swatches = listOf(
+                "None" to "",
+                "Yellow" to "#FFFFF59D",
+                "Green" to "#FFC8E6C9",
+                "Blue" to "#FFBBDEFB",
+                "Pink" to "#FFF8BBD0",
+            )
+            for ((name, hex) in swatches) {
+                ToolPill(label = name, selected = style.highlight.equals(hex, ignoreCase = true)) {
+                    onChange(style.copy(highlight = hex))
+                }
+            }
+        }
+    }
 }
 
 @Composable

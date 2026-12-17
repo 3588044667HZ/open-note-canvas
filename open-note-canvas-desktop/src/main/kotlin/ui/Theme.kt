@@ -39,4 +39,5 @@ object UiPalette {
     val penColors = listOf("#FF1F2937", "#FFDC2626", "#FF2563EB", "#FF16A34A", "#FFEA580C", "#FF7C3AED")
     val stickyColors = listOf("#FFFFF3A8", "#FFFBCFE8", "#FFBBF7D0", "#FFBFDBFE", "#FFFED7AA")
     val shapeColors = listOf("#FF2563EB", "#FFDC2626", "#FF16A34A", "#FF1F2937", "#FFEA580C")
+    val highlightColors = listOf("#FFFFF59D", "#FFC8E6C9", "#FFBBDEFB", "#FFF8BBD0")
 }

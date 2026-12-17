@@ -43,6 +43,7 @@ import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntOffset
@@ -65,6 +66,7 @@ import data.TableCell
 import data.TablePayload
 import data.TextPayload
 import data.defaultListPayload
+import data.defaultChecklistPayload
 import data.defaultTablePayload
 import data.listRect
 import data.movedObject
@@ -76,9 +78,11 @@ import data.normalized
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 enum class EditorTool(val label: String) {
     HAND("Hand"),
@@ -88,6 +92,7 @@ enum class EditorTool(val label: String) {
     SHAPE("Shape"),
     TABLE("Table"),
     LIST("List"),
+    TODO("Todo"),
     SELECT("Select"),
     ERASE("Erase"),
 }
@@ -98,6 +103,7 @@ class EditorViewState {
     var penWidth by mutableFloatStateOf(3f)
     var stickyColor by mutableStateOf(UiPalette.stickyColors[0])
     var shapeKind by mutableStateOf("rect")
+    var shapePickerOpen by mutableStateOf(false)
     var shapeColor by mutableStateOf(UiPalette.shapeColors[0])
     var selectedId by mutableStateOf<String?>(null)
     var scale by mutableFloatStateOf(1f)
@@ -322,6 +328,22 @@ fun EditorCanvas(
                                             vs.selectedId = obj.id
                                             vs.tool = EditorTool.SELECT
                                         }
+                                        EditorTool.TODO -> {
+                                            val payload = defaultChecklistPayload()
+                                            val r = listRect(w.x.toDouble(), w.y.toDouble())
+                                            val obj = CanvasObject(
+                                                id = newId(),
+                                                kind = ObjectKind.TEXT,
+                                                layerId = "ink",
+                                                z = controller.nextZ(canvasId, pageId),
+                                                rect = r,
+                                                payloadJson = payload.toJson(),
+                                                revision = Revision(),
+                                            )
+                                            controller.saveObject(canvasId, pageId, obj)
+                                            vs.selectedId = obj.id
+                                            vs.tool = EditorTool.SELECT
+                                        }
                                         EditorTool.HAND -> {
                                             mode = 1
                                             lastPan = pos
@@ -397,9 +419,20 @@ fun EditorCanvas(
                                             val y0 = min(shapeStart.y, end.y)
                                             val x1 = max(shapeStart.x, end.x)
                                             val y1 = max(shapeStart.y, end.y)
-                                            if (x1 - x0 > 4f && y1 - y0 > 4f) {
+                                            val dragDx = end.x - shapeStart.x
+                                            val dragDy = end.y - shapeStart.y
+                                            val isLinear = vs.shapeKind == "line" || vs.shapeKind == "arrow"
+                                            val bigEnough = if (isLinear) (x1 - x0 > 4f || y1 - y0 > 4f) else (x1 - x0 > 4f && y1 - y0 > 4f)
+                                            if (bigEnough) {
                                                 val rect = normalizedRect(x0.toDouble(), y0.toDouble(), x1.toDouble(), y1.toDouble())
-                                                val payload = ShapePayload(shape = vs.shapeKind, stroke = vs.shapeColor, fill = null, strokeWidth = 2.5)
+                                                val direction = if (dragDx * dragDy < 0f) "trbl" else "tlbr"
+                                                val payload = ShapePayload(
+                                                    shape = vs.shapeKind,
+                                                    stroke = vs.shapeColor,
+                                                    fill = null,
+                                                    strokeWidth = 2.5,
+                                                    direction = direction,
+                                                )
                                                 val obj = CanvasObject(
                                                     id = newId(),
                                                     kind = ObjectKind.SHAPE,
@@ -559,11 +592,23 @@ fun EditorCanvas(
             val y1 = max(a.y, b.y) * s + o.y
             val w = x1 - x0
             val h = y1 - y0
-            if (w > 0.5f && h > 0.5f) {
+            val linear = vs.shapeKind == "line" || vs.shapeKind == "arrow"
+            if ((linear && (w > 0.5f || h > 0.5f)) || (!linear && w > 0.5f && h > 0.5f)) {
                 val color = parseHexColor(vs.shapeColor)
-                val stroke = Stroke((2.5f * s).coerceAtLeast(1.2f))
-                if (vs.shapeKind == "ellipse") drawOval(color, Offset(x0, y0), Size(w, h), style = stroke)
-                else drawRect(color, Offset(x0, y0), Size(w, h), style = stroke)
+                val dx = b.x - a.x
+                val dy = b.y - a.y
+                val direction = if (dx * dy < 0f) "trbl" else "tlbr"
+                drawShapeGeometry(
+                    shape = vs.shapeKind,
+                    direction = direction,
+                    left = x0,
+                    top = y0,
+                    w = w,
+                    h = h,
+                    strokeColor = color,
+                    fillColor = null,
+                    strokeWidth = (2.5f * s).coerceAtLeast(1.2f),
+                )
             }
         }
     }
@@ -612,8 +657,40 @@ private fun DrawScope.drawTextObject(measurer: TextMeasurer, r: RectI, payloadJs
     if (w < 2f || h < 2f) return
     val fontPx = (payload.fontSize * s).toFloat().coerceAtLeast(1f)
     val sp = (fontPx / (density * fontScale)).coerceAtLeast(0.5f).sp
-    val style = TextStyle(color = parseHexColor(payload.color), fontSize = sp)
+    val style = TextStyle(
+        color = parseHexColor(payload.color),
+        fontSize = sp,
+        fontWeight = if (payload.bold) FontWeight.Bold else FontWeight.Normal,
+        fontStyle = if (payload.italic) FontStyle.Italic else FontStyle.Normal,
+        textDecoration = if (payload.underline) TextDecoration.Underline else TextDecoration.None,
+    )
     clipRect(left, top, left + w, top + h) {
+        if (payload.highlight.isNotBlank()) {
+            val highlightColor = parseHexColor(payload.highlight, Color.Transparent)
+            if (highlightColor.alpha > 0f) {
+                val layout = measurer.measure(
+                    text = payload.text,
+                    style = style,
+                    overflow = TextOverflow.Clip,
+                    softWrap = true,
+                    maxLines = 200,
+                    constraints = Constraints(maxWidth = w.roundToInt().coerceAtLeast(1)),
+                )
+                for (line in 0 until layout.lineCount) {
+                    val lineLeft = layout.getLineLeft(line)
+                    val lineRight = layout.getLineRight(line)
+                    val lineTop = layout.getLineTop(line)
+                    val lineBottom = layout.getLineBottom(line)
+                    if (lineRight > lineLeft && lineBottom > lineTop) {
+                        drawRect(
+                            color = highlightColor,
+                            topLeft = Offset(left + lineLeft, top + lineTop),
+                            size = Size(lineRight - lineLeft, lineBottom - lineTop),
+                        )
+                    }
+                }
+            }
+        }
         drawText(
             textMeasurer = measurer,
             text = payload.text,
@@ -662,17 +739,111 @@ private fun DrawScope.drawStickyObject(measurer: TextMeasurer, r: RectI, payload
 
 private fun DrawScope.drawShapeObject(r: RectI, payloadJson: String, s: Float, o: Offset) {
     val p = PayloadCodec.shape(payloadJson)
-    val topLeft = Offset(r.x * s + o.x, r.y * s + o.y)
-    val sz = Size((r.w * s).coerceAtLeast(1f), (r.h * s).coerceAtLeast(1f))
-    val fill = p.fill?.let { parseHexColor(it) }
-    val strokeColor = parseHexColor(p.stroke)
-    val stroke = Stroke((p.strokeWidth * s).toFloat().coerceAtLeast(1f))
-    if (p.shape == "ellipse") {
-        if (fill != null) drawOval(fill, topLeft, sz)
-        drawOval(strokeColor, topLeft, sz, style = stroke)
-    } else {
-        if (fill != null) drawRect(fill, topLeft, sz)
-        drawRect(strokeColor, topLeft, sz, style = stroke)
+    drawShapeGeometry(
+        shape = p.shape,
+        direction = p.direction,
+        left = r.x * s + o.x,
+        top = r.y * s + o.y,
+        w = (r.w * s).coerceAtLeast(1f),
+        h = (r.h * s).coerceAtLeast(1f),
+        strokeColor = parseHexColor(p.stroke),
+        fillColor = p.fill?.let { parseHexColor(it) },
+        strokeWidth = (p.strokeWidth * s).toFloat().coerceAtLeast(1f),
+    )
+}
+
+private fun DrawScope.drawShapeGeometry(
+    shape: String,
+    direction: String,
+    left: Float,
+    top: Float,
+    w: Float,
+    h: Float,
+    strokeColor: Color,
+    fillColor: Color?,
+    strokeWidth: Float,
+) {
+    val topLeft = Offset(left, top)
+    val sz = Size(w.coerceAtLeast(1f), h.coerceAtLeast(1f))
+    val stroke = Stroke(strokeWidth)
+
+    fun closedPath(build: Path.() -> Unit): Path = Path().apply(build)
+
+    when (shape) {
+        "ellipse" -> {
+            if (fillColor != null) drawOval(fillColor, topLeft, sz)
+            drawOval(strokeColor, topLeft, sz, style = stroke)
+        }
+        "line", "arrow" -> {
+            val trbl = direction == "trbl"
+            val start = if (trbl) Offset(left + w, top) else Offset(left, top)
+            val end = if (trbl) Offset(left, top + h) else Offset(left + w, top + h)
+            drawLine(strokeColor, start, end, strokeWidth = strokeWidth, cap = StrokeCap.Round)
+            if (shape == "arrow") {
+                val dx = end.x - start.x
+                val dy = end.y - start.y
+                val len = hypot(dx, dy)
+                if (len > 0.001f) {
+                    val ux = dx / len
+                    val uy = dy / len
+                    val headLen = min(12f * (strokeWidth / 2.5f).coerceAtLeast(0.6f), len * 0.55f)
+                    val headHalf = headLen * 0.5f
+                    val baseX = end.x - ux * headLen
+                    val baseY = end.y - uy * headLen
+                    val px = -uy
+                    val py = ux
+                    val head = closedPath {
+                        moveTo(end.x, end.y)
+                        lineTo(baseX + px * headHalf, baseY + py * headHalf)
+                        lineTo(baseX - px * headHalf, baseY - py * headHalf)
+                        close()
+                    }
+                    drawPath(head, strokeColor)
+                }
+            }
+        }
+        "triangle" -> {
+            val path = closedPath {
+                moveTo(left + w / 2f, top)
+                lineTo(left + w, top + h)
+                lineTo(left, top + h)
+                close()
+            }
+            if (fillColor != null) drawPath(path, fillColor)
+            drawPath(path, strokeColor, style = stroke)
+        }
+        "diamond" -> {
+            val path = closedPath {
+                moveTo(left + w / 2f, top)
+                lineTo(left + w, top + h / 2f)
+                lineTo(left + w / 2f, top + h)
+                lineTo(left, top + h / 2f)
+                close()
+            }
+            if (fillColor != null) drawPath(path, fillColor)
+            drawPath(path, strokeColor, style = stroke)
+        }
+        "star" -> {
+            val cx = left + w / 2f
+            val cy = top + h / 2f
+            val rx = w / 2f
+            val ry = h / 2f
+            val path = Path()
+            for (i in 0 until 10) {
+                val angle = -Math.PI / 2.0 + i * Math.PI / 5.0
+                val radius = if (i % 2 == 0) 1.0 else 0.382
+                val px = cx + (cos(angle) * radius * rx).toFloat()
+                val py = cy + (sin(angle) * radius * ry).toFloat()
+                if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+            }
+            path.close()
+            if (fillColor != null) drawPath(path, fillColor)
+            drawPath(path, strokeColor, style = stroke)
+        }
+        else -> {
+            if (fillColor != null) drawRect(fillColor, topLeft, sz)
+            drawRect(strokeColor, topLeft, sz, style = stroke)
+        }
     }
 }
 
@@ -785,18 +956,47 @@ private fun DrawScope.drawListObject(measurer: TextMeasurer, r: RectI, payload: 
     val textW = (w - markerW).coerceAtLeast(1f)
     val spacing = (payload.itemSpacing * s).toFloat()
     val style = TextStyle(color = color, fontSize = sp, lineHeight = lineHeightSp)
+    val isChecklist = payload.listStyle == "checklist"
+    val checkboxSize = (16f * s).coerceAtLeast(6f)
+    val checkboxStroke = (1.8f * s).coerceAtLeast(1f)
+    val checkStroke = (2.2f * s).coerceAtLeast(1.2f)
     clipRect(left, top, left + w, top + h) {
         var y = top
         for ((idx, item) in payload.items.withIndex()) {
             if (y >= top + h - 0.5f) break
-            val marker = if (payload.listStyle == "numbered") "${idx + 1}." else "•"
-            drawText(
-                textMeasurer = measurer,
-                text = marker,
-                topLeft = Offset(left, y),
-                style = style,
-                maxLines = 1,
-            )
+            if (isChecklist) {
+                val bx = left + (markerW - checkboxSize) / 2f
+                val by = y + ((fontPx * 1.35f - checkboxSize) / 2f).coerceAtLeast(0f)
+                val radius = CornerRadius((3f * s).coerceAtLeast(1f), (3f * s).coerceAtLeast(1f))
+                drawRoundRect(
+                    color = color,
+                    topLeft = Offset(bx, by),
+                    size = Size(checkboxSize, checkboxSize),
+                    cornerRadius = radius,
+                    style = Stroke(checkboxStroke),
+                )
+                if (payload.checked.getOrNull(idx) == true) {
+                    val check = Path().apply {
+                        moveTo(bx + checkboxSize * 0.22f, by + checkboxSize * 0.52f)
+                        lineTo(bx + checkboxSize * 0.43f, by + checkboxSize * 0.74f)
+                        lineTo(bx + checkboxSize * 0.80f, by + checkboxSize * 0.28f)
+                    }
+                    drawPath(
+                        path = check,
+                        color = color,
+                        style = Stroke(width = checkStroke, cap = StrokeCap.Round, join = StrokeJoin.Round),
+                    )
+                }
+            } else {
+                val marker = if (payload.listStyle == "numbered") "${idx + 1}." else "•"
+                drawText(
+                    textMeasurer = measurer,
+                    text = marker,
+                    topLeft = Offset(left, y),
+                    style = style,
+                    maxLines = 1,
+                )
+            }
             val layout = measurer.measure(
                 text = item,
                 style = style,

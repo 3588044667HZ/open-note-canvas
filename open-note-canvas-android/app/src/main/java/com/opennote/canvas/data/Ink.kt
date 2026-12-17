@@ -3,6 +3,7 @@ package com.opennote.canvas.data
 import android.graphics.Canvas
 import android.graphics.DashPathEffect
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.Typeface
 import com.opennote.canvas.core.CanvasJson
 import com.opennote.canvas.core.CanvasObject
@@ -41,6 +42,10 @@ data class TextPayload(
     val text: String = "",
     val color: Long = 0xFF111827L,
     val fontSize: Float = 28f,
+    val bold: Boolean = false,
+    val italic: Boolean = false,
+    val underline: Boolean = false,
+    val highlight: String = "",
 )
 
 @Serializable
@@ -56,6 +61,7 @@ data class ShapePayload(
     val color: Long = 0xFF111827L,
     val width: Float = 4f,
     val fill: Boolean = false,
+    val direction: String = "tlbr",
 )
 
 // ------------------------------------------------------------------ table/list
@@ -115,6 +121,7 @@ data class ListPayload(
     val color: String = "#FF111827",
     val fontSize: Float = 20f,
     val itemSpacing: Float = 6f,
+    val checked: List<Boolean> = emptyList(),
 )
 
 object InkCodec {
@@ -166,8 +173,18 @@ fun colorFromHex(hex: String, fallback: Long = 0xFF111827L): Int {
 
 fun objectKindLabel(kind: ObjectKind, payloadJson: String): String = when {
     kind == ObjectKind.TABLE -> "Table"
+    kind == ObjectKind.TEXT && InkCodec.listOf(payloadJson)?.let { isChecklist(it) } == true -> "Checklist"
     kind == ObjectKind.TEXT && InkCodec.listOf(payloadJson) != null -> "List"
     else -> kind.name.lowercase()
+}
+
+fun isChecklist(lp: ListPayload): Boolean = lp.listStyle.equals("checklist", ignoreCase = true)
+
+/** Pads missing checked entries with false and truncates extras so checked stays parallel to items. */
+fun ListPayload.normalized(): ListPayload {
+    val n = items.size
+    val c = List(n) { i -> checked.getOrNull(i) ?: false }
+    return if (checked.size == n) this else copy(checked = c)
 }
 
 fun TablePayload.normalized(): TablePayload {
@@ -208,6 +225,43 @@ fun defaultList(x: Float, y: Float): CanvasObject = CanvasObject(
     revision = Revision(),
 )
 
+fun defaultChecklist(x: Float, y: Float): CanvasObject = CanvasObject(
+    id = newId(),
+    kind = ObjectKind.TEXT,
+    layerId = "ink",
+    z = "0",
+    rect = RectI(x.roundToLong(), y.roundToLong(), 320L, 140L),
+    payloadJson = InkCodec.listToJson(
+        ListPayload(
+            listStyle = "checklist",
+            items = listOf("Item 1", "Item 2", "Item 3"),
+            checked = listOf(false, false, false),
+        ),
+    ),
+    revision = Revision(),
+)
+
+/** Configures [paint] for a styled [TextPayload] at [textSize] target units. */
+fun configureTextPaint(paint: Paint, sp: TextPayload, textSize: Float) {
+    paint.isAntiAlias = true
+    paint.color = sp.color.toInt()
+    paint.textSize = textSize
+    paint.typeface = when {
+        sp.bold && sp.italic -> Typeface.create(Typeface.DEFAULT, Typeface.BOLD_ITALIC)
+        sp.bold -> Typeface.DEFAULT_BOLD
+        sp.italic -> Typeface.create(Typeface.DEFAULT, Typeface.ITALIC)
+        else -> Typeface.DEFAULT
+    }
+    paint.isUnderlineText = sp.underline
+}
+
+/** Highlight ARGB int for [TextPayload.highlight]; 0 when unset/invalid. */
+fun highlightColorOf(sp: TextPayload): Int {
+    if (sp.highlight.isBlank()) return 0
+    val c = colorFromHex(sp.highlight, 0)
+    return if (android.graphics.Color.alpha(c) == 0) 0 else c
+}
+
 /** Word/character wrapping text painter shared by the on-screen canvas and PDF export. */
 fun drawWrappedText(
     canvas: Canvas,
@@ -217,8 +271,23 @@ fun drawWrappedText(
     paint: Paint,
     maxWidth: Float,
     lineHeight: Float,
+    highlightColor: Int = 0,
 ): Float {
     var cy = y
+    val hlPaint = if (highlightColor != 0) Paint().apply {
+        isAntiAlias = true
+        style = Paint.Style.FILL
+        color = highlightColor
+    } else null
+    fun drawLine(line: String) {
+        if (hlPaint != null) {
+            val tw = paint.measureText(line)
+            val top = cy - paint.textSize * 0.92f
+            val bottom = cy + paint.textSize * 0.28f
+            canvas.drawRect(x - 1f, top, x + tw + 1f, bottom, hlPaint)
+        }
+        canvas.drawText(line, x, cy, paint)
+    }
     for (raw in text.split('\n')) {
         if (raw.isEmpty()) {
             cy += lineHeight
@@ -228,7 +297,7 @@ fun drawWrappedText(
         for (ch in raw) {
             val candidate = line + ch
             if (paint.measureText(candidate) > maxWidth && line.isNotEmpty()) {
-                canvas.drawText(line, x, cy, paint)
+                drawLine(line)
                 cy += lineHeight
                 line = ch.toString()
             } else {
@@ -236,11 +305,126 @@ fun drawWrappedText(
             }
         }
         if (line.isNotEmpty()) {
-            canvas.drawText(line, x, cy, paint)
+            drawLine(line)
             cy += lineHeight
         }
     }
     return cy
+}
+
+/**
+ * Builds the outline of a SHAPE payload inside the target-coordinate rect
+ * ([left],[top],[w],[h]). Supports rect, ellipse, line, arrow, triangle, diamond, star.
+ */
+fun buildShapePath(shape: String, direction: String, left: Float, top: Float, w: Float, h: Float): Path {
+    val path = Path()
+    val right = left + w
+    val bottom = top + h
+    val cx = left + w / 2f
+    val cy = top + h / 2f
+    when (shape.lowercase()) {
+        "ellipse" -> {
+            path.addOval(left, top, right, bottom, Path.Direction.CW)
+        }
+        "line", "arrow" -> {
+            if (direction.equals("trbl", ignoreCase = true)) {
+                path.moveTo(right, top)
+                path.lineTo(left, bottom)
+            } else {
+                path.moveTo(left, top)
+                path.lineTo(right, bottom)
+            }
+        }
+        "triangle" -> {
+            path.moveTo(cx, top)
+            path.lineTo(right, bottom)
+            path.lineTo(left, bottom)
+            path.close()
+        }
+        "diamond" -> {
+            path.moveTo(cx, top)
+            path.lineTo(right, cy)
+            path.lineTo(cx, bottom)
+            path.lineTo(left, cy)
+            path.close()
+        }
+        "star" -> {
+            val rx = w / 2f
+            val ry = h / 2f
+            val inner = 0.4f
+            for (i in 0 until 10) {
+                val angle = Math.toRadians((-90 + i * 36).toDouble())
+                val f = if (i % 2 == 0) 1f else inner
+                val px = cx + (Math.cos(angle) * rx * f).toFloat()
+                val py = cy + (Math.sin(angle) * ry * f).toFloat()
+                if (i == 0) path.moveTo(px, py) else path.lineTo(px, py)
+            }
+            path.close()
+        }
+        else -> {
+            path.addRect(left, top, right, bottom, Path.Direction.CW)
+        }
+    }
+    return path
+}
+
+/**
+ * Draws a SHAPE payload in target units (screen px or PDF pt). [scale] converts world
+ * units to target units so stroke widths and arrowheads stay proportional.
+ */
+fun drawShape(canvas: Canvas, sp: ShapePayload, left: Float, top: Float, w: Float, h: Float, scale: Float) {
+    val shape = sp.shape.lowercase()
+    val strokeW = (sp.width * scale).coerceAtLeast(1f)
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = sp.color.toInt()
+        style = Paint.Style.STROKE
+        strokeWidth = strokeW
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    if (shape == "rect" || shape == "ellipse") {
+        if (sp.fill) paint.style = Paint.Style.FILL
+        val path = buildShapePath(shape, sp.direction, left, top, w, h)
+        canvas.drawPath(path, paint)
+        return
+    }
+    if (shape == "line" || shape == "arrow") {
+        val trbl = sp.direction.equals("trbl", ignoreCase = true)
+        val sx0 = if (trbl) left + w else left
+        val sy0 = top
+        val ex = if (trbl) left else left + w
+        val ey = top + h
+        val linePath = buildShapePath(shape, sp.direction, left, top, w, h)
+        canvas.drawPath(linePath, paint)
+        if (shape == "arrow") {
+            val dx = ex - sx0
+            val dy = ey - sy0
+            val len = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat()
+            if (len > 0.5f) {
+                val ux = dx / len
+                val uy = dy / len
+                val hl = minOf(12f * scale, len * 0.5f).coerceAtLeast(4f * scale).coerceAtMost(len)
+                val hw = hl * 0.85f
+                val bx = ex - ux * hl
+                val by = ey - uy * hl
+                val px = -uy
+                val py = ux
+                val head = Path()
+                head.moveTo(ex, ey)
+                head.lineTo(bx + px * hw / 2f, by + py * hw / 2f)
+                head.lineTo(bx - px * hw / 2f, by - py * hw / 2f)
+                head.close()
+                val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = sp.color.toInt()
+                    style = Paint.Style.FILL
+                }
+                canvas.drawPath(head, fillPaint)
+            }
+        }
+        return
+    }
+    if (sp.fill) paint.style = Paint.Style.FILL
+    canvas.drawPath(buildShapePath(shape, sp.direction, left, top, w, h), paint)
 }
 
 /**
@@ -360,10 +544,34 @@ fun drawList(canvas: Canvas, lp: ListPayload, left: Float, top: Float, widthUnit
         textSize = fontSize
     }
     val numbered = lp.listStyle.equals("numbered", ignoreCase = true)
+    val checklist = isChecklist(lp)
+    val markerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = colorFromHex(lp.color, 0xFF111827)
+        style = Paint.Style.STROKE
+        strokeWidth = (1.8f * scale).coerceAtLeast(1f)
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
     var y = top + fontSize
     lp.items.forEachIndexed { idx, item ->
-        val marker = if (numbered) "${idx + 1}." else "\u2022"
-        canvas.drawText(marker, left, y, paint)
+        if (checklist) {
+            val box = 16f * scale
+            val boxLeft = left + 1f * scale
+            val centerY = y - fontSize * 0.34f
+            val boxTop = centerY - box / 2f
+            val radius = 3f * scale
+            canvas.drawRoundRect(boxLeft, boxTop, boxLeft + box, boxTop + box, radius, radius, markerPaint)
+            if (lp.checked.getOrNull(idx) == true) {
+                val check = Path()
+                check.moveTo(boxLeft + box * 0.22f, centerY + box * 0.02f)
+                check.lineTo(boxLeft + box * 0.43f, centerY + box * 0.24f)
+                check.lineTo(boxLeft + box * 0.80f, centerY - box * 0.26f)
+                canvas.drawPath(check, markerPaint)
+            }
+        } else {
+            val marker = if (numbered) "${idx + 1}." else "\u2022"
+            canvas.drawText(marker, left, y, paint)
+        }
         val lines = mutableListOf<String>()
         for (raw in item.split('\n')) {
             if (raw.isEmpty()) {

@@ -12,6 +12,9 @@ import org.apache.pdfbox.rendering.ImageType
 import org.apache.pdfbox.rendering.PDFRenderer
 import java.io.ByteArrayOutputStream
 import javax.imageio.ImageIO
+import kotlin.math.cos
+import kotlin.math.min
+import kotlin.math.sin
 
 object PdfUtil {
     fun pageCount(bytes: ByteArray): Int = Loader.loadPDF(bytes).use { it.numberOfPages }
@@ -92,6 +95,8 @@ object PdfUtil {
         color: Rgb,
         bold: Boolean = false,
         italic: Boolean = false,
+        underline: Boolean = false,
+        highlight: String = "",
     ) {
         if (text.isBlank() || maxWidth <= 2f || maxHeight <= 2f) return
         val fontName = when {
@@ -104,7 +109,27 @@ object PdfUtil {
         val lineHeight = fontSize * 1.3f
         val lines = wrapLines(text, maxWidth, fontSize, font)
         val maxLines = maxOf(1, (maxHeight / lineHeight).toInt())
+        val drawnLines = lines.take(maxLines)
+        fun lineWidth(line: String): Float =
+            runCatching { font.getStringWidth(line) / 1000f * fontSize }.getOrDefault(0f).coerceAtMost(maxWidth)
         cs.saveGraphicsState()
+        if (highlight.isNotBlank()) {
+            val cleaned = highlight.trim().removePrefix("#")
+            val transparent = cleaned.length == 8 && cleaned.substring(0, 2).equals("00", ignoreCase = true)
+            if (!transparent) {
+                val hr = hexToRgb(highlight, Rgb(1f, 1f, 0f))
+                cs.setNonStrokingColor(hr.r, hr.g, hr.b)
+                for ((i, line) in drawnLines.withIndex()) {
+                    if (line.isEmpty()) continue
+                    val w = lineWidth(line)
+                    if (w > 0f) {
+                        val lineTop = topY - i * lineHeight
+                        cs.addRect(x, lineTop - lineHeight, w, lineHeight)
+                        cs.fill()
+                    }
+                }
+            }
+        }
         cs.setNonStrokingColor(color.r, color.g, color.b)
         cs.beginText()
         cs.setFont(font, fontSize)
@@ -120,6 +145,20 @@ object PdfUtil {
             count++
         }
         cs.endText()
+        if (underline) {
+            cs.setStrokingColor(color.r, color.g, color.b)
+            cs.setLineWidth((fontSize * 0.06f).coerceAtLeast(0.5f))
+            for ((i, line) in drawnLines.withIndex()) {
+                if (line.isEmpty()) continue
+                val w = lineWidth(line)
+                if (w <= 0f) continue
+                val baselineY = topY - fontSize - i * lineHeight
+                val underlineY = baselineY - fontSize * 0.12f
+                cs.moveTo(x, underlineY)
+                cs.lineTo(x + w, underlineY)
+                cs.stroke()
+            }
+        }
         cs.restoreGraphicsState()
     }
 
@@ -204,6 +243,50 @@ object PdfUtil {
         cs.restoreGraphicsState()
     }
 
+    private fun roundRectPath(cs: PDPageContentStream, x: Float, y: Float, w: Float, h: Float, radius: Float) {
+        val r = radius.coerceIn(0f, min(w, h) / 2f)
+        val c = r * 0.45f
+        cs.moveTo(x + r, y)
+        cs.lineTo(x + w - r, y)
+        cs.curveTo(x + w - c, y, x + w, y + c, x + w, y + r)
+        cs.lineTo(x + w, y + h - r)
+        cs.curveTo(x + w, y + h - c, x + w - c, y + h, x + w - r, y + h)
+        cs.lineTo(x + r, y + h)
+        cs.curveTo(x + c, y + h, x, y + h - c, x, y + h - r)
+        cs.lineTo(x, y + r)
+        cs.curveTo(x, y + c, x + c, y, x + r, y)
+        cs.closePath()
+    }
+
+    private fun drawChecklistBoxPdf(
+        cs: PDPageContentStream,
+        originX: Float,
+        cursorTop: Float,
+        lineHeight: Float,
+        checked: Boolean,
+        color: Rgb,
+    ) {
+        val box = 16f
+        val bx = originX + 1f
+        val by = cursorTop - (lineHeight + box) / 2f
+        cs.saveGraphicsState()
+        cs.setStrokingColor(color.r, color.g, color.b)
+        cs.setNonStrokingColor(color.r, color.g, color.b)
+        cs.setLineWidth(1.8f)
+        roundRectPath(cs, bx, by, box, box, 3f)
+        cs.stroke()
+        if (checked) {
+            cs.setLineWidth(2.2f)
+            cs.setLineCapStyle(1)
+            cs.setLineJoinStyle(1)
+            cs.moveTo(bx + box * 0.22f, by + box * 0.48f)
+            cs.lineTo(bx + box * 0.43f, by + box * 0.26f)
+            cs.lineTo(bx + box * 0.80f, by + box * 0.72f)
+            cs.stroke()
+        }
+        cs.restoreGraphicsState()
+    }
+
     private fun drawListPdf(cs: PDPageContentStream, payload: ListPayload, rect: com.opennote.canvas.core.RectI, worldH: Float) {
         val originX = rect.x.toFloat()
         val originY = rect.y.toFloat()
@@ -228,10 +311,14 @@ object PdfUtil {
             val usedTop = topPdf - cursorTop
             val available = totalH - usedTop
             if (available <= 1f) break
-            val marker = if (payload.listStyle == "numbered") "${idx + 1}." else "•"
             val lines = if (item.isEmpty()) listOf("") else wrapLines(item, textW, fontSize, font)
             val itemHeight = maxOf(1, lines.size) * lineHeight
-            drawTextBlock(cs, safeText(marker), originX, cursorTop, markerW, available.coerceAtMost(itemHeight + 2f), fontSize, color)
+            if (payload.listStyle == "checklist") {
+                drawChecklistBoxPdf(cs, originX, cursorTop, lineHeight, payload.checked.getOrNull(idx) == true, color)
+            } else {
+                val marker = if (payload.listStyle == "numbered") "${idx + 1}." else "•"
+                drawTextBlock(cs, safeText(marker), originX, cursorTop, markerW, available.coerceAtMost(itemHeight + 2f), fontSize, color)
+            }
             drawTextBlock(cs, item, originX + markerW, cursorTop, textW, available, fontSize, color)
             cursorTop -= itemHeight + spacing
         }
@@ -250,6 +337,100 @@ object PdfUtil {
         cs.curveTo(cx + rx, cy - ry * k, cx + rx * k, cy - ry, cx, cy - ry)
         cs.curveTo(cx - rx * k, cy - ry, cx - rx, cy - ry * k, cx - rx, cy)
         cs.closePath()
+    }
+
+    /**
+     * Draws a shape payload inside the PDF-space rect (x = left, y = bottom, w, h).
+     * World tlbr line runs top-left -> bottom-right; trbl runs top-right -> bottom-left.
+     */
+    private fun drawShapePdf(cs: PDPageContentStream, payload: ShapePayload, x: Float, y: Float, w: Float, h: Float) {
+        val stroke = hexToRgb(payload.stroke)
+        val fillRgb = payload.fill?.let { hexToRgb(it) }
+        val shape = payload.shape
+
+        if (shape == "line" || shape == "arrow") {
+            val trbl = payload.direction == "trbl"
+            val sx = if (trbl) x + w else x
+            val sy = y + h
+            val ex = if (trbl) x else x + w
+            val ey = y
+            cs.saveGraphicsState()
+            cs.setStrokingColor(stroke.r, stroke.g, stroke.b)
+            cs.setLineWidth(payload.strokeWidth.toFloat().coerceAtLeast(0.5f))
+            cs.setLineCapStyle(1)
+            cs.moveTo(sx, sy)
+            cs.lineTo(ex, ey)
+            cs.stroke()
+            if (shape == "arrow") {
+                val dx = ex - sx
+                val dy = ey - sy
+                val len = kotlin.math.sqrt(dx * dx + dy * dy)
+                if (len > 0.001f) {
+                    val ux = dx / len
+                    val uy = dy / len
+                    val scale = (payload.strokeWidth.toFloat() / 2.5f).coerceAtLeast(0.6f)
+                    val headLen = min(12f * scale, len * 0.55f)
+                    val headHalf = headLen * 0.5f
+                    val baseX = ex - ux * headLen
+                    val baseY = ey - uy * headLen
+                    val px = -uy
+                    val py = ux
+                    cs.setNonStrokingColor(stroke.r, stroke.g, stroke.b)
+                    cs.moveTo(ex, ey)
+                    cs.lineTo(baseX + px * headHalf, baseY + py * headHalf)
+                    cs.lineTo(baseX - px * headHalf, baseY - py * headHalf)
+                    cs.closePath()
+                    cs.fill()
+                }
+            }
+            cs.restoreGraphicsState()
+            return
+        }
+
+        fun emitPath() {
+            when (shape) {
+                "ellipse" -> ellipsePath(cs, x, y, w, h)
+                "triangle" -> {
+                    cs.moveTo(x + w / 2f, y + h)
+                    cs.lineTo(x + w, y)
+                    cs.lineTo(x, y)
+                    cs.closePath()
+                }
+                "diamond" -> {
+                    cs.moveTo(x + w / 2f, y + h)
+                    cs.lineTo(x + w, y + h / 2f)
+                    cs.lineTo(x + w / 2f, y)
+                    cs.lineTo(x, y + h / 2f)
+                    cs.closePath()
+                }
+                "star" -> {
+                    val cx = x + w / 2f
+                    val cy = y + h / 2f
+                    val rx = w / 2f
+                    val ry = h / 2f
+                    for (i in 0 until 10) {
+                        val angle = Math.PI / 2.0 + i * Math.PI / 5.0
+                        val radius = if (i % 2 == 0) 1.0 else 0.382
+                        val px = cx + (cos(angle) * radius * rx).toFloat()
+                        val py = cy + (sin(angle) * radius * ry).toFloat()
+                        if (i == 0) cs.moveTo(px, py) else cs.lineTo(px, py)
+                    }
+                    cs.closePath()
+                }
+                else -> cs.addRect(x, y, w, h)
+            }
+        }
+        cs.saveGraphicsState()
+        if (fillRgb != null) {
+            cs.setNonStrokingColor(fillRgb.r, fillRgb.g, fillRgb.b)
+            emitPath()
+            cs.fill()
+        }
+        cs.setStrokingColor(stroke.r, stroke.g, stroke.b)
+        cs.setLineWidth(payload.strokeWidth.toFloat().coerceAtLeast(0.5f))
+        emitPath()
+        cs.stroke()
+        cs.restoreGraphicsState()
     }
 
     /**
@@ -338,6 +519,10 @@ object PdfUtil {
                                             rect.x.toFloat(), worldH - rect.y.toFloat(),
                                             rect.w.toFloat(), rect.h.toFloat(),
                                             payload.fontSize.toFloat(), rgb,
+                                            bold = payload.bold,
+                                            italic = payload.italic,
+                                            underline = payload.underline,
+                                            highlight = payload.highlight,
                                         )
                                     }
                                 }
@@ -367,25 +552,11 @@ object PdfUtil {
                             com.opennote.canvas.core.ObjectKind.SHAPE -> {
                                 if (rect != null) {
                                     val payload = PayloadCodec.shape(obj.payloadJson)
-                                    val stroke = hexToRgb(payload.stroke)
                                     val x = rect.x.toFloat()
                                     val y = worldH - (rect.y + rect.h).toFloat()
                                     val w = rect.w.toFloat()
                                     val h = rect.h.toFloat()
-                                    val fillRgb = payload.fill?.let { hexToRgb(it) }
-                                    fun emitPath() {
-                                        if (payload.shape == "ellipse") ellipsePath(cs, x, y, w, h)
-                                        else cs.addRect(x, y, w, h)
-                                    }
-                                    if (fillRgb != null) {
-                                        cs.setNonStrokingColor(fillRgb.r, fillRgb.g, fillRgb.b)
-                                        emitPath()
-                                        cs.fill()
-                                    }
-                                    cs.setStrokingColor(stroke.r, stroke.g, stroke.b)
-                                    cs.setLineWidth(payload.strokeWidth.toFloat().coerceAtLeast(0.5f))
-                                    emitPath()
-                                    cs.stroke()
+                                    drawShapePdf(cs, payload, x, y, w, h)
                                 }
                             }
                             com.opennote.canvas.core.ObjectKind.IMAGE -> {

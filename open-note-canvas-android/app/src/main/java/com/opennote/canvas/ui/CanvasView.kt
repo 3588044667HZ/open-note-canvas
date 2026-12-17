@@ -43,9 +43,12 @@ import com.opennote.canvas.data.ShapePayload
 import com.opennote.canvas.data.StickyPayload
 import com.opennote.canvas.data.TablePayload
 import com.opennote.canvas.data.TextPayload
+import com.opennote.canvas.data.configureTextPaint
 import com.opennote.canvas.data.drawList
+import com.opennote.canvas.data.drawShape
 import com.opennote.canvas.data.drawTable
 import com.opennote.canvas.data.drawWrappedText
+import com.opennote.canvas.data.highlightColorOf
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -59,11 +62,28 @@ enum class Tool(val label: String) {
     STICKY("Sticky"),
     TABLE("Table"),
     LIST("List"),
+    TODO("Todo"),
     RECT("Rect"),
     OVAL("Ellipse"),
+    LINE("Line"),
+    ARROW("Arrow"),
+    TRIANGLE("Triangle"),
+    DIAMOND("Diamond"),
+    STAR("Star"),
     ERASER("Eraser"),
     SELECT("Select"),
     PAN("Pan"),
+}
+
+private fun shapeNameFor(tool: Tool): String? = when (tool) {
+    Tool.RECT -> "rect"
+    Tool.OVAL -> "ellipse"
+    Tool.LINE -> "line"
+    Tool.ARROW -> "arrow"
+    Tool.TRIANGLE -> "triangle"
+    Tool.DIAMOND -> "diamond"
+    Tool.STAR -> "star"
+    else -> null
 }
 
 object InkPalette {
@@ -147,6 +167,7 @@ fun CanvasView(
     onTapText: (Float, Float) -> Unit,
     onAddTable: (Float, Float) -> Unit,
     onAddList: (Float, Float) -> Unit,
+    onAddChecklist: (Float, Float) -> Unit,
     onMoveObject: (CanvasObject, Float, Float) -> Unit,
     onSelect: (CanvasObject?) -> Unit,
     onErase: (CanvasObject) -> Unit,
@@ -158,6 +179,7 @@ fun CanvasView(
     val widthState = rememberUpdatedState(strokeWidth)
     val onAddTableState = rememberUpdatedState(onAddTable)
     val onAddListState = rememberUpdatedState(onAddList)
+    val onAddChecklistState = rememberUpdatedState(onAddChecklist)
     val onMoveObjectState = rememberUpdatedState(onMoveObject)
     val onSelectState = rememberUpdatedState(onSelect)
     val livePoints = remember { mutableStateListOf<InkPoint>() }
@@ -259,9 +281,10 @@ fun CanvasView(
                                 livePoints.add(sample)
                                 if ((ch.position - startPos).getDistance() > 2f) moved = true
                             }
-                            Tool.RECT, Tool.OVAL -> {
+                            Tool.RECT, Tool.OVAL, Tool.LINE, Tool.ARROW, Tool.TRIANGLE, Tool.DIAMOND, Tool.STAR -> {
                                 val w = transform.screenToWorld(ch.position)
-                                liveShape = LiveShape(startWorld, w, if (activeTool == Tool.RECT) "rect" else "ellipse")
+                                val shapeName = shapeNameFor(activeTool) ?: "rect"
+                                liveShape = LiveShape(startWorld, w, shapeName)
                             }
                             Tool.PAN -> {
                                 transform.offset += ch.position - ch.previousPosition
@@ -294,7 +317,7 @@ fun CanvasView(
                             if (pts.isNotEmpty()) onStroke(pts.toList(), strokeColor, strokeWidthNow)
                             livePoints.clear()
                         }
-                        Tool.RECT, Tool.OVAL -> {
+                        Tool.RECT, Tool.OVAL, Tool.LINE, Tool.ARROW, Tool.TRIANGLE, Tool.DIAMOND, Tool.STAR -> {
                             val shape = liveShape
                             liveShape = null
                             if (shape != null) {
@@ -311,6 +334,9 @@ fun CanvasView(
                         }
                         Tool.LIST -> {
                             if (!moved) onAddListState.value(startWorld.x, startWorld.y)
+                        }
+                        Tool.TODO -> {
+                            if (!moved) onAddChecklistState.value(startWorld.x, startWorld.y)
                         }
                         Tool.SELECT -> {
                             val target = dragObj
@@ -413,11 +439,15 @@ fun CanvasView(
                     ObjectKind.SHAPE -> {
                         val sp = InkCodec.shapeOf(obj.payloadJson) ?: ShapePayload()
                         val r = obj.rect ?: RectI()
-                        val tl = Offset(sx(r.x + ddx), sy(r.y + ddy))
-                        val sz = Size(r.w * sc, r.h * sc)
-                        val col = Color(sp.color.toInt())
-                        val style = Stroke(width = (sp.width * sc).coerceAtLeast(1f), cap = StrokeCap.Round, join = StrokeJoin.Round)
-                        if (sp.shape == "ellipse") drawOval(col, topLeft = tl, size = sz, style = style) else drawRect(col, topLeft = tl, size = sz, style = style)
+                        drawShape(
+                            canvas = drawContext.canvas.nativeCanvas,
+                            sp = sp,
+                            left = sx(r.x + ddx),
+                            top = sy(r.y + ddy),
+                            w = r.w * sc,
+                            h = r.h * sc,
+                            scale = sc,
+                        )
                     }
                     ObjectKind.STICKY -> {
                         val sp = InkCodec.stickyOf(obj.payloadJson) ?: StickyPayload()
@@ -456,11 +486,8 @@ fun CanvasView(
                             )
                         } else {
                             val sp = InkCodec.textOf(obj.payloadJson) ?: TextPayload()
-                            val paint = android.graphics.Paint().apply {
-                                isAntiAlias = true
-                                setColor(sp.color.toInt())
-                                textSize = sp.fontSize * sc
-                            }
+                            val paint = android.graphics.Paint()
+                            configureTextPaint(paint, sp, sp.fontSize * sc)
                             drawWrappedText(
                                 canvas = drawContext.canvas.nativeCanvas,
                                 text = sp.text,
@@ -469,6 +496,7 @@ fun CanvasView(
                                 paint = paint,
                                 maxWidth = maxOf(r.w.toFloat() * sc, 300f * sc),
                                 lineHeight = sp.fontSize * 1.35f * sc,
+                                highlightColor = highlightColorOf(sp),
                             )
                         }
                     }
@@ -536,10 +564,21 @@ fun CanvasView(
                 val top = minOf(shape.start.y, shape.end.y)
                 val w = abs(shape.end.x - shape.start.x)
                 val h = abs(shape.end.y - shape.start.y)
-                val tl = Offset(sx(left), sy(top))
-                val sz = Size(w * sc, h * sc)
-                val style = Stroke(width = (widthState.value * sc).coerceAtLeast(1f))
-                if (shape.shape == "ellipse") drawOval(Color(colorState.value.toInt()), tl, sz, style = style) else drawRect(Color(colorState.value.toInt()), tl, sz, style = style)
+                val direction = if ((shape.end.x - shape.start.x) * (shape.end.y - shape.start.y) < 0f) "trbl" else "tlbr"
+                drawShape(
+                    canvas = drawContext.canvas.nativeCanvas,
+                    sp = ShapePayload(
+                        shape = shape.shape,
+                        color = colorState.value,
+                        width = widthState.value,
+                        direction = direction,
+                    ),
+                    left = sx(left),
+                    top = sy(top),
+                    w = w * sc,
+                    h = h * sc,
+                    scale = sc,
+                )
             }
 
             if (objects.isEmpty() && bgSha.isNullOrBlank() && livePoints.isEmpty() && liveShape == null) {

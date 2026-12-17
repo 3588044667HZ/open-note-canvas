@@ -45,7 +45,9 @@ compose.desktop {
         jvmArgs += listOf("-Xmx768m", "-Dfile.encoding=UTF-8")
 
         nativeDistributions {
-            targetFormats(TargetFormat.Msi, TargetFormat.Deb)
+            // SQLDelight/JDBC needs java.sql; add modules missing from Compose's default jlink set.
+            modules("java.sql", "java.naming")
+            targetFormats(TargetFormat.Exe, TargetFormat.Msi, TargetFormat.Deb)
             packageName = "OpenNoteCanvas"
             packageVersion = "0.1.0"
             description = "Open Note Canvas Desktop"

@@ -24,6 +24,10 @@ cd ..\open-note-canvas-android; .\gradlew.bat :app:assembleDebug --no-daemon
 
 四个目录保持兄弟层级，客户端通过 Gradle composite build `includeBuild("../open-note-canvas-core")` 引用 core，无需额外发布步骤。
 
+## 备忘与路线图
+
+未来 AI 能力规划（MCP Server、AI 整理内容、公式由 AI 生成/渲染）与近期待做见 [`MEMO.md`](MEMO.md)。
+
 ## 阅读顺序
 
 1. `open-note-canvas-spec/GUIDE-启动.md`

@@ -19,6 +19,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -53,6 +55,7 @@ import com.opennote.canvas.core.toJson
 import data.CellStyle
 import data.ListPayload
 import data.PayloadCodec
+import data.SHAPE_KINDS
 import data.StickyPayload
 import data.TableCell
 import data.TableColumn
@@ -61,6 +64,7 @@ import data.TextPayload
 import data.defaultListPayload
 import data.defaultTablePayload
 import data.heightUnits
+import data.normalizeChecked
 import data.normalized
 import data.parseHexColor
 import data.widthUnits
@@ -226,8 +230,29 @@ fun EditorScreen(
                         ColorSwatch(hex, selected = vs.shapeColor == hex) { vs.shapeColor = hex }
                     }
                     Spacer(Modifier.width(6.dp))
-                    ToolbarButton(label = "Rect", selected = vs.shapeKind == "rect") { vs.shapeKind = "rect" }
-                    ToolbarButton(label = "Ellipse", selected = vs.shapeKind == "ellipse") { vs.shapeKind = "ellipse" }
+                    Box {
+                        ToolbarButton(label = "Shape: ${shapeLabel(vs.shapeKind)} ▾") { vs.shapePickerOpen = true }
+                        DropdownMenu(
+                            expanded = vs.shapePickerOpen,
+                            onDismissRequest = { vs.shapePickerOpen = false },
+                        ) {
+                            for (kind in SHAPE_KINDS) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            shapeLabel(kind),
+                                            fontWeight = if (vs.shapeKind == kind) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (vs.shapeKind == kind) InkBlue else InkSlate,
+                                        )
+                                    },
+                                    onClick = {
+                                        vs.shapeKind = kind
+                                        vs.shapePickerOpen = false
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
                 else -> {
                     for (hex in UiPalette.penColors) {
@@ -432,7 +457,7 @@ private fun ObjectInspector(
     val listPayload = if (obj.kind == ObjectKind.TEXT) PayloadCodec.list(obj.payloadJson) else null
     val kindLabel = when {
         obj.kind == ObjectKind.TABLE -> "Table"
-        listPayload != null -> "List"
+        listPayload != null -> if (listPayload.listStyle == "checklist") "Checklist" else "List"
         else -> when (obj.kind) {
             ObjectKind.STROKE -> "Stroke"
             ObjectKind.TEXT -> "Text"
@@ -489,37 +514,127 @@ private fun ObjectInspector(
     }
 }
 
+private fun shapeLabel(kind: String): String = when (kind) {
+    "rect" -> "Rect"
+    "ellipse" -> "Ellipse"
+    "line" -> "Line"
+    "arrow" -> "Arrow"
+    "triangle" -> "Triangle"
+    "diamond" -> "Diamond"
+    "star" -> "Star"
+    else -> kind.replaceFirstChar { it.uppercase() }
+}
+
 @Composable
 private fun TextObjectEditor(controller: AppController, canvasId: String, pageId: String, obj: CanvasObject) {
     val isSticky = obj.kind == ObjectKind.STICKY
-    val sticky = if (isSticky) PayloadCodec.sticky(obj.payloadJson) else null
-    val textPayload = PayloadCodec.text(obj.payloadJson)
-    val initialText = sticky?.text ?: textPayload.text
-    var text by remember(obj.id) { mutableStateOf(initialText) }
+    if (isSticky) {
+        val sticky = PayloadCodec.sticky(obj.payloadJson)
+        val initialText = sticky.text
+        var text by remember(obj.id) { mutableStateOf(initialText) }
 
-    // Debounced save: after the user stops typing for a moment, persist a new revision.
-    LaunchedEffect(obj.id, text) {
-        if (text == initialText) return@LaunchedEffect
-        delay(450)
-        val updated = if (isSticky) {
-            obj.copy(payloadJson = (sticky ?: StickyPayload()).copy(text = text).toJson(), revision = Revision())
-        } else {
-            obj.copy(payloadJson = textPayload.copy(text = text).toJson(), revision = Revision())
+        // Debounced save: after the user stops typing for a moment, persist a new revision.
+        LaunchedEffect(obj.id, text) {
+            if (text == initialText) return@LaunchedEffect
+            delay(450)
+            val updated = obj.copy(payloadJson = sticky.copy(text = text).toJson(), revision = Revision())
+            controller.saveObjectNow(canvasId, pageId, updated)
         }
-        controller.saveObjectNow(canvasId, pageId, updated)
+
+        Text("Note text", style = MaterialTheme.typography.labelMedium, color = MutedText)
+        Spacer(Modifier.height(4.dp))
+        OutlinedTextField(
+            value = text,
+            onValueChange = { text = it },
+            modifier = Modifier.fillMaxWidth().height(150.dp),
+            placeholder = { Text("Sticky note text…") },
+        )
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "color ${sticky.color} · saved after you pause typing",
+            style = MaterialTheme.typography.labelSmall, color = MutedText,
+        )
+        obj.rect?.let { Text("rect  x=${it.x}  y=${it.y}  w=${it.w}  h=${it.h}", style = MaterialTheme.typography.labelSmall, color = MutedText) }
+        return
     }
 
-    Text(if (isSticky) "Note text" else "Text content", style = MaterialTheme.typography.labelMedium, color = MutedText)
+    val initial = remember(obj.id) { PayloadCodec.text(obj.payloadJson) }
+    var payload by remember(obj.id) { mutableStateOf(initial) }
+    var savedPayload by remember(obj.id) { mutableStateOf(initial) }
+
+    fun latestObj(): CanvasObject =
+        controller.findPage(canvasId, pageId)?.objects?.firstOrNull { it.id == obj.id } ?: obj
+
+    fun persistNow(p: TextPayload) {
+        payload = p
+        savedPayload = p
+        val cur = latestObj()
+        controller.saveObjectNow(canvasId, pageId, cur.copy(payloadJson = p.toJson(), revision = Revision()))
+    }
+
+    LaunchedEffect(obj.id, payload) {
+        if (payload == savedPayload) return@LaunchedEffect
+        delay(450)
+        savedPayload = payload
+        val cur = latestObj()
+        controller.saveObjectNow(canvasId, pageId, cur.copy(payloadJson = payload.toJson(), revision = Revision()))
+    }
+
+    Text("Text content", style = MaterialTheme.typography.labelMedium, color = MutedText)
     Spacer(Modifier.height(4.dp))
     OutlinedTextField(
-        value = text,
-        onValueChange = { text = it },
+        value = payload.text,
+        onValueChange = { payload = payload.copy(text = it) },
         modifier = Modifier.fillMaxWidth().height(150.dp),
-        placeholder = { Text(if (isSticky) "Sticky note text…" else "Type text…") },
+        placeholder = { Text("Type text…") },
+    )
+    Spacer(Modifier.height(6.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        ToolbarButton(label = "Bold", selected = payload.bold) {
+            persistNow(payload.copy(bold = !payload.bold))
+        }
+        ToolbarButton(label = "Italic", selected = payload.italic) {
+            persistNow(payload.copy(italic = !payload.italic))
+        }
+        ToolbarButton(label = "Underline", selected = payload.underline) {
+            persistNow(payload.copy(underline = !payload.underline))
+        }
+    }
+    Spacer(Modifier.height(2.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("Font size", style = MaterialTheme.typography.labelMedium, color = MutedText, modifier = Modifier.padding(end = 6.dp))
+        ToolbarButton(label = "−") {
+            persistNow(payload.copy(fontSize = (payload.fontSize - 2.0).coerceIn(8.0, 72.0)))
+        }
+        Text("${payload.fontSize.toInt()}", style = MaterialTheme.typography.labelMedium, color = InkSlate)
+        ToolbarButton(label = "+") {
+            persistNow(payload.copy(fontSize = (payload.fontSize + 2.0).coerceIn(8.0, 72.0)))
+        }
+    }
+    Spacer(Modifier.height(4.dp))
+    Text("Highlight", style = MaterialTheme.typography.labelMedium, color = MutedText)
+    Spacer(Modifier.height(4.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        ToolbarButton(label = "None", selected = payload.highlight.isEmpty()) {
+            persistNow(payload.copy(highlight = ""))
+        }
+        for (hex in UiPalette.highlightColors) {
+            ColorSwatch(hex, selected = payload.highlight == hex) {
+                persistNow(payload.copy(highlight = hex))
+            }
+        }
+    }
+    Text(
+        "Yellow · Green · Blue · Pink",
+        style = MaterialTheme.typography.labelSmall, color = MutedText,
     )
     Spacer(Modifier.height(6.dp))
     Text(
-        if (isSticky) "color ${sticky?.color ?: ""} · saved after you pause typing" else "color ${textPayload.color} · size ${textPayload.fontSize.toInt()}",
+        "color ${payload.color} · size ${payload.fontSize.toInt()}" +
+            (if (payload.bold) " · bold" else "") +
+            (if (payload.italic) " · italic" else "") +
+            (if (payload.underline) " · underline" else "") +
+            (if (payload.highlight.isNotEmpty()) " · highlight ${payload.highlight}" else ""),
         style = MaterialTheme.typography.labelSmall, color = MutedText,
     )
     obj.rect?.let { Text("rect  x=${it.x}  y=${it.y}  w=${it.w}  h=${it.h}", style = MaterialTheme.typography.labelSmall, color = MutedText) }
@@ -674,12 +789,14 @@ private fun TableObjectEditor(controller: AppController, canvasId: String, pageI
 @Composable
 private fun ListObjectEditor(controller: AppController, canvasId: String, pageId: String, obj: CanvasObject) {
     val initial = remember(obj.id) { PayloadCodec.list(obj.payloadJson) ?: defaultListPayload() }
+    val initialChecked = normalizeChecked(initial.checked, initial.items.size)
     var itemsText by remember(obj.id) { mutableStateOf(initial.items.joinToString("\n")) }
     var listStyle by remember(obj.id) { mutableStateOf(initial.listStyle) }
     var fontSize by remember(obj.id) { mutableStateOf(initial.fontSize) }
-    var savedPayload by remember(obj.id) { mutableStateOf(initial) }
+    var checked by remember(obj.id) { mutableStateOf(initialChecked) }
+    var savedPayload by remember(obj.id) { mutableStateOf(initial.copy(checked = initialChecked)) }
 
-    fun buildPayload(style: String, text: String, size: Double): ListPayload {
+    fun buildPayload(style: String, text: String, size: Double, checkedList: List<Boolean>): ListPayload {
         val items = if (text.isEmpty()) emptyList() else text.split("\n")
         return initial.copy(
             listStyle = style,
@@ -687,6 +804,7 @@ private fun ListObjectEditor(controller: AppController, canvasId: String, pageId
             fontSize = size,
             color = initial.color,
             itemSpacing = initial.itemSpacing,
+            checked = normalizeChecked(checkedList, items.size),
         )
     }
 
@@ -694,18 +812,27 @@ private fun ListObjectEditor(controller: AppController, canvasId: String, pageId
         controller.findPage(canvasId, pageId)?.objects?.firstOrNull { it.id == obj.id } ?: obj
 
     fun applyPayload(p: ListPayload, immediate: Boolean) {
-        itemsText = p.items.joinToString("\n")
-        listStyle = p.listStyle
-        fontSize = p.fontSize
-        savedPayload = p
+        val norm = p.copy(checked = normalizeChecked(p.checked, p.items.size))
+        itemsText = norm.items.joinToString("\n")
+        listStyle = norm.listStyle
+        fontSize = norm.fontSize
+        checked = norm.checked
+        savedPayload = norm
         if (immediate) {
             val cur = latestObj()
-            controller.saveObjectNow(canvasId, pageId, cur.copy(payloadJson = p.toJson(), revision = Revision()))
+            controller.saveObjectNow(canvasId, pageId, cur.copy(payloadJson = norm.toJson(), revision = Revision()))
         }
     }
 
-    val current = buildPayload(listStyle, itemsText, fontSize)
-    LaunchedEffect(obj.id, itemsText, listStyle, fontSize) {
+    fun toggleChecked(index: Int) {
+        val next = checked.toMutableList()
+        while (next.size <= index) next.add(false)
+        next[index] = !next[index]
+        applyPayload(buildPayload(listStyle, itemsText, fontSize, next), immediate = true)
+    }
+
+    val current = buildPayload(listStyle, itemsText, fontSize, checked)
+    LaunchedEffect(obj.id, itemsText, listStyle, fontSize, checked) {
         if (current == savedPayload) return@LaunchedEffect
         delay(450)
         savedPayload = current
@@ -717,10 +844,13 @@ private fun ListObjectEditor(controller: AppController, canvasId: String, pageId
     Spacer(Modifier.height(4.dp))
     Row(verticalAlignment = Alignment.CenterVertically) {
         ToolbarButton(label = "Bullet", selected = listStyle == "bullet") {
-            applyPayload(buildPayload("bullet", itemsText, fontSize), immediate = true)
+            applyPayload(buildPayload("bullet", itemsText, fontSize, checked), immediate = true)
         }
         ToolbarButton(label = "Numbered", selected = listStyle == "numbered") {
-            applyPayload(buildPayload("numbered", itemsText, fontSize), immediate = true)
+            applyPayload(buildPayload("numbered", itemsText, fontSize, checked), immediate = true)
+        }
+        ToolbarButton(label = "Checklist", selected = listStyle == "checklist") {
+            applyPayload(buildPayload("checklist", itemsText, fontSize, checked), immediate = true)
         }
     }
     Spacer(Modifier.height(4.dp))
@@ -728,15 +858,54 @@ private fun ListObjectEditor(controller: AppController, canvasId: String, pageId
         Text("Font size", style = MaterialTheme.typography.labelMedium, color = MutedText, modifier = Modifier.padding(end = 6.dp))
         ToolbarButton(label = "−") {
             val next = (fontSize - 2.0).coerceIn(8.0, 48.0)
-            applyPayload(buildPayload(listStyle, itemsText, next), immediate = true)
+            applyPayload(buildPayload(listStyle, itemsText, next, checked), immediate = true)
         }
         Text("${fontSize.toInt()}", style = MaterialTheme.typography.labelMedium, color = InkSlate)
         ToolbarButton(label = "+") {
             val next = (fontSize + 2.0).coerceIn(8.0, 48.0)
-            applyPayload(buildPayload(listStyle, itemsText, next), immediate = true)
+            applyPayload(buildPayload(listStyle, itemsText, next, checked), immediate = true)
         }
     }
     Spacer(Modifier.height(6.dp))
+    if (listStyle == "checklist") {
+        val previewItems = if (itemsText.isEmpty()) emptyList() else itemsText.split("\n")
+        val previewChecked = normalizeChecked(checked, previewItems.size)
+        Text("Checklist items", style = MaterialTheme.typography.labelMedium, color = MutedText)
+        Spacer(Modifier.height(4.dp))
+        for ((idx, item) in previewItems.withIndex()) {
+            val isOn = previewChecked.getOrElse(idx) { false }
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .padding(end = 6.dp)
+                        .background(if (isOn) InkBlue else Color.White, RoundedCornerShape(4.dp))
+                        .border(1.dp, InkBlue, RoundedCornerShape(4.dp))
+                        .clickable { toggleChecked(idx) }
+                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        if (isOn) "✓" else " ",
+                        color = if (isOn) Color.White else InkBlue,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Text(
+                    item.ifEmpty { "(empty)" },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isOn) MutedText else InkSlate,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+    }
     Text("Items (one per line)", style = MaterialTheme.typography.labelMedium, color = MutedText)
     Spacer(Modifier.height(4.dp))
     OutlinedTextField(
@@ -747,7 +916,13 @@ private fun ListObjectEditor(controller: AppController, canvasId: String, pageId
     )
     Spacer(Modifier.height(6.dp))
     Text(
-        "color ${initial.color} · size ${fontSize.toInt()} · ${if (listStyle == "numbered") "numbered" else "bullet"} · saved after you pause typing",
+        "color ${initial.color} · size ${fontSize.toInt()} · " +
+            when (listStyle) {
+                "numbered" -> "numbered"
+                "checklist" -> "checklist (${normalizeChecked(checked, if (itemsText.isEmpty()) 0 else itemsText.split("\n").size).count { it }} checked)"
+                else -> "bullet"
+            } +
+            " · saved after you pause typing",
         style = MaterialTheme.typography.labelSmall,
         color = MutedText,
     )

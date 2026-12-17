@@ -179,6 +179,73 @@ fun runUiSmoke(args: Array<String>): Int {
             )
             ctl.saveObjectNow(nb.id, pg.id, listObj)
             listId = listObj.id
+            val checklistPayload = ListPayload(
+                listStyle = "checklist",
+                items = listOf("Done task", "Pending task", "Another task"),
+                color = "#FF111827",
+                fontSize = 20.0,
+                itemSpacing = 6.0,
+                checked = listOf(true, false, false),
+            )
+            ctl.saveObjectNow(
+                nb.id,
+                pg.id,
+                CanvasObject(
+                    id = newId(),
+                    kind = ObjectKind.TEXT,
+                    layerId = "ink",
+                    z = "7",
+                    rect = RectI(80, 5, 320, 110),
+                    payloadJson = checklistPayload.toJson(),
+                    revision = Revision(),
+                ),
+            )
+            ctl.saveObjectNow(
+                nb.id,
+                pg.id,
+                CanvasObject(
+                    id = newId(),
+                    kind = ObjectKind.TEXT,
+                    layerId = "ink",
+                    z = "8",
+                    rect = RectI(80, 195, 340, 90),
+                    payloadJson = TextPayload(
+                        text = "Bold highlighted",
+                        color = "#FF111827",
+                        fontSize = 24.0,
+                        bold = true,
+                        underline = true,
+                        highlight = "#FFFFF59D",
+                    ).toJson(),
+                    revision = Revision(),
+                ),
+            )
+            ctl.saveObjectNow(
+                nb.id,
+                pg.id,
+                CanvasObject(
+                    id = newId(),
+                    kind = ObjectKind.SHAPE,
+                    layerId = "ink",
+                    z = "9",
+                    rect = RectI(740, 250, 150, 120),
+                    payloadJson = ShapePayload(shape = "triangle", stroke = "#FF16A34A", fill = null, strokeWidth = 2.5, direction = "tlbr").toJson(),
+                    revision = Revision(),
+                ),
+            )
+            ctl.saveObjectNow(
+                nb.id,
+                pg.id,
+                CanvasObject(
+                    id = newId(),
+                    kind = ObjectKind.SHAPE,
+                    layerId = "ink",
+                    z = "10",
+                    rect = RectI(740, 400, 160, 90),
+                    payloadJson = ShapePayload(shape = "arrow", stroke = "#FFEA580C", fill = null, strokeWidth = 2.5, direction = "tlbr").toJson(),
+                    revision = Revision(),
+                ),
+            )
         }
         val nb = ctl.tree.first()
         val page = nb.sections.first().pages.first()
@@ -286,6 +353,27 @@ fun runUiSmoke(args: Array<String>): Int {
             pass("editor.table.list.render", "03-editor.png re-rendered after drag (${finalEditorSize} bytes) with table rect=${tableAfter.rect} and list rect=${listAfter.rect} -> ${File(outDir, "03-editor.png").absolutePath}")
         } else {
             fail("editor.table.list.render", "table/list missing or PNG too small ($finalEditorSize bytes)")
+        }
+        val finalObjects = ctl.findPage(nb.id, page.id)?.objects?.filter { !it.deleted } ?: emptyList()
+        val smokeChecklist = finalObjects.firstOrNull { o -> PayloadCodec.list(o.payloadJson)?.listStyle == "checklist" }
+        val smokeChecklistPayload = smokeChecklist?.let { PayloadCodec.list(it.payloadJson) }
+        val smokeShapeKinds = finalObjects.filter { it.kind == ObjectKind.SHAPE }.map { PayloadCodec.shape(it.payloadJson).shape }
+        val smokeStyled = finalObjects.firstOrNull { o ->
+            val tp = PayloadCodec.text(o.payloadJson)
+            tp.bold && tp.highlight == "#FFFFF59D" && tp.text.isNotBlank()
+        }
+        if (finalEditorSize > 5000 && smokeChecklistPayload?.checked?.any { it } == true &&
+            smokeShapeKinds.contains("triangle") && smokeShapeKinds.contains("arrow") && smokeStyled != null
+        ) {
+            pass(
+                "editor.content.render",
+                "03-editor.png includes checklist (checked=${smokeChecklistPayload.checked}), shapes=$smokeShapeKinds, bold/highlight text '${PayloadCodec.text(smokeStyled.payloadJson).text}' -> ${File(outDir, "03-editor.png").absolutePath}",
+            )
+        } else {
+            fail(
+                "editor.content.render",
+                "content objects missing in final screenshot: checklist=${smokeChecklistPayload?.checked} shapes=$smokeShapeKinds styled=${smokeStyled != null} size=$finalEditorSize",
+            )
         }
         if (movedDx == 50L && movedDy == 40L && tableAfterPayload?.rows == 4 && tableAfterPayload.cols == 4 &&
             tableAfterPayload.cells.any { it.r == 0 && it.c == 0 && it.text == "Name" } &&

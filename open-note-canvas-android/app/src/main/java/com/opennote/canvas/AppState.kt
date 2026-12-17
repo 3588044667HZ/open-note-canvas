@@ -40,6 +40,7 @@ import com.opennote.canvas.data.StickyPayload
 import com.opennote.canvas.data.StrokePayload
 import com.opennote.canvas.data.TablePayload
 import com.opennote.canvas.data.TextPayload
+import com.opennote.canvas.data.defaultChecklist
 import com.opennote.canvas.data.defaultList
 import com.opennote.canvas.data.defaultTable
 import com.opennote.canvas.data.guessMime
@@ -595,7 +596,10 @@ class AppState(context: Context) {
         val w = kotlin.math.abs(x2 - x1)
         val h = kotlin.math.abs(y2 - y1)
         if (w < 4f || h < 4f) return
-        val payload = InkCodec.shapeToJson(ShapePayload(shape = shape, color = color, width = width))
+        val direction = if ((x2 - x1) * (y2 - y1) < 0f) "trbl" else "tlbr"
+        val payload = InkCodec.shapeToJson(
+            ShapePayload(shape = shape, color = color, width = width, direction = direction),
+        )
         val obj = CanvasObject(
             id = newId(),
             kind = ObjectKind.SHAPE,
@@ -609,7 +613,7 @@ class AppState(context: Context) {
         refreshLocal()
     }
 
-    fun confirmText(req: TextRequest, text: String) {
+    fun confirmText(req: TextRequest, text: String, style: TextPayload = TextPayload()) {
         val page = currentPage ?: return
         val canvasId = openNotebookId ?: return
         val r = repo ?: return
@@ -627,7 +631,7 @@ class AppState(context: Context) {
             )
         } else {
             val lines = content.split('\n')
-            val fontSize = 28f
+            val fontSize = style.fontSize.coerceIn(8f, 96f)
             val longest = lines.maxOf { it.length }.coerceAtLeast(4)
             val w = (longest * fontSize * 0.62f + 24f).coerceAtMost(900f)
             val h = lines.size * fontSize * 1.35f + 16f
@@ -637,7 +641,7 @@ class AppState(context: Context) {
                 layerId = "text",
                 z = nextZ(page),
                 rect = RectI(req.x.toLong(), req.y.toLong(), w.toLong(), h.toLong()),
-                payloadJson = InkCodec.textToJson(TextPayload(text = content, fontSize = fontSize)),
+                payloadJson = InkCodec.textToJson(style.copy(text = content, fontSize = fontSize)),
                 revision = Revision(),
             )
         }
@@ -660,6 +664,16 @@ class AppState(context: Context) {
         val canvasId = openNotebookId ?: return
         val r = repo ?: return
         val obj = defaultList(x, y).copy(z = nextZ(page))
+        val saved = r.saveObject(page.id, obj, canvasId)
+        refreshLocal()
+        selectObject(saved.id)
+    }
+
+    fun addChecklist(x: Float, y: Float) {
+        val page = currentPage ?: return
+        val canvasId = openNotebookId ?: return
+        val r = repo ?: return
+        val obj = defaultChecklist(x, y).copy(z = nextZ(page))
         val saved = r.saveObject(page.id, obj, canvasId)
         refreshLocal()
         selectObject(saved.id)
@@ -709,8 +723,22 @@ class AppState(context: Context) {
         val canvasId = openNotebookId ?: return
         val r = repo ?: return
         val clock = r.syncEngine.nextClock(canvasId)
+        val norm = list.normalized()
         val newObj = obj.copy(
-            payloadJson = InkCodec.listToJson(list),
+            payloadJson = InkCodec.listToJson(norm),
+            revision = Revision(clock, r.deviceId),
+        )
+        r.saveObject(page.id, newObj, canvasId)
+        refreshLocal()
+    }
+
+    fun updateText(obj: CanvasObject, payload: TextPayload) {
+        val page = currentPage ?: return
+        val canvasId = openNotebookId ?: return
+        val r = repo ?: return
+        val clock = r.syncEngine.nextClock(canvasId)
+        val newObj = obj.copy(
+            payloadJson = InkCodec.textToJson(payload),
             revision = Revision(clock, r.deviceId),
         )
         r.saveObject(page.id, newObj, canvasId)

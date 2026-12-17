@@ -43,6 +43,7 @@ import com.opennote.canvas.AppState
 import com.opennote.canvas.PdfImport
 import com.opennote.canvas.TextRequest
 import com.opennote.canvas.core.ObjectKind
+import com.opennote.canvas.data.TextPayload
 
 @Composable
 fun AppRoot(app: AppState) {
@@ -70,9 +71,9 @@ fun AppRoot(app: AppState) {
             TextEntryDialog(
                 req = req,
                 onDismiss = { app.pendingText = null },
-                onConfirm = { text ->
+                onConfirm = { text, style ->
                     app.pendingText = null
-                    app.confirmText(req, text)
+                    app.confirmText(req, text, style)
                 },
             )
         }
@@ -193,23 +194,30 @@ fun PairScreen(app: AppState) {
 fun TextEntryDialog(
     req: TextRequest,
     onDismiss: () -> Unit,
-    onConfirm: (String) -> Unit,
+    onConfirm: (String, TextPayload) -> Unit,
 ) {
     var text by remember { mutableStateOf("") }
+    var style by remember { mutableStateOf(TextPayload()) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (req.kind == ObjectKind.STICKY) "New sticky note" else "New text") },
         text = {
-            OutlinedTextField(
-                value = text,
-                onValueChange = { text = it },
-                label = { Text("Content") },
-                minLines = 2,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                if (req.kind != ObjectKind.STICKY) {
+                    TextStyleControls(style = style, onChange = { style = it })
+                    Spacer(Modifier.height(6.dp))
+                }
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    label = { Text("Content") },
+                    minLines = 2,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         },
         confirmButton = {
-            TextButton(onClick = { onConfirm(text) }, enabled = text.isNotBlank()) { Text("Add") }
+            TextButton(onClick = { onConfirm(text, style) }, enabled = text.isNotBlank()) { Text("Add") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )

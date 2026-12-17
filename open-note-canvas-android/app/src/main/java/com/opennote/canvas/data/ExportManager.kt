@@ -251,12 +251,7 @@ class ExportManager(
             }
             ObjectKind.SHAPE -> {
                 val sp = InkCodec.shapeOf(obj.payloadJson) ?: ShapePayload()
-                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    style = Paint.Style.STROKE
-                    color = sp.color.toInt()
-                    strokeWidth = sp.width.coerceAtLeast(1f)
-                }
-                if (sp.shape == "ellipse") canvas.drawOval(rect, paint) else canvas.drawRect(rect, paint)
+                drawShape(canvas, sp, rect.left, rect.top, rect.width(), rect.height(), 1f)
             }
             ObjectKind.STICKY -> {
                 val sp = InkCodec.stickyOf(obj.payloadJson) ?: StickyPayload()
@@ -284,10 +279,8 @@ class ExportManager(
                     return
                 }
                 val sp = InkCodec.textOf(obj.payloadJson) ?: TextPayload()
-                val tp = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                    color = sp.color.toInt()
-                    textSize = sp.fontSize
-                }
+                val tp = Paint()
+                configureTextPaint(tp, sp, sp.fontSize)
                 drawWrappedText(
                     canvas,
                     sp.text,
@@ -296,6 +289,7 @@ class ExportManager(
                     tp,
                     maxOf(rect.width(), 400f),
                     sp.fontSize * 1.35f,
+                    highlightColorOf(sp),
                 )
             }
             ObjectKind.TABLE -> {

@@ -569,6 +569,142 @@ fun runSelftest(args: Array<String>): Int {
             ctl.syncNow()
         }
 
+        // --------------------------------------------------- content pack: checklist / shapes / text style
+        val cpPage = runBlocking { ctl.createPage(nb.id, sec.id, "Content Pack") } ?: error("content pack page not created")
+        val checkPayload = ListPayload(
+            listStyle = "checklist",
+            items = listOf("Task A", "Task B", "Task C"),
+            color = "#FF111827",
+            fontSize = 20.0,
+            itemSpacing = 6.0,
+            checked = listOf(false, true, false),
+        )
+        val checkObj = obj(
+            ObjectKind.TEXT,
+            listRect(80.0, 80.0),
+            checkPayload.toJson(),
+            z = "1",
+            layer = "ink",
+        )
+        val checkCreated = ctl.saveObjectNow(nb.id, cpPage.id, checkObj)
+        val checkDecoded = checkCreated?.let { PayloadCodec.list(it.payloadJson) }
+        val legacyList = PayloadCodec.list("""{"listStyle":"bullet","items":["Old A","Old B"],"color":"#FF111827","fontSize":20.0,"itemSpacing":6.0}""")
+        check.check(
+            "checklist.created",
+            checkCreated != null && checkCreated.kind == ObjectKind.TEXT && checkCreated.layerId == "ink" &&
+                checkCreated.rect == RectI(80L, 80L, 320L, 140L) &&
+                checkDecoded?.listStyle == "checklist" && checkDecoded.items == listOf("Task A", "Task B", "Task C") &&
+                checkDecoded.checked == listOf(false, true, false) && checkDecoded.fontSize == 20.0 &&
+                legacyList != null && legacyList.listStyle == "bullet" && legacyList.checked.isEmpty() && legacyList.items == listOf("Old A", "Old B"),
+            "checklist rect=${checkCreated?.rect} items=${checkDecoded?.items?.size} checked=${checkDecoded?.checked}; legacy bullet JSON decodes with checked=empty",
+        )
+
+        val checkCur = ctl.findPage(nb.id, cpPage.id)?.objects?.firstOrNull { it.id == checkObj.id }
+            ?: error("checklist object missing after create")
+        val checkToggledPayload = (PayloadCodec.list(checkCur.payloadJson) ?: checkPayload).copy(checked = listOf(true, true, false))
+        val checkToggled = ctl.saveObjectNow(
+            nb.id,
+            cpPage.id,
+            checkCur.copy(payloadJson = checkToggledPayload.toJson(), revision = Revision()),
+        )
+        val checkToggledDecoded = checkToggled?.let { PayloadCodec.list(it.payloadJson) }
+        check.check(
+            "checklist.toggled",
+            checkToggled != null && checkToggled.rect == RectI(80L, 80L, 320L, 140L) &&
+                checkToggledDecoded?.listStyle == "checklist" &&
+                checkToggledDecoded.checked == listOf(true, true, false) &&
+                checkToggledDecoded.items == listOf("Task A", "Task B", "Task C") &&
+                checkToggled.revision.clock > checkCur.revision.clock,
+            "checked [false,true,false] -> [true,true,false]; clock ${checkCur.revision.clock} -> ${checkToggled?.revision?.clock}",
+        )
+
+        val cpShapeSpecs = listOf(
+            Triple("triangle", "tlbr", RectI(460, 60, 200, 120)),
+            Triple("arrow", "trbl", RectI(460, 200, 220, 110)),
+            Triple("line", "trbl", RectI(700, 40, 180, 91)),
+            Triple("diamond", "tlbr", RectI(720, 190, 150, 120)),
+            Triple("star", "tlbr", RectI(720, 340, 160, 150)),
+        )
+        val cpShapeObjects = cpShapeSpecs.mapIndexed { i, (shape, direction, rect) ->
+            val payload = ShapePayload(shape = shape, stroke = "#FF2563EB", fill = null, strokeWidth = 2.5, direction = direction)
+            obj(ObjectKind.SHAPE, rect, payload.toJson(), z = "${i + 2}", layer = "ink")
+        }
+        val cpShapesSaved = cpShapeObjects.all { ctl.saveObjectNow(nb.id, cpPage.id, it) != null }
+        val cpLocalShapes = ctl.findPage(nb.id, cpPage.id)?.objects?.filter { it.kind == ObjectKind.SHAPE } ?: emptyList()
+        val cpShapeDecoded = cpLocalShapes.associate { it.id to PayloadCodec.shape(it.payloadJson) }
+        check.check(
+            "shapes.new.created",
+            cpShapesSaved && cpLocalShapes.size == 5 &&
+                cpShapeSpecs.all { (shape, direction, _) ->
+                    val match = cpLocalShapes.firstOrNull { o -> cpShapeDecoded[o.id]?.shape == shape }
+                    match != null && cpShapeDecoded[match.id]?.direction == direction && match.kind == ObjectKind.SHAPE && match.layerId == "ink"
+                },
+            "shapes=${cpLocalShapes.map { cpShapeDecoded[it.id]?.shape + ":" + cpShapeDecoded[it.id]?.direction }}",
+        )
+        val arrowObj = cpLocalShapes.firstOrNull { o -> cpShapeDecoded[o.id]?.shape == "arrow" } ?: error("arrow missing")
+        val arrowRectBefore = arrowObj.rect ?: error("arrow rect missing")
+        val movedArrow = ctl.saveObjectNow(nb.id, cpPage.id, movedObject(arrowObj, 55.0, -25.0))
+        val movedArrowDecoded = movedArrow?.let { PayloadCodec.shape(it.payloadJson) }
+        check.check(
+            "shapes.new.moved",
+            movedArrow != null &&
+                movedArrow.rect == RectI(arrowRectBefore.x + 55L, arrowRectBefore.y - 25L, arrowRectBefore.w, arrowRectBefore.h) &&
+                movedArrowDecoded?.shape == "arrow" && movedArrowDecoded.direction == "trbl",
+            "arrow rect ${arrowRectBefore} -> ${movedArrow?.rect}; direction=${movedArrowDecoded?.direction}",
+        )
+
+        val styledPayload = TextPayload(
+            text = "Styled Bold Text",
+            color = "#FF111827",
+            fontSize = 26.0,
+            bold = true,
+            italic = true,
+            underline = true,
+            highlight = "#FFFFF59D",
+        )
+        val styledObj = obj(ObjectKind.TEXT, RectI(80, 260, 320, 120), styledPayload.toJson(), z = "8", layer = "ink")
+        val styledSaved = ctl.saveObjectNow(nb.id, cpPage.id, styledObj)
+        val styledDecoded = styledSaved?.let { PayloadCodec.text(it.payloadJson) }
+        check.check(
+            "text.style.saved",
+            styledSaved != null && styledDecoded == styledPayload &&
+                styledDecoded.bold && styledDecoded.italic && styledDecoded.underline && styledDecoded.highlight == "#FFFFF59D",
+            "bold/italic/underline/highlight fields persisted; highlight=${styledDecoded?.highlight}",
+        )
+
+        runBlocking {
+            ctl.syncNow()
+            val sync2cp = repo2.sync(nb.id)
+            val cpObjs2 = store2.getPage(cpPage.id)?.objects?.filter { !it.deleted } ?: emptyList()
+            val check2 = cpObjs2.firstOrNull { it.id == checkObj.id }?.let { PayloadCodec.list(it.payloadJson) }
+            check.check(
+                "checklist.synced",
+                sync2cp.success && check2 != null && check2.listStyle == "checklist" &&
+                    check2.items == listOf("Task A", "Task B", "Task C") &&
+                    check2.checked == listOf(true, true, false),
+                "device2 checklist style=${check2?.listStyle} checked=${check2?.checked} sync=${sync2cp.success}",
+            )
+            val shapes2 = cpObjs2.filter { it.kind == ObjectKind.SHAPE }
+                .associate { it.id to PayloadCodec.shape(it.payloadJson) }
+            val arrow2 = cpObjs2.firstOrNull { it.id == arrowObj.id }
+            val expectedShapes = setOf("triangle", "arrow", "line", "diamond", "star")
+            check.check(
+                "shapes.new.synced",
+                sync2cp.success && shapes2.values.map { it.shape }.toSet() == expectedShapes &&
+                    shapes2[arrowObj.id]?.direction == "trbl" &&
+                    arrow2?.rect == movedArrow?.rect &&
+                    shapes2.values.any { it.shape == "triangle" && it.direction == "tlbr" } &&
+                    shapes2.values.any { it.shape == "star" && it.direction == "tlbr" },
+                "device2 shapes=${shapes2.values.map { it.shape + ":" + it.direction }} arrowRect=${arrow2?.rect}",
+            )
+            val styled2 = cpObjs2.firstOrNull { it.id == styledObj.id }?.let { PayloadCodec.text(it.payloadJson) }
+            check.check(
+                "text.style.synced",
+                sync2cp.success && styled2 == styledPayload,
+                "device2 text style bold=${styled2?.bold} italic=${styled2?.italic} underline=${styled2?.underline} highlight=${styled2?.highlight}",
+            )
+        }
+
         // -------------------------------------------------------------- export ZIP + PDF
         val finalPage = ctl.findPage(nb.id, page.id) ?: error("page missing before export")
         val finalObjectCount = finalPage.objects.count { !it.deleted }
@@ -607,6 +743,21 @@ fun runSelftest(args: Array<String>): Int {
                 tlPageJsonText.contains("Alpha") && tlPageJsonText.contains("Beta"),
             "pages/${tlPage.id.take(8)}…/page.json embeds table + list payloadJson (${tlPageJsonText.length} chars)",
         )
+        val cpPageJsonText = ZipFile(zipFile).use { zf ->
+            zf.getInputStream(zf.getEntry("pages/${cpPage.id}/page.json"))?.readBytes()?.decodeToString() ?: ""
+        }
+        check.check(
+            "content.export.zip",
+            cpPageJsonText.contains(checkObj.id) && cpPageJsonText.contains(styledObj.id) &&
+                cpPageJsonText.contains("checklist") && cpPageJsonText.contains("checked") &&
+                cpPageJsonText.contains("Task A") && cpPageJsonText.contains("Task B") && cpPageJsonText.contains("Task C") &&
+                cpPageJsonText.contains("triangle") && cpPageJsonText.contains("arrow") &&
+                cpPageJsonText.contains("line") && cpPageJsonText.contains("diamond") && cpPageJsonText.contains("star") &&
+                cpPageJsonText.contains("trbl") && cpPageJsonText.contains("bold") &&
+                cpPageJsonText.contains("highlight") && cpPageJsonText.contains("#FFFFF59D") &&
+                cpPageJsonText.contains("Styled Bold Text"),
+            "pages/${cpPage.id.take(8)}…/page.json embeds checklist checked[], new shapes/direction, bold+highlight text (${cpPageJsonText.length} chars)",
+        )
 
         val pdfOut = File(exportDir, "selftest-notebook.pdf")
         val pdfRes = runBlocking { ctl.exportNotebookPdf(nb.id, pdfOut) }
@@ -625,6 +776,23 @@ fun runSelftest(args: Array<String>): Int {
             pdfRes != null && pdfPages >= 2 && pdfText.contains("Header A+") && pdfText.contains("Cell 1,1") &&
                 pdfText.contains("Alpha") && pdfText.contains("Beta") && pdfText.contains("1."),
             "PDF pages=$pdfPages text=${pdfText.length} chars; contains table cells + numbered list markers/items",
+        )
+        val pdfHasBoldFont = runCatching {
+            Loader.loadPDF(pdfOut).use { doc ->
+                (0 until doc.numberOfPages).any { i ->
+                    val res = doc.getPage(i).resources
+                    val names = res?.fontNames?.toList() ?: emptyList()
+                    names.any { name ->
+                        res.getFont(name)?.name?.contains("Bold") == true
+                    }
+                }
+            }
+        }.getOrDefault(false)
+        check.check(
+            "content.export.pdf",
+            pdfRes != null && pdfText.contains("Task A") && pdfText.contains("Task B") && pdfText.contains("Task C") &&
+                pdfText.contains("Styled Bold Text") && pdfHasBoldFont,
+            "PDF pages=$pdfPages contains checklist items + styled text; bold font resource=$pdfHasBoldFont",
         )
 
         // --------------------------------------------------- import ZIP into a fresh store

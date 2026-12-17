@@ -37,6 +37,10 @@ data class TextPayload(
     val text: String = "",
     val color: String = "#FF111827",
     val fontSize: Double = 24.0,
+    val bold: Boolean = false,
+    val italic: Boolean = false,
+    val underline: Boolean = false,
+    val highlight: String = "",
 )
 
 @Serializable
@@ -52,6 +56,7 @@ data class ShapePayload(
     val stroke: String = "#FF2563EB",
     val fill: String? = null,
     val strokeWidth: Double = 2.5,
+    val direction: String = "tlbr",
 )
 
 @Serializable
@@ -118,7 +123,15 @@ data class ListPayload(
     val color: String = "#FF111827",
     val fontSize: Double = 20.0,
     val itemSpacing: Double = 6.0,
+    val checked: List<Boolean> = emptyList(),
 )
+
+val SHAPE_KINDS: List<String> = listOf("rect", "ellipse", "line", "arrow", "triangle", "diamond", "star")
+
+fun normalizeChecked(checked: List<Boolean>, count: Int): List<Boolean> =
+    List(count.coerceAtLeast(0)) { checked.getOrElse(it) { false } }
+
+fun ListPayload.normalizedChecked(): List<Boolean> = normalizeChecked(checked, items.size)
 
 fun TablePayload.normalized(): TablePayload {
     val fixedRows = rows.coerceAtLeast(1)
@@ -145,6 +158,12 @@ fun TablePayload.heightUnits(): Double = rowHeights.sumOf { it }
 fun defaultTablePayload(): TablePayload = TablePayload()
 
 fun defaultListPayload(): ListPayload = ListPayload()
+
+fun defaultChecklistPayload(): ListPayload = ListPayload(
+    listStyle = "checklist",
+    items = listOf("Item 1", "Item 2", "Item 3"),
+    checked = listOf(false, false, false),
+)
 
 fun tableRect(x: Double, y: Double, payload: TablePayload = defaultTablePayload()): RectI {
     val n = payload.normalized()

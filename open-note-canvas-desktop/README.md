@@ -62,13 +62,18 @@ cd F:\open-note-workspace\projects\open-note-canvas-desktop
   8. `table.list.created` / `drag.move.single.save` / `device2.table.list.moved` / `table.list.edited`：
      创建默认 4×4 表格与 3 项列表、模拟拖拽平移（预览不落库、释放只保存一次）、同步到第二台设备校验移动后 rect 与 payload 保留、
      编辑单元格文本/加行/编号列表并重算 rect
-  9. `export.zip.*`：SPEC-001 目录布局打包 zip（manifest.json / notebooks/ / pages/ / assets/ / ink/），
+  9. 内容增强包（Content Pack）：`checklist.created` / `checklist.toggled`（checklist 3 项含 checked、旧 bullet JSON 仍可解码为 checked=empty、
+     勾选切换生成更高 clock）/ `checklist.synced`（第二台设备看到 listStyle=checklist 与 checked）、
+     `shapes.new.created` / `shapes.new.moved` / `shapes.new.synced`（line/arrow/triangle/diamond/star + direction trbl/tlbr，
+     拖拽平移保留 payload 并同步）、`text.style.saved` / `text.style.synced`（bold/italic/underline/highlight 保存与同步）、
+     `content.export.zip` / `content.export.pdf`（ZIP page.json 含 checked/新图形/bold/highlight 字段，PDF 提取 checklist 条目与样式文本且含 Bold 字体）
+  10. `export.zip.*`：SPEC-001 目录布局打包 zip（manifest.json / notebooks/ / pages/ / assets/ / ink/），
      校验 zip 条目与 page.json 内容；`export.zip.tablelist` 校验 table/list payloadJson 进入导出；
      `export.pdf` / `export.pdf.tablelist`：PDFBox 导出 PDF，校验 `%PDF-` 文件头、页数以及表格单元格与列表条目文本可提取
-  10. `import.zip.roundtrip` / `import.zip.tablelist`：zip 解压 → `ExportFormat.import` → 全新 LocalStore + 资源目录，
+  11. `import.zip.roundtrip` / `import.zip.tablelist`：zip 解压 → `ExportFormat.import` → 全新 LocalStore + 资源目录，
      校验页/对象/资源完整还原（含移动后的表格/列表 payload 与 rect）
-  11. `rename.synced` / `softdelete.page.synced` / `softdelete.section.synced`：重命名与软删除（op + 服务端 API）同步到第二台设备
-  12. `localstore.reopen`：关闭后重新打开 `desktop.db`，数据仍在
+  12. `rename.synced` / `softdelete.page.synced` / `softdelete.section.synced`：重命名与软删除（op + 服务端 API）同步到第二台设备
+  13. `localstore.reopen`：关闭后重新打开 `desktop.db`，数据仍在
 
 ## UI 离屏冒烟（`--smoke-ui`，可选）
 
@@ -79,19 +84,28 @@ cd F:\open-note-workspace\projects\open-note-canvas-desktop
 用 Compose `ImageComposeScene` 在无窗口/无显示器的情况下把三个界面真实渲染成 PNG
 （`build/ui-smoke/01-pair.png`、`02-library.png`、`03-editor.png`），并向编辑器画布发送合成鼠标拖拽事件：
 验证 Pen 工具产生笔迹对象，再用 Select 工具拖拽预置的表格，确认 rect 平移且 payload 保留；
-最终 `03-editor.png` 重新渲染为拖拽后的画面（含表格、列表与 Inspector 表格编辑器）。
+预置对象包含带勾选项的 checklist、三角形、箭头与粗体/高亮文本，`editor.content.render` 校验这些内容进入最终画面；
+最终 `03-editor.png` 重新渲染为拖拽后的画面（含表格、列表、checklist、新图形、样式文本与 Inspector）。
 输出 `PASS ui.*` 并以 0 退出；同样使用临时 home 和 5056 私有服务器，结束后停服清理。
 
 ## 打包
 
 ```powershell
+# EXE 安装包（推荐 Windows）
+.\gradlew.bat packageExe --no-daemon
+# 产物: build\compose\binaries\main\exe\OpenNoteCanvas-0.1.0.exe
+
+# MSI 安装包
 .\gradlew.bat packageMsi --no-daemon
 # 产物: build\compose\binaries\main\msi\OpenNoteCanvas-0.1.0.msi
-# 同时生成 app image: build\compose\binaries\main\app\OpenNoteCanvas\
+
+# 免安装目录版（app image，内含可直接运行的 OpenNoteCanvas.exe）
+.\gradlew.bat createDistributable --no-daemon
+# 产物目录: build\compose\binaries\main\app\OpenNoteCanvas\
 ```
 
-已验证在无预装 WiX 的机器上 `packageMsi` 会自动下载 WiX 3.11 并成功产出 MSI（约 80 MB；app image 约 125 MB）。
-macOS 上可用 `./gradlew packageDmg`（`nativeDistributions` 已配置 `Msi` 与 `Deb` 目标格式）。
+已验证在无预装 WiX 的机器上 `packageExe` / `packageMsi` 会自动下载 WiX 3.11 并成功产出安装包（EXE / MSI 约 80 MB；app image 约 125 MB）。
+macOS 上可用 `./gradlew packageDmg`（`nativeDistributions` 已配置 `Exe`、`Msi` 与 `Deb` 目标格式）。
 
 ## 功能
 
@@ -119,16 +133,19 @@ macOS 上可用 `./gradlew packageDmg`（`nativeDistributions` 已配置 `Msi` �
 
 ### 4. Editor UI（Compose Canvas / Skiko）
 - 无限画布：滚轮缩放（以光标为锚点，10%–1200%）；右键/中键拖动或 Hand 工具平移；左下角快捷键提示；右下角缩放控件
-- 工具：**Hand / Pen / Text / Sticky / Shape(Rect|Ellipse) / Table / List / Select / Erase**
+- 工具：**Hand / Pen / Text / Sticky / Shape(Rect|Ellipse|Line|Arrow|Triangle|Diamond|Star) / Table / List / Todo / Select / Erase**
   - Pen：鼠标拖动绘制笔迹（颜色 6 色、线宽 Thin 2 / Medium 3 / Thick 8），采样点包含 `x,y,p(=1.0),t(ms),tilt(=0.0)`，
     payload 为 `{"brush":"pen","color":"#AARRGGBB","width":..,"points":[...]}`；`rect` 为包围盒；`z` 递增
   - Text：点击创建文本对象并自动切到 Select，右侧 Inspector 输入文本（450ms 防抖保存新 revision）
   - Sticky：点击创建便签（5 色可选），文本在 Inspector 中编辑
-  - Shape：拖动绘制矩形/椭圆（颜色可选）
+  - Shape：拖动绘制矩形/椭圆/直线/箭头/三角形/菱形/五角星（颜色可选；工具栏下拉选择 7 种形状，
+    拖动时实时预览所选形状；line/arrow 按拖动方向 dx*dy<0 记为 `trbl`，否则 `tlbr`）
   - Table：点击创建默认 4×4 表格（layerId `table`，`ObjectKind.TABLE`，列宽 120 / 行高 42，
     rect `{x,y,w=480,h=168}`，payload 见下）；创建后自动切到 Select 并选中
   - List：点击创建默认项目符号列表（`ObjectKind.TEXT`，layerId `ink`，rect `{x,y,w=320,h=140}`，
     items `["Item 1","Item 2","Item 3"]`，payload 含 `listStyle`+`items` 以区别于普通文本）；创建后自动切到 Select 并选中
+  - Todo：点击创建 checklist（`ObjectKind.TEXT`，layerId `ink`，rect `{x,y,w=320,h=140}`，
+    `listStyle="checklist"`，items `["Item 1","Item 2","Item 3"]`，checked `[false,false,false]`）；创建后自动切到 Select 并选中
   - Select：点击命中测试选中对象（虚线框高亮，含 TABLE 与列表型 TEXT）；按住对象拖动实时预览平移，
     释放时只调用一次 `saveObject` 持久化新 revision 与 rect（TEXT/STICKY/SHAPE/IMAGE/TABLE 平移 rect x/y，
     STROKE 同时平移 payload 全部点与 rect）；仅点击不移动只选中、不保存；`Delete`/`Backspace` 或 Erase 工具删除
@@ -137,12 +154,16 @@ macOS 上可用 `./gradlew packageDmg`（`nativeDistributions` 已配置 `Msi` �
 - Inspector：选中对象的属性与删除；未选中时显示页面信息、背景资源与 PDF 页码导航（`< Prev` / `Next >` / Clear background）
   - 表格：标题显示 `Table`，点击单元格网格选中后编辑文本（450ms 防抖保存），`+ Row` / `- Row` / `+ Column` / `- Column`
     修改维度并重算 rect（`w=sum(columns.width)`、`h=sum(rowHeights)`），均经 `saveObject` 产生新 clock 并同步
-  - 列表：标题显示 `List`，多行文本框编辑 items（每行一项）、`Bullet` / `Numbered` 切换、字号 `−` / `+`，同样防抖/即时保存
-  - 普通文本/便签保持原有 `TextObjectEditor`
+  - 列表：标题显示 `List` / `Checklist`（checklist 样式时），多行文本框编辑 items（每行一项）、`Bullet` / `Numbered` / `Checklist` 切换、
+    字号 `−` / `+`；checklist 时显示每项复选框控件可逐项勾选（立即保存），items 行增删时 checked 自动补 false / 截断，同样防抖/即时保存
+  - 普通文本：`TextObjectEditor` 增加 Bold / Italic / Underline 切换、字号 `−` / `+`，以及 Highlight 色块
+    None / Yellow `#FFFFF59D` / Green `#FFC8E6C9` / Blue `#FFBBDEFB` / Pink `#FFF8BBD0`，保存均产生新 clock；便签不变
 - 渲染：笔迹（二次贝塞尔平滑、圆头圆角）；文本（`TextMeasurer` + `drawText`）；便签（圆角矩形 + 阴影 + 文本）；
-  矩形/椭圆；图片（缓存解码 `ImageBitmap`，按 rect 绘制，缺失时占位）；表格（表头/表体填充、单元格 style.fill 覆盖、
+  矩形/椭圆/line/arrow/triangle/diamond/star（line/arrow 支持 direction，箭头带实心三角箭头，其余形状沿用 fill/stroke 规则）；
+  图片（缓存解码 `ImageBitmap`，按 rect 绘制，缺失时占位）；表格（表头/表体填充、单元格 style.fill 覆盖、
   网格线、单元格文本 padding 6 且自动换行裁剪、表头/粗体/斜体/颜色）；列表（`•` 或 `1.` 标记列 26 单位、
-  剩余宽度悬挂缩进换行、字号/颜色/itemSpacing、行高约 `fontSize*1.35`）；PDF/图片页面背景（按背景资源像素尺寸 × 0.75 世界单位成帧）
+  剩余宽度悬挂缩进换行、字号/颜色/itemSpacing、行高约 `fontSize*1.35`；checklist 在标记列绘制 16×16 圆角方框，
+  已勾选项绘制对勾）；文本样式（粗体/斜体/下划线，highlight 非空时逐行绘制高亮背景矩形）；PDF/图片页面背景（按背景资源像素尺寸 × 0.75 世界单位成帧）
 
 #### Table / List payload（与 Android 共用，世界单位）
 
@@ -151,11 +172,25 @@ macOS 上可用 `./gradlew packageDmg`（`nativeDistributions` 已配置 `Msi` �
 ```
 
 ```json
-{"listStyle":"bullet","items":["Item 1","Item 2","Item 3"],"color":"#FF111827","fontSize":20.0,"itemSpacing":6.0}
+{"listStyle":"bullet","items":["Item 1","Item 2","Item 3"],"color":"#FF111827","fontSize":20.0,"itemSpacing":6.0,"checked":[]}
+```
+
+```json
+{"listStyle":"checklist","items":["Item 1","Item 2","Item 3"],"checked":[false,false,true],"color":"#FF111827","fontSize":20.0,"itemSpacing":6.0}
+```
+
+```json
+{"text":"Styled text","color":"#FF111827","fontSize":24.0,"bold":true,"italic":false,"underline":true,"highlight":"#FFFFF59D"}
+```
+
+```json
+{"shape":"arrow","stroke":"#FF2563EB","fill":null,"strokeWidth":2.5,"direction":"tlbr"}
 ```
 
 - `PayloadCodec.table(json)` / `PayloadCodec.list(json)`：`list` 仅在 JSON 含 `items` 或 `listStyle` 时返回非空；
   `PayloadCodec.text(json)` 忽略未知键，不影响普通文本 payload；`PayloadCodec.encode` 支持 `TablePayload` / `ListPayload`。
+- 向后兼容：缺省 `checked` 解码为 `emptyList()`（按 false 处理），`direction` 缺省为 `"tlbr"`，
+  `bold`/`italic`/`underline` 缺省 `false`，`highlight` 缺省 `""`；`listStyle` 为 `"bullet" | "numbered" | "checklist"`。
 - 空单元格可省略；渲染/PDF 将缺失单元格视为空字符串。颜色为 `#AARRGGBB`。
 
 ### 5. 资源（Assets）
@@ -172,7 +207,8 @@ macOS 上可用 `./gradlew packageDmg`（`nativeDistributions` 已配置 `Msi` �
   `pages/<id>/page.json`、`pages/<id>/ink/<sha>.pb.zst`（每页笔迹 payload 聚合块）、`assets/<sha256>`），
   再用 `java.util.zip` 打包到所选位置（默认 Downloads，文件名带时间戳）
 - 导入 ZIP：安全解压（拒绝路径穿越）→ `ExportFormat.import` → `LocalStore.saveState` + 资源复制到本地 `assets/`
-- 导出 PDF：PDFBox 按页绘制背景图、笔迹、文本、便签、矩形/椭圆、图片、表格（填充/网格线/单元格文本）与列表（标记+换行条目）到 `.pdf`（A4 横向 842×595 pt，有背景时用背景帧尺寸）
+- 导出 PDF：PDFBox 按页绘制背景图、笔迹、文本（粗体/斜体/下划线变体字体、下划线、逐行高亮背景矩形）、便签、
+  矩形/椭圆/line/arrow/triangle/diamond/star、图片、表格（填充/网格线/单元格文本）与列表/checklist（标记/圆角复选框+对勾 + 换行条目）到 `.pdf`（A4 横向 842×595 pt，有背景时用背景帧尺寸）
 
 ## 数据位置
 

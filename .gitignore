@@ -17,3 +17,6 @@ Thumbs.db
 
 # Local environments (should not live in this repo)
 .venv/
+
+# Local build artifacts / installers
+dist/
