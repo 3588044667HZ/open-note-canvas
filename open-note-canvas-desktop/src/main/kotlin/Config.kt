@@ -42,6 +42,7 @@ class AppPaths(val home: File) {
     val dbFile = File(home, "desktop.db")
     val assetsDir = File(home, "assets")
     val pdfPagesFile = File(home, "pdf-pages.json")
+    val activityFile = File(home, "recent.json")
     val tmpDir = File(home, "tmp")
 
     fun ensure() {

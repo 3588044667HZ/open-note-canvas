@@ -42,14 +42,14 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-enum class HomeTab { NOTES, CLOUD }
+enum class HomeTab { HOME, NOTES, CLOUD }
 
 @Composable
 fun LibraryScreen(controller: AppController, onOpenPage: (String, String) -> Unit) {
     var selectedNotebookId by remember { mutableStateOf<String?>(controller.tree.firstOrNull()?.id) }
     var prompt by remember { mutableStateOf<PromptSpec?>(null) }
     var confirm by remember { mutableStateOf<ConfirmSpec?>(null) }
-    var homeTab by remember { mutableStateOf(HomeTab.NOTES) }
+    var homeTab by remember { mutableStateOf(HomeTab.HOME) }
     var unifiedSearchOpen by remember { mutableStateOf(false) }
 
     // Keep selection valid when notebooks are deleted/imported.
@@ -61,6 +61,26 @@ fun LibraryScreen(controller: AppController, onOpenPage: (String, String) -> Uni
 
     val selectedNotebook: CanvasNotebook? = controller.tree.firstOrNull { it.id == selectedNotebookId }
 
+    fun quickNewNote() {
+        controller.scope.launch {
+            if (controller.tree.none { !it.deleted }) {
+                controller.createNotebook("My Notebook")
+            }
+            val targetNotebook = controller.tree.firstOrNull { !it.deleted } ?: return@launch
+            if (targetNotebook.sections.none { !it.deleted }) {
+                controller.createSection(targetNotebook.id, "Notes")
+            }
+            val notebook = controller.findNotebook(targetNotebook.id) ?: return@launch
+            val section = notebook.sections.firstOrNull { !it.deleted } ?: return@launch
+            val created = controller.createPage(
+                notebook.id,
+                section.id,
+                "Page ${section.pages.count { !it.deleted } + 1}",
+            )
+            if (created != null) onOpenPage(notebook.id, created.id)
+        }
+    }
+
     Column(Modifier.fillMaxSize().background(PanelBg)) {
         // ------------------------------------------------------------- top bar
         Row(
@@ -69,6 +89,7 @@ fun LibraryScreen(controller: AppController, onOpenPage: (String, String) -> Uni
         ) {
             Text("Open Note Canvas", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = InkSlate)
             Spacer(Modifier.width(14.dp))
+            ToolbarButton(label = "Home", selected = homeTab == HomeTab.HOME) { homeTab = HomeTab.HOME }
             ToolbarButton(label = "Notes", selected = homeTab == HomeTab.NOTES) { homeTab = HomeTab.NOTES }
             ToolbarButton(label = "Cloud Library", selected = homeTab == HomeTab.CLOUD) { homeTab = HomeTab.CLOUD }
             ToolbarButton(label = "Search all") { unifiedSearchOpen = true }
@@ -148,6 +169,20 @@ fun LibraryScreen(controller: AppController, onOpenPage: (String, String) -> Uni
         MessageBanner(controller.message) { controller.dismissMessage() }
         HorizontalDivider(color = PanelBorder)
 
+        if (homeTab == HomeTab.HOME) {
+            HomeScreen(
+                controller = controller,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                onOpenReading = { entry ->
+                    homeTab = HomeTab.CLOUD
+                    controller.cloudLibrary.requestOpenFile(entry.toLibraryFile())
+                },
+                onOpenNote = { note -> onOpenPage(note.notebookId, note.pageId) },
+                onOpenCloudLibrary = { homeTab = HomeTab.CLOUD },
+                onOpenNotes = { homeTab = HomeTab.NOTES },
+                onNewNote = { quickNewNote() },
+            )
+        } else {
         Row(Modifier.weight(1f).fillMaxWidth()) {
             // ------------------------------------------------------ notebooks list
             Column(Modifier.width(320.dp).fillMaxHeight().background(Color.White)) {
@@ -325,6 +360,7 @@ fun LibraryScreen(controller: AppController, onOpenPage: (String, String) -> Uni
                     }
                 }
             }
+        }
         }
         }
     }

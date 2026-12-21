@@ -50,8 +50,11 @@ enum class ReaderLoadState { LOADING, READY, ERROR }
 class PdfReaderController(
     private val cloud: CloudLibraryController,
     val file: LibraryFile,
+    val initialPage: Int? = null,
 ) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    private var progressSha: String = file.sha256
 
     private var loadJob: Job? = null
     private var renderJob: Job? = null
@@ -215,6 +218,7 @@ class PdfReaderController(
         clearHistory()
         pageIndex = 0
         pageCount = 0
+        progressSha = file.sha256
         zoom = READER_MIN_ZOOM
         pan = PanOffset.Zero
         releaseDocument()
@@ -245,13 +249,17 @@ class PdfReaderController(
             runCatching { layer.prepare() }
             pdfDoc = doc
             textLayer = layer
-            pageCount = doc.pageCount
-            pageIndex = 0
-            pageGeometry = layer.geometryFor(0) ?: PdfPageGeometry(612f, 792f)
+            val total = doc.pageCount
+            val store = cloud.app.activityStore
+            val startIndex = store.savedPageFor(file, initialPage, total)
+            pageCount = total
+            pageIndex = startIndex
+            pageGeometry = layer.geometryFor(startIndex) ?: PdfPageGeometry(612f, 792f)
+            store.recordReadingOpen(file, pageIndex = startIndex, pageCount = total)
             loadState = ReaderLoadState.READY
             loadProgress = null
             renderCurrent()
-            loadTextForPage(0)
+            loadTextForPage(startIndex)
             loadAnnotations()
             loadOutline()
         } catch (e: CancellationException) {
@@ -472,6 +480,7 @@ class PdfReaderController(
         val idx = index.coerceIn(0, pageCount - 1)
         if (idx == pageIndex) return
         pageIndex = idx
+        cloud.app.activityStore.updatePdfProgress(file.id, progressSha, idx, pageCount)
         zoom = READER_MIN_ZOOM
         pan = PanOffset.Zero
         bitmap = null
@@ -505,6 +514,14 @@ class PdfReaderController(
                     annotationsError = null
                     message = null
                     errorMessage = null
+                    if (res.sha256 != progressSha) {
+                        progressSha = res.sha256
+                        if (pageIndex != 0) {
+                            goToPage(0)
+                        } else {
+                            cloud.app.activityStore.updatePdfProgress(file.id, progressSha, 0, pageCount)
+                        }
+                    }
                 } else {
                     contentChanged = false
                     annotations = sortedAnnotations(res.annotations)

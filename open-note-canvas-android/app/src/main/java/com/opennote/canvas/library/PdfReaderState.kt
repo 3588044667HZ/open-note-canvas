@@ -111,6 +111,8 @@ class PdfReaderState(
     private val deleteAnnotationRemote: suspend (id: String) -> LibraryAnnotationDeleteResult,
     private val clearAnnotationsRemote: suspend () -> LibraryAnnotationsClearResult,
     private val onToast: (String) -> Unit,
+    private val initialPage: Int = 0,
+    private val onPageChanged: (Int, Int) -> Unit = { _, _ -> },
 ) {
     var ui by mutableStateOf(PdfReaderUiState())
         private set
@@ -138,6 +140,7 @@ class PdfReaderState(
     private var viewportH = 0
     private val lastProgressEmit = AtomicLong(0L)
     private val history = AnnotationHistory(AnnotationHistory.DEFAULT_MAX)
+    private var resumePage: Int = initialPage.coerceAtLeast(0)
 
     init {
         start()
@@ -223,14 +226,16 @@ class PdfReaderState(
                     throw IOException("PDF has no displayable pages")
                 }
                 session = opened
-                val size = withContext(io) { opened.pageSize(0) }
+                val startPage = PdfProgressRules.resolveInitialPage(resumePage, count)
+                resumePage = startPage
+                val size = withContext(io) { opened.pageSize(startPage) }
                 update {
                     it.copy(
                         loading = false,
                         error = null,
                         loadProgress = null,
                         pageCount = count,
-                        pageIndex = 0,
+                        pageIndex = startPage,
                         bitmap = null,
                         pageLoading = true,
                         pageError = null,
@@ -242,6 +247,7 @@ class PdfReaderState(
                         outlineLoading = true,
                     )
                 }
+                notifyPageChanged(startPage, count)
                 if (viewportW > 0 && viewportH > 0) renderCurrent()
                 refreshAnnotations()
                 preloadCurrentPageText()
@@ -357,12 +363,13 @@ class PdfReaderState(
             update { it.copy(panelOpen = false) }
             return
         }
-        val target = index.coerceIn(0, count - 1)
-        if (target == ui.pageIndex) {
+        val target = PdfProgressRules.targetPage(ui.pageIndex, index, count)
+        if (target == null) {
             update { it.copy(panelOpen = false) }
             return
         }
         renderSeq++
+        resumePage = target
         update {
             it.copy(
                 pageIndex = target,
@@ -378,6 +385,12 @@ class PdfReaderState(
         }
         renderCurrent()
         preloadCurrentPageText()
+        notifyPageChanged(target, count)
+    }
+
+    private fun notifyPageChanged(pageIndex: Int, pageCount: Int) {
+        val progress = PdfProgressRules.progressForPage(pageIndex, pageCount) ?: return
+        runCatching { onPageChanged(progress.first, progress.second) }
     }
 
     fun previousPage() = goToPage(ui.pageIndex - 1)

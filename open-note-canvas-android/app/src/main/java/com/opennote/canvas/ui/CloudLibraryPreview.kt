@@ -54,6 +54,7 @@ fun CloudLibraryPreviewOverlay(
     onClose: () -> Unit,
     onOpenAsCanvasNote: ((LibraryFile) -> Unit)? = null,
     pdfImporting: Boolean = false,
+    initialPage: Int = 0,
 ) {
     if (file.effectivePreviewKind == "pdf") {
         PdfAnnotationReaderOverlay(
@@ -62,6 +63,7 @@ fun CloudLibraryPreviewOverlay(
             onClose = onClose,
             onOpenAsCanvasNote = onOpenAsCanvasNote,
             pdfImporting = pdfImporting,
+            initialPage = initialPage,
         )
     } else {
         Dialog(

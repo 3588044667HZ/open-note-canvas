@@ -10,6 +10,7 @@ import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerButtons
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.unit.Density
+import com.opennote.canvas.core.LibraryFile
 import com.opennote.canvas.core.ObjectKind
 import com.opennote.canvas.core.RectI
 import com.opennote.canvas.core.Revision
@@ -261,11 +262,43 @@ fun runUiSmoke(args: Array<String>): Int {
         val nb = ctl.tree.first()
         val page = nb.sections.first().pages.first()
 
-        // 3) Library screen
+        // 3) Home screen (default after pairing): empty state first, then populated with history
+        val emptyHistory = ctl.activityStore.readingEntries.isEmpty() && ctl.activityStore.noteEntries.isEmpty()
+        val (emptyHomeSize, emptyHomeScene) = renderScene("02-home-empty", 1440, 900, outDir) { OpenNoteApp(ctl) }
+        emptyHomeScene.close()
+        if (emptyHomeSize > 5000 && emptyHistory) {
+            pass("home.empty.screen", "default Home rendered 1440x900 PNG with empty history (${emptyHomeSize} bytes) -> ${File(outDir, "02-home-empty.png").absolutePath}")
+        } else {
+            fail("home.empty.screen", "PNG too small or history not empty (size=$emptyHomeSize, emptyHistory=$emptyHistory)")
+        }
+        ctl.recordNoteOpened(nb.id, page.id)
+        ctl.activityStore.recordReadingOpen(
+            LibraryFile(
+                id = "smoke-reading-file",
+                name = "Smoke Reading.pdf",
+                ext = "pdf",
+                previewKind = "pdf",
+                mime = "application/pdf",
+                size = 2048L,
+                sha256 = "a".repeat(64),
+                folderPath = "/Docs",
+            ),
+            pageIndex = 1,
+            pageCount = 3,
+        )
         val (libSize, libScene) = renderScene("02-library", 1440, 900, outDir) { OpenNoteApp(ctl) }
         libScene.close()
-        if (libSize > 5000) pass("library.screen", "rendered 1440x900 PNG (${libSize} bytes) -> ${File(outDir, "02-library.png").absolutePath}")
-        else fail("library.screen", "PNG too small ($libSize bytes)")
+        val smokeHomeData = ctl.activityStore.homeData(ctl.tree)
+        val smokeReading = smokeHomeData.reading.firstOrNull()
+        val smokeNote = smokeHomeData.notes.firstOrNull { it.pageId == page.id }
+        if (libSize > 5000 && smokeReading?.fileId == "smoke-reading-file" && smokeReading.pageIndex == 1 &&
+            smokeReading.pageCount == 3 && smokeReading.folderPath == "/Docs" &&
+            smokeNote != null && smokeNote.pageTitle == "Smoke Page" && smokeNote.path == "UI Smoke Notebook / Section A"
+        ) {
+            pass("home.screen", "default Home rendered 1440x900 PNG (${libSize} bytes) with Continue Reading '${smokeReading.name}' Page ${smokeReading.pageIndex + 1} / ${smokeReading.pageCount} and Recent Note '${smokeNote.pageTitle}' (${smokeNote.path}) -> ${File(outDir, "02-library.png").absolutePath}")
+        } else {
+            fail("home.screen", "Home render/data mismatch (size=$libSize, reading=${smokeReading?.fileId}/${smokeReading?.pageIndex}/${smokeReading?.pageCount}, note=${smokeNote?.pageTitle}/${smokeNote?.path})")
+        }
 
         // 4) Editor screen + synthetic pen drag
         val before = ctl.findPage(nb.id, page.id)?.objects?.count { it.kind == ObjectKind.STROKE } ?: 0

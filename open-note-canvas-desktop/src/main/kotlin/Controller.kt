@@ -22,6 +22,7 @@ import com.opennote.canvas.core.TreeApi
 import com.opennote.canvas.core.newId
 import com.opennote.canvas.core.toJson
 import app.cash.sqldelight.db.SqlDriver
+import data.ActivityStore
 import data.AssetManager
 import data.CloudLibraryController
 import data.ExportZipResult
@@ -104,6 +105,7 @@ class AppController(val paths: AppPaths) {
     private val driver: SqlDriver
     val store: LocalStore
     val assets: AssetManager
+    val activityStore: ActivityStore
     private val cloudLibraryDelegate = lazy { CloudLibraryController(this) }
     val cloudLibrary: CloudLibraryController by cloudLibraryDelegate
 
@@ -113,6 +115,7 @@ class AppController(val paths: AppPaths) {
 
     init {
         paths.ensure()
+        activityStore = ActivityStore(paths.activityFile)
         driver = createJvmDriver(paths.dbFile.absolutePath)
         store = LocalStore(driver)
         assets = AssetManager(paths, store) { config }
@@ -746,6 +749,21 @@ class AppController(val paths: AppPaths) {
     }
 
     // ------------------------------------------------------------------ lookups
+
+    /**
+     * Records that the user entered the Editor for [pageId] (local "Recent Notes" history).
+     * Titles are resolved from the current tree; returns false when the page does not exist.
+     */
+    fun recordNoteOpened(notebookId: String, pageId: String): Boolean {
+        val nb = findNotebook(notebookId) ?: return false
+        if (nb.deleted) return false
+        val sec = nb.sections.firstOrNull { s ->
+            !s.deleted && s.pages.any { !it.deleted && it.id == pageId }
+        } ?: return false
+        val pg = sec.pages.firstOrNull { !it.deleted && it.id == pageId } ?: return false
+        activityStore.recordNoteOpen(nb.id, sec.id, pg.id, nb.title, sec.title, pg.title)
+        return true
+    }
 
     fun findNotebook(id: String?): CanvasNotebook? = tree.firstOrNull { it.id == id }
 

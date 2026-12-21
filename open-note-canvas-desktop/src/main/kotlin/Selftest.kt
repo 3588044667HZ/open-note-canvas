@@ -29,8 +29,28 @@ import com.opennote.canvas.core.newId
 import com.opennote.canvas.core.openJvmStore
 import com.opennote.canvas.core.sha256Hex
 import com.opennote.canvas.core.toJson
+import data.ACTIVITY_HOME_LIMIT
+import data.ACTIVITY_NOTES_LIMIT
+import data.ACTIVITY_READING_LIMIT
+import data.ActivitySnapshot
+import data.ActivityStore
 import data.DEFAULT_NOTE_SEARCH_LIMIT
 import data.ImagePayload
+import data.NoteEntry
+import data.ReadingEntry
+import data.buildHomeData
+import data.clampPageIndex
+import data.decodeActivity
+import data.encodeActivity
+import data.normalizeNotes
+import data.normalizeReading
+import data.readingProgressLabel
+import data.readingTypeLabel
+import data.recordNote
+import data.recordReading
+import data.resolveRecentNotes
+import data.savedPageIndex
+import data.updatePdfProgress
 import data.LibraryTransfer
 import data.ListPayload
 import data.MAX_PDF_IMPORT_PAGES
@@ -3713,6 +3733,602 @@ fun runSelftest(args: Array<String>): Int {
                     protectedErr != null && protectedErr.message?.contains("password", ignoreCase = true) == true &&
                     tooLargeErr != null && tooLargeErr.message?.contains("too large", ignoreCase = true) == true,
                 "empty='${emptyErr?.message}'; corrupt='${corruptErr?.message?.take(60)}…'; protected='${protectedErr?.message?.take(60)}…'; tooLarge='${tooLargeErr?.message}'",
+            )
+        }
+
+        // ------------------------------- Recent/Home activity store (stage 5, pure + local store)
+        run {
+            val shaA = "a".repeat(64)
+            val shaB = "b".repeat(64)
+            fun lf(
+                id: String,
+                sha: String = shaA,
+                name: String = "$id.pdf",
+                path: String? = null,
+                kind: String = "pdf",
+                ext: String = "pdf",
+            ) = LibraryFile(id = id, name = name, ext = ext, previewKind = kind, sha256 = sha, size = 100, folderPath = path, rev = 1)
+
+            check.check(
+                "activity.clamp",
+                clampPageIndex(0, 0) == 0 && clampPageIndex(5, 0) == 0 && clampPageIndex(-3, 0) == 0 &&
+                    clampPageIndex(-2, 5) == 0 && clampPageIndex(0, 5) == 0 && clampPageIndex(3, 5) == 3 &&
+                    clampPageIndex(4, 5) == 4 && clampPageIndex(5, 5) == 4 && clampPageIndex(99, 5) == 4 &&
+                    clampPageIndex(2, 1) == 0,
+                "clampPageIndex -> 0..pageCount-1; pageCount<=0 -> 0 (-2/5->0, 5/5->4, 99/5->4, 5/0->0)",
+            )
+
+            val fA = lf("file-a", name = "Alpha.pdf", path = "/Research", kind = "pdf")
+            val fA2 = fA.copy(name = "Alpha Renamed.pdf", folderPath = "/Research/Sub")
+            val fB = lf("file-b", sha = shaB, name = "Beta.txt", kind = "text", ext = "txt")
+            val fC = lf("file-c", sha = shaB, name = "Gamma.md", kind = "markdown", ext = "md")
+            var rl = emptyList<ReadingEntry>()
+            rl = recordReading(rl, fA, pageIndex = 2, pageCount = 10, now = 1000L)
+            rl = recordReading(rl, fB, pageIndex = 0, pageCount = 0, now = 2000L)
+            rl = recordReading(rl, fC, pageIndex = 0, pageCount = 0, now = 3000L)
+            val order1 = rl.map { it.fileId } == listOf("file-c", "file-b", "file-a")
+            rl = recordReading(rl, fA2, pageIndex = 4, pageCount = 10, now = 4000L)
+            val dedupOk = rl.size == 3 && rl.map { it.fileId } == listOf("file-a", "file-c", "file-b")
+            val aEntry = rl.first()
+            val reopenedOk = aEntry.name == "Alpha Renamed.pdf" && aEntry.folderPath == "/Research/Sub" &&
+                aEntry.pageIndex == 4 && aEntry.pageCount == 10 && aEntry.lastReadAt == 4000L &&
+                aEntry.previewKind == "pdf" && aEntry.ext == "pdf" && aEntry.folderId == null
+            rl = recordReading(rl, fA2, pageIndex = null, pageCount = 10, now = 4500L)
+            val keepSaved = rl.first().pageIndex == 4 && rl.first().lastReadAt == 4500L
+            var capList = emptyList<ReadingEntry>()
+            for (i in 1..35) {
+                capList = recordReading(capList, lf("cap-$i", name = "cap-$i.pdf"), pageIndex = 0, pageCount = 1, now = 10_000L + i)
+            }
+            val capOk = capList.size == ACTIVITY_READING_LIMIT && ACTIVITY_READING_LIMIT == 30 &&
+                capList.first().fileId == "cap-35" && capList.last().fileId == "cap-6" &&
+                capList.none { it.fileId == "cap-1" || it.fileId == "cap-5" } &&
+                capList.map { it.lastReadAt } == capList.map { it.lastReadAt }.sortedDescending()
+            var small = emptyList<ReadingEntry>()
+            small = recordReading(small, lf("s-1"), now = 1L, cap = 2)
+            small = recordReading(small, lf("s-2"), now = 2L, cap = 2)
+            small = recordReading(small, lf("s-3"), now = 3L, cap = 2)
+            val customCapOk = small.size == 2 && small.map { it.fileId } == listOf("s-3", "s-2")
+            check.check(
+                "activity.reading.record.order.dedupe.cap",
+                order1 && dedupOk && reopenedOk && keepSaved && capOk && customCapOk,
+                "order c/b/a=$order1; reopen A -> front/dedupe/name+path+page=$dedupOk; saved page kept on reopen=$keepSaved; cap 30 keeps cap-35..cap-6 drops 5 oldest (${capList.first().fileId}..${capList.last().fileId}); custom cap=$customCapOk",
+            )
+
+            val txtEntry = recordReading(emptyList(), fB, pageIndex = 7, pageCount = 0, now = 500L).first()
+            val mdEntry = recordReading(emptyList(), fC, now = 600L).first()
+            val pdfWithCount = ReadingEntry(fileId = "p1", name = "doc.pdf", ext = "pdf", previewKind = "pdf", pageIndex = 2, pageCount = 12)
+            val pdfNoCount = ReadingEntry(fileId = "p2", name = "doc.pdf", ext = "pdf", previewKind = "pdf", pageIndex = 4, pageCount = 0)
+            val pdfClampedLabel = ReadingEntry(fileId = "p3", name = "doc.pdf", ext = "pdf", previewKind = "pdf", pageIndex = 99, pageCount = 5)
+            check.check(
+                "activity.reading.nonpdf.page0",
+                txtEntry.pageIndex == 0 && txtEntry.pageCount == 0 && txtEntry.previewKind == "text" && txtEntry.ext == "txt" &&
+                    mdEntry.previewKind == "markdown" && mdEntry.pageIndex == 0 && mdEntry.pageCount == 0 &&
+                    readingProgressLabel(pdfWithCount) == "Page 3 / 12" && readingProgressLabel(pdfNoCount) == "Page 5" &&
+                    readingProgressLabel(pdfClampedLabel) == "Page 5 / 5" && readingProgressLabel(txtEntry) == null &&
+                    readingTypeLabel(txtEntry) == "TXT" && readingTypeLabel(pdfWithCount) == "PDF" &&
+                    readingTypeLabel(ReadingEntry(fileId = "x", name = "noext", ext = "", previewKind = "pptx")) == "PPTX",
+                "non-PDF recorded page=0/count=0 (${txtEntry.previewKind}/${txtEntry.fileId}); labels=${readingProgressLabel(pdfWithCount)} / ${readingProgressLabel(pdfNoCount)} / ${readingProgressLabel(pdfClampedLabel)}; txt progress=null",
+            )
+
+            var sl = recordReading(emptyList(), fA, pageIndex = 3, pageCount = 8, now = 1000L)
+            sl = updatePdfProgress(sl, "file-a", shaA, 5, 8, now = 2000L)
+            val sameShaOk = sl.first().pageIndex == 5 && sl.first().pageCount == 8 && sl.first().sha256 == shaA && sl.first().lastReadAt == 2000L
+            sl = recordReading(sl, fA2, pageIndex = null, pageCount = 8, now = 2500L)
+            val renameKeeps = sl.first().name == "Alpha Renamed.pdf" && sl.first().folderPath == "/Research/Sub" &&
+                sl.first().pageIndex == 5 && sl.first().sha256 == shaA
+            sl = updatePdfProgress(sl, "file-a", shaB, 6, 8, now = 3000L)
+            val resetOk = sl.first().pageIndex == 0 && sl.first().sha256 == shaB && sl.first().pageCount == 8 && sl.first().lastReadAt == 3000L
+            sl = updatePdfProgress(sl, "file-a", shaB, 99, 8, now = 3100L)
+            val clampUpdateOk = sl.first().pageIndex == 7
+            sl = recordReading(sl, fA2.copy(sha256 = shaA), pageIndex = 6, pageCount = 8, now = 3500L)
+            val recordResetOk = sl.first().pageIndex == 0 && sl.first().sha256 == shaA
+            val savedEntries = listOf(ReadingEntry(fileId = "f1", sha256 = shaA, pageIndex = 4, pageCount = 8))
+            val savedSame = savedPageIndex(savedEntries, "f1", shaA) == 4
+            val savedChanged = savedPageIndex(savedEntries, "f1", shaB) == 0
+            val savedInitial = savedPageIndex(savedEntries, "f1", shaA, initialPage = 2, pageCount = 8) == 2
+            val savedClampHi = savedPageIndex(savedEntries, "f1", shaA, initialPage = 99, pageCount = 8) == 7
+            val savedClampLo = savedPageIndex(savedEntries, "f1", shaA, initialPage = -4, pageCount = 8) == 0
+            val savedChangedIgnoresInitial = savedPageIndex(savedEntries, "f1", shaB, initialPage = 3, pageCount = 8) == 0
+            val savedUnknown = savedPageIndex(savedEntries, "other", shaA, initialPage = 5, pageCount = 8) == 5
+            val savedNewDefault = savedPageIndex(emptyList(), "other", shaA) == 0
+            val unchangedRef = updatePdfProgress(sl, "missing", shaA, 1, 2, now = 4000L) === sl
+            check.check(
+                "activity.reading.sha.reset",
+                sameShaOk && renameKeeps && resetOk && clampUpdateOk && recordResetOk && savedSame && savedChanged &&
+                    savedInitial && savedClampHi && savedClampLo && savedChangedIgnoresInitial && savedUnknown &&
+                    savedNewDefault && unchangedRef,
+                "same sha update=5; rename keeps page=$renameKeeps; sha change resets page 0 + adopts new sha=$resetOk; clamp update=$clampUpdateOk; recordReading reset=$recordResetOk; savedPage same/changed/initial/clamp ok; unknown file unchanged=$unchangedRef",
+            )
+
+            var nl = emptyList<NoteEntry>()
+            nl = recordNote(nl, "nb-1", "sec-1", "pg-1", "Notebook One", "Section One", "Page One", now = 1000L)
+            nl = recordNote(nl, "nb-1", "sec-1", "pg-2", "Notebook One", "Section One", "Page Two", now = 2000L)
+            nl = recordNote(nl, "nb-2", "sec-2", "pg-3", now = 3000L)
+            val orderNotes = nl.map { it.pageId } == listOf("pg-3", "pg-2", "pg-1")
+            nl = recordNote(nl, "nb-1", "sec-1", "pg-1", "Notebook One", "Section One", "Page One Renamed", now = 4000L)
+            val dedupNotes = nl.size == 3 && nl.map { it.pageId } == listOf("pg-1", "pg-3", "pg-2") &&
+                nl.first().pageTitle == "Page One Renamed" && nl.first().lastOpenedAt == 4000L
+            nl = recordNote(nl, "nb-1", "sec-1", "pg-1", null, null, null, now = 4500L)
+            val keepTitles = nl.first().pageTitle == "Page One Renamed" && nl.first().notebookTitle == "Notebook One" &&
+                nl.first().sectionTitle == "Section One" && nl.first().lastOpenedAt == 4500L
+            var ncap = emptyList<NoteEntry>()
+            for (i in 1..35) {
+                ncap = recordNote(ncap, "nb", "sec", "p-$i", pageTitle = "P$i", now = 10_000L + i)
+            }
+            val notesCap = ncap.size == ACTIVITY_NOTES_LIMIT && ACTIVITY_NOTES_LIMIT == 30 && ncap.first().pageId == "p-35" &&
+                ncap.last().pageId == "p-6" && ncap.none { it.pageId == "p-1" || it.pageId == "p-5" } &&
+                ncap.map { it.lastOpenedAt } == ncap.map { it.lastOpenedAt }.sortedDescending()
+            val blankIgnored = recordNote(nl, "nb-1", "sec-1", "", now = 9999L) === nl &&
+                recordNote(nl, "", "sec-1", "pg-x", now = 9999L) === nl
+            check.check(
+                "activity.notes.record.dedupe.cap",
+                orderNotes && dedupNotes && keepTitles && notesCap && blankIgnored,
+                "order c/b/a=$orderNotes; reopen pg-1 front+dedupe=$dedupNotes; null titles keep snapshot=$keepTitles; cap 30 keeps p-35..p-6; blank ignored=$blankIgnored",
+            )
+
+            val tree = listOf(
+                CanvasNotebook(
+                    id = "nb-1",
+                    title = "Notebook New",
+                    sections = listOf(
+                        CanvasSection(
+                            id = "sec-1",
+                            canvasId = "nb-1",
+                            title = "Section New",
+                            pages = listOf(
+                                CanvasPage(id = "pg-1", sectionId = "sec-1", title = "Page One Latest"),
+                                CanvasPage(id = "pg-2", sectionId = "sec-1", title = "Page Two"),
+                                CanvasPage(id = "pg-del", sectionId = "sec-1", title = "Deleted Page", deleted = true),
+                            ),
+                        ),
+                        CanvasSection(
+                            id = "sec-del",
+                            canvasId = "nb-1",
+                            title = "Deleted Section",
+                            deleted = true,
+                            pages = listOf(CanvasPage(id = "pg-in-del-sec", sectionId = "sec-del", title = "Gone")),
+                        ),
+                    ),
+                ),
+                CanvasNotebook(
+                    id = "nb-2",
+                    title = "Deleted Notebook",
+                    deleted = true,
+                    sections = listOf(
+                        CanvasSection(id = "sec-2", canvasId = "nb-2", title = "S", pages = listOf(CanvasPage(id = "pg-3", sectionId = "sec-2", title = "Gone2"))),
+                    ),
+                ),
+                CanvasNotebook(
+                    id = "nb-3",
+                    title = "Other",
+                    sections = listOf(
+                        CanvasSection(id = "sec-3", canvasId = "nb-3", title = "Moved Here", pages = listOf(CanvasPage(id = "pg-moved", sectionId = "sec-3", title = "Moved Page"))),
+                    ),
+                ),
+            )
+            val rawNotes = listOf(
+                NoteEntry(notebookId = "nb-1", sectionId = "sec-1", pageId = "pg-1", pageTitle = "Old Title", lastOpenedAt = 5000L),
+                NoteEntry(notebookId = "nb-1", sectionId = "sec-1", pageId = "pg-2", pageTitle = "Page Two", lastOpenedAt = 4000L),
+                NoteEntry(notebookId = "nb-1", sectionId = "sec-1", pageId = "pg-del", pageTitle = "Deleted Page", lastOpenedAt = 6000L),
+                NoteEntry(notebookId = "nb-1", sectionId = "sec-del", pageId = "pg-in-del-sec", pageTitle = "Gone", lastOpenedAt = 7000L),
+                NoteEntry(notebookId = "nb-2", sectionId = "sec-2", pageId = "pg-3", pageTitle = "Gone2", lastOpenedAt = 8000L),
+                NoteEntry(notebookId = "nb-1", sectionId = "sec-1", pageId = "pg-missing", pageTitle = "Missing", lastOpenedAt = 9000L),
+                NoteEntry(notebookId = "nb-3", sectionId = "wrong-sec", pageId = "pg-moved", pageTitle = "Old Moved", lastOpenedAt = 3000L),
+            )
+            val resolved = resolveRecentNotes(rawNotes, tree)
+            val treeFilterOk = resolved.map { it.pageId } == listOf("pg-1", "pg-2", "pg-moved") &&
+                resolved[0].pageTitle == "Page One Latest" && resolved[0].notebookTitle == "Notebook New" &&
+                resolved[0].sectionTitle == "Section New" && resolved[0].path == "Notebook New / Section New" &&
+                resolved[2].sectionId == "sec-3" && resolved[2].sectionTitle == "Moved Here" && resolved[2].path == "Other / Moved Here" &&
+                resolveRecentNotes(rawNotes, tree, limit = 2).map { it.pageId } == listOf("pg-1", "pg-2") &&
+                resolveRecentNotes(rawNotes, tree, limit = 0).isEmpty()
+            check.check(
+                "activity.notes.tree.filter",
+                treeFilterOk,
+                "deleted notebook/section/page & missing page filtered; latest titles resolved (pg-1='${resolved.getOrNull(0)?.pageTitle}', path='${resolved.getOrNull(0)?.path}'); moved page resolved actual section (${resolved.getOrNull(2)?.path}); order=${resolved.map { it.pageId }}",
+            )
+
+            val hrReading = (1..12).map {
+                ReadingEntry(fileId = "hr-$it", name = "F$it.pdf", ext = "pdf", previewKind = "pdf", sha256 = shaA, pageIndex = 0, pageCount = 3, lastReadAt = 100L + it)
+            }
+            val hrNotes = (1..12).map {
+                NoteEntry(notebookId = "nb-h", sectionId = "sec-h", pageId = "hp-$it", lastOpenedAt = 200L + it)
+            } + NoteEntry(notebookId = "missing", sectionId = "s", pageId = "ghost", lastOpenedAt = 999L)
+            val hrTree = listOf(
+                CanvasNotebook(
+                    id = "nb-h",
+                    title = "Home Notebook",
+                    sections = listOf(
+                        CanvasSection(
+                            id = "sec-h",
+                            canvasId = "nb-h",
+                            title = "Home Section",
+                            pages = (1..12).map { CanvasPage(id = "hp-$it", sectionId = "sec-h", title = "Home Page $it") },
+                        ),
+                    ),
+                ),
+            )
+            val homeData = buildHomeData(hrReading.reversed(), hrNotes.reversed(), hrTree, limit = ACTIVITY_HOME_LIMIT)
+            val homeOk = ACTIVITY_HOME_LIMIT == 10 && homeData.reading.size == 10 &&
+                homeData.reading.map { it.lastReadAt } == homeData.reading.map { it.lastReadAt }.sortedDescending() &&
+                homeData.reading.first().fileId == "hr-12" && homeData.reading.none { it.fileId == "hr-1" || it.fileId == "hr-2" } &&
+                homeData.notes.size == 10 && homeData.notes.first().pageId == "hp-12" &&
+                homeData.notes.map { it.lastOpenedAt } == homeData.notes.map { it.lastOpenedAt }.sortedDescending() &&
+                homeData.notes.none { it.pageId == "ghost" || it.pageId == "hp-1" || it.pageId == "hp-2" } &&
+                homeData.notes.all { it.path == "Home Notebook / Home Section" } &&
+                buildHomeData(hrReading, hrNotes, hrTree, limit = 3).let { it.reading.size == 3 && it.notes.size == 3 }
+            check.check(
+                "activity.home.data.compose",
+                homeOk,
+                "Home limit=10 sorted desc: reading=${homeData.reading.firstOrNull()?.fileId}..${homeData.reading.lastOrNull()?.fileId}; notes=${homeData.notes.firstOrNull()?.pageId}..${homeData.notes.lastOrNull()?.pageId} (ghost/deleted filtered)",
+            )
+
+            val snap = ActivitySnapshot(
+                reading = listOf(
+                    ReadingEntry(
+                        fileId = "r1", name = "Doc.pdf", ext = "pdf", folderPath = "/Docs", sha256 = shaA,
+                        previewKind = "pdf", mime = "application/pdf", size = 12345L, pageIndex = 2, pageCount = 7,
+                        lastReadAt = 1111L, folderId = "fld-1", rev = 3,
+                    ),
+                    ReadingEntry(
+                        fileId = "r2", name = "Notes.txt", ext = "txt", sha256 = shaB, previewKind = "text",
+                        pageIndex = 0, pageCount = 0, lastReadAt = 999L,
+                    ),
+                ),
+                notes = listOf(
+                    NoteEntry(notebookId = "nb-1", sectionId = "sec-1", pageId = "pg-1", notebookTitle = "NB", sectionTitle = "Sec", pageTitle = "Pg", lastOpenedAt = 2222L),
+                ),
+            )
+            val json = encodeActivity(snap)
+            val decoded = decodeActivity(json)
+            val rootObj = CanvasJson.parseToJsonElement(json).jsonObject
+            val normalizedReading = normalizeReading(
+                listOf(
+                    ReadingEntry(fileId = "x", sha256 = shaA, pageIndex = 2, pageCount = 5, lastReadAt = 1L),
+                    ReadingEntry(fileId = "x", sha256 = shaB, pageIndex = 4, pageCount = 5, lastReadAt = 9L),
+                    ReadingEntry(fileId = "y", sha256 = shaA, pageIndex = 1, pageCount = 0, lastReadAt = 5L),
+                ),
+            )
+            val normalizedNotes = normalizeNotes(
+                listOf(
+                    NoteEntry(notebookId = "n", sectionId = "s", pageId = "np", lastOpenedAt = 1L),
+                    NoteEntry(notebookId = "n", sectionId = "s", pageId = "np", lastOpenedAt = 5L, pageTitle = "New"),
+                    NoteEntry(notebookId = "n", sectionId = "s", pageId = "", lastOpenedAt = 9L),
+                ),
+            )
+            check.check(
+                "activity.json.roundtrip",
+                decoded == snap && rootObj.containsKey("reading") && rootObj.containsKey("notes") &&
+                    json.contains("r1") && json.contains("pg-1") && json.contains("fld-1") &&
+                    normalizedReading.size == 2 && normalizedReading[0].fileId == "x" && normalizedReading[0].sha256 == shaB &&
+                    normalizedReading[0].pageIndex == 4 && normalizedReading[1].fileId == "y" && normalizedReading[1].pageIndex == 0 &&
+                    normalizedNotes.size == 1 && normalizedNotes[0].pageTitle == "New" && normalizedNotes[0].lastOpenedAt == 5L,
+                "encode/decode roundtrip equal; JSON has reading/notes snapshot fields; normalize dedupe newest + clamp",
+            )
+
+            val corrupt1 = decodeActivity("{not valid json")
+            val corrupt2 = decodeActivity("[]")
+            val corrupt3 = decodeActivity(
+                """{"reading":[{"fileId":"ok","pageIndex":9,"pageCount":4,"lastReadAt":5},{"fileId":""},123,{"name":"no id"}],"notes":[{"notebookId":"nb","pageId":"pg"},{"pageId":""},42]}""",
+            )
+            check.check(
+                "activity.json.corrupt.tolerance",
+                corrupt1 == ActivitySnapshot() && corrupt2 == ActivitySnapshot() &&
+                    decodeActivity(null) == ActivitySnapshot() && decodeActivity("   ") == ActivitySnapshot() &&
+                    corrupt3.reading.size == 1 && corrupt3.reading[0].fileId == "ok" &&
+                    corrupt3.reading[0].pageIndex == 3 && corrupt3.reading[0].pageCount == 4 &&
+                    corrupt3.notes.size == 1 && corrupt3.notes[0].pageId == "pg",
+                "garbage/array/null/blank -> empty; malformed entries skipped, valid clamped kept (reading=${corrupt3.reading.size}, notes=${corrupt3.notes.size})",
+            )
+
+            var fakeNow = 1000L
+            val storeDir = File(tempRoot, "activity-store-test").apply { mkdirs() }
+            val storeFile = File(storeDir, "recent.json")
+            val store1 = ActivityStore(storeFile) { fakeNow }
+            store1.recordReadingOpen(fA, pageIndex = 2, pageCount = 10)
+            fakeNow = 2000L
+            store1.updatePdfProgress("file-a", shaA, 3, 10)
+            fakeNow = 3000L
+            store1.recordReadingOpen(fB, pageIndex = 0, pageCount = 0)
+            fakeNow = 4000L
+            store1.recordNoteOpen("nb-1", "sec-1", "pg-1", "NB", "Sec", "Page")
+            val rawText = if (storeFile.isFile) storeFile.readText(Charsets.UTF_8) else ""
+            val store2 = ActivityStore(storeFile) { 5000L }
+            val persistedOk = storeFile.isFile && !File(storeDir, "recent.json.tmp").exists() &&
+                rawText.contains("file-a") && rawText.contains("pg-1") &&
+                store2.readingEntries.map { it.fileId } == listOf("file-b", "file-a") &&
+                store2.findReading("file-a")?.pageIndex == 3 && store2.findReading("file-a")?.pageCount == 10 &&
+                store2.noteEntries.size == 1 && store2.noteEntries[0].pageId == "pg-1" && store2.noteEntries[0].pageTitle == "Page" &&
+                store2.notePageIds() == setOf("pg-1") && store2.reading(1).size == 1 && store2.notes(1).size == 1 &&
+                store2.savedPageFor(fA) == 3 && store2.savedPageFor(fA.copy(sha256 = shaB)) == 0 &&
+                store2.homeData(emptyList()).reading.size == 2
+            check.check(
+                "activity.store.persist.reload",
+                persistedOk,
+                "recent.json written atomically (no tmp); reload order=${store2.readingEntries.map { it.fileId }} page=${store2.findReading("file-a")?.pageIndex}; note persisted; savedPageFor same=${shaA.take(4)}… -> 3, changed sha -> 0",
+            )
+
+            val corruptFile = File(tempRoot, "activity-corrupt.json").apply { writeText("{broken") }
+            val store3 = ActivityStore(corruptFile) { 7000L }
+            val corruptEmpty = store3.readingEntries.isEmpty() && store3.noteEntries.isEmpty()
+            store3.recordReadingOpen(fA, pageIndex = 1, pageCount = 4)
+            val reloadCorrupt = ActivityStore(corruptFile).findReading("file-a")
+            val missingNested = File(tempRoot, "activity-missing-dir/nested/recent.json")
+            val store4 = ActivityStore(missingNested) { 8000L }
+            store4.recordNoteOpen("nb", "sec", "pg", pageTitle = "P")
+            check.check(
+                "activity.store.corrupt.recover",
+                corruptEmpty && reloadCorrupt != null && reloadCorrupt.pageIndex == 1 && reloadCorrupt.pageCount == 4 &&
+                    missingNested.isFile && ActivityStore(missingNested).noteEntries.singleOrNull()?.pageId == "pg",
+                "corrupt file loads empty; next record overwrites with valid JSON; nested missing dirs created",
+            )
+
+            val failPath = File(tempRoot, "activity-write-fail").apply { mkdirs() }
+            val failStore = ActivityStore(failPath) { 9000L }
+            val recFail = runCatching { failStore.recordReadingOpen(fA, pageIndex = 1, pageCount = 4) }
+            val recNoteFail = runCatching { failStore.recordNoteOpen("nb-x", "sec-x", "pg-x", pageTitle = "X") }
+            val failOk = recFail.isSuccess && recFail.getOrNull()?.pageIndex == 1 && recNoteFail.isSuccess &&
+                failStore.readingEntries.size == 1 && failStore.noteEntries.size == 1 &&
+                !File(tempRoot, "activity-write-fail.tmp").exists()
+            check.check(
+                "activity.store.write_failure_tolerant",
+                failOk,
+                "write failure (target path is a directory) does not throw; in-memory history still updated (reading=${failStore.readingEntries.size}, notes=${failStore.noteEntries.size})",
+            )
+        }
+
+        // ------------------------------------ Recent Notes integration via AppController
+        run {
+            runBlocking { ctl.createNotebook("Activity Notes Selftest") }
+            val aNb = ctl.tree.firstOrNull { it.title == "Activity Notes Selftest" } ?: error("activity notebook missing")
+            runBlocking { ctl.createSection(aNb.id, "Recent Section") }
+            val aNb2 = ctl.findNotebook(aNb.id) ?: error("activity notebook missing")
+            val aSec = aNb2.sections.firstOrNull { it.title == "Recent Section" } ?: error("activity section missing")
+            runBlocking {
+                ctl.createPage(aNb.id, aSec.id, "First Recent Page")
+                ctl.createPage(aNb.id, aSec.id, "Second Recent Page")
+            }
+            val aPages = ctl.findNotebook(aNb.id)!!.sections.first { it.id == aSec.id }.pages
+            val p1 = aPages.firstOrNull { it.title == "First Recent Page" } ?: error("first activity page missing")
+            val p2 = aPages.firstOrNull { it.title == "Second Recent Page" } ?: error("second activity page missing")
+            val store = ctl.activityStore
+            val beforeMissing = store.noteEntries.size
+            val missingOk = !ctl.recordNoteOpened(aNb.id, "no-such-page") &&
+                !ctl.recordNoteOpened("no-such-notebook", p1.id) &&
+                store.noteEntries.size == beforeMissing
+            val r1 = ctl.recordNoteOpened(aNb.id, p1.id)
+            val r2 = ctl.recordNoteOpened(aNb.id, p2.id)
+            val r3 = ctl.recordNoteOpened(aNb.id, p1.id)
+            val entryP1 = store.noteEntries.firstOrNull { it.pageId == p1.id }
+            val recordOk = r1 && r2 && r3 && entryP1 != null &&
+                entryP1.notebookId == aNb.id && entryP1.sectionId == aSec.id &&
+                entryP1.pageTitle == "First Recent Page" && entryP1.notebookTitle == "Activity Notes Selftest" &&
+                entryP1.sectionTitle == "Recent Section"
+            val orderOk = store.noteEntries.take(2).map { it.pageId } == listOf(p1.id, p2.id) &&
+                store.noteEntries.count { it.pageId == p1.id || it.pageId == p2.id } == 2
+            runBlocking { ctl.renamePage(aNb.id, p1.id, "First Recent Page Renamed") }
+            val homeAfterRename = store.homeData(ctl.tree)
+            val resolvedP1 = homeAfterRename.notes.firstOrNull { it.pageId == p1.id }
+            val renameOk = resolvedP1 != null && resolvedP1.pageTitle == "First Recent Page Renamed" &&
+                resolvedP1.path == "Activity Notes Selftest / Recent Section" &&
+                homeAfterRename.notes.indexOfFirst { it.pageId == p1.id } < homeAfterRename.notes.indexOfFirst { it.pageId == p2.id }
+            runBlocking { ctl.deletePage(aNb.id, p2.id) }
+            val homeAfterDelete = store.homeData(ctl.tree)
+            val deleteOk = homeAfterDelete.notes.none { it.pageId == p2.id } &&
+                homeAfterDelete.notes.any { it.pageId == p1.id } &&
+                store.noteEntries.any { it.pageId == p2.id }
+            val diskNotes = ActivityStore(File(home1, "recent.json"))
+            val diskOk = diskNotes.notes().any {
+                it.pageId == p1.id && it.pageTitle == "First Recent Page" && it.notebookTitle == "Activity Notes Selftest"
+            }
+            check.check(
+                "activity.notes.open.integration",
+                missingOk && recordOk && orderOk && renameOk && deleteOk && diskOk,
+                "recordNoteOpened resolves titles from tree; missing page/notebook rejected=$missingOk; dedupe/order=${store.noteEntries.take(2).map { it.pageId.take(8) }}; rename shows latest title='${resolvedP1?.pageTitle}' path='${resolvedP1?.path}'; deleted p2 filtered from Home but kept in store=$deleteOk; persisted to recent.json=$diskOk",
+            )
+        }
+
+        // ---------------------------------- PDF reading progress integration (real server + Reader)
+        runBlocking {
+            val token = ctl.config.token
+            val cloud = ctl.cloudLibrary
+            val store = ctl.activityStore
+            fun waitReader(r: PdfReaderController): Boolean = waitUntil(30000) {
+                r.loadState == ReaderLoadState.READY && r.annotationsLoaded && !r.annotationsLoading
+            }
+            val progFolder = LibraryApi.createFolder(base, token, "Progress Selftest", null)
+            val progBytes = makeTestPdf()
+            val progUploaded = uploadLibraryBytes(base, token, progFolder.id, "progress-selftest.pdf", progBytes)
+            val progFile = LibraryApi.list(base, token, progFolder.id).files.first { it.id == progUploaded.id }
+                .copy(folderPath = "/Progress Selftest")
+            val freshOk = store.findReading(progFile.id) == null
+
+            var openInitialOk = false
+            var openHiOk = false
+            var openLoOk = false
+            var openDetail = ""
+            val rInit = PdfReaderController(cloud, progFile, initialPage = 1)
+            try {
+                rInit.load()
+                val ready = waitReader(rInit)
+                val entry = store.findReading(progFile.id)
+                openInitialOk = ready && rInit.pageCount == 2 && rInit.pageIndex == 1 && entry != null &&
+                    entry.pageIndex == 1 && entry.pageCount == 2 && entry.sha256 == progFile.sha256 &&
+                    entry.name == "progress-selftest.pdf" && entry.ext == "pdf" && entry.previewKind == "pdf" &&
+                    entry.folderPath?.contains("Progress Selftest") == true && entry.lastReadAt > 0L
+                openDetail = "ready=$ready page=${rInit.pageIndex}/${rInit.pageCount} entry=${entry?.pageIndex}/${entry?.pageCount} path=${entry?.folderPath}"
+            } finally {
+                rInit.close()
+            }
+            val rHi = PdfReaderController(cloud, progFile, initialPage = 99)
+            try {
+                rHi.load()
+                val ready = waitReader(rHi)
+                openHiOk = ready && rHi.pageCount == 2 && rHi.pageIndex == 1 && store.findReading(progFile.id)?.pageIndex == 1
+            } finally {
+                rHi.close()
+            }
+            val rLo = PdfReaderController(cloud, progFile, initialPage = -5)
+            try {
+                rLo.load()
+                val ready = waitReader(rLo)
+                openLoOk = ready && rLo.pageCount == 2 && rLo.pageIndex == 0 && store.findReading(progFile.id)?.pageIndex == 0
+            } finally {
+                rLo.close()
+            }
+            check.check(
+                "progress.open.initial.clamp",
+                freshOk && openInitialOk && openHiOk && openLoOk,
+                "fresh history=$freshOk; initialPage=1 -> page 1 + store entry ($openDetail); initialPage=99 clamp->1=$openHiOk; initialPage=-5 clamp->0=$openLoOk",
+            )
+
+            var gotoOk = false
+            var gotoDetail = ""
+            val rGoto = PdfReaderController(cloud, progFile)
+            try {
+                rGoto.load()
+                val ready = waitReader(rGoto)
+                val startIdx = rGoto.pageIndex
+                val prevTime = store.findReading(progFile.id)?.lastReadAt ?: 0L
+                Thread.sleep(30)
+                rGoto.goToPage(1)
+                val rendered = waitUntil(20000) { rGoto.pageIndex == 1 && rGoto.bitmap != null && !rGoto.rendering }
+                val e1 = store.findReading(progFile.id)
+                val diskE1 = ActivityStore(File(home1, "recent.json")).findReading(progFile.id)
+                rGoto.previousPage()
+                val backOk = waitUntil(20000) { rGoto.pageIndex == 0 && store.findReading(progFile.id)?.pageIndex == 0 }
+                rGoto.nextPage()
+                val fwdOk = waitUntil(20000) { rGoto.pageIndex == 1 && store.findReading(progFile.id)?.pageIndex == 1 }
+                gotoOk = ready && startIdx == 0 && rendered && e1 != null && e1.pageIndex == 1 && e1.pageCount == 2 &&
+                    e1.lastReadAt > prevTime && diskE1 != null && diskE1.pageIndex == 1 && diskE1.sha256 == progFile.sha256 &&
+                    backOk && fwdOk
+                gotoDetail = "start=$startIdx -> goToPage(1) store=${e1?.pageIndex}/${e1?.pageCount} lastReadAt $prevTime->${e1?.lastReadAt} disk=${diskE1?.pageIndex}; prev/next update=$backOk/$fwdOk"
+            } finally {
+                rGoto.close()
+            }
+            check.check("progress.goto.persist", gotoOk, gotoDetail)
+
+            val diskBeforeReopen = ActivityStore(File(home1, "recent.json")).findReading(progFile.id)
+            var reopenOk = false
+            var reopenDetail = ""
+            val rReopen = PdfReaderController(cloud, progFile)
+            try {
+                rReopen.load()
+                val ready = waitReader(rReopen)
+                val rendered = waitUntil(20000) { rReopen.pageIndex == 1 && rReopen.bitmap != null && !rReopen.rendering }
+                reopenOk = diskBeforeReopen?.pageIndex == 1 && ready && rendered && rReopen.pageCount == 2 &&
+                    rReopen.pageIndex == 1 && store.findReading(progFile.id)?.pageIndex == 1
+                reopenDetail = "disk page=${diskBeforeReopen?.pageIndex} -> reopened reader pageIndex=${rReopen.pageIndex}/${rReopen.pageCount} rendered=$rendered"
+            } finally {
+                rReopen.close()
+            }
+            check.check("progress.reopen.restore", reopenOk, reopenDetail)
+
+            val beforeReplace = store.findReading(progFile.id)
+            val currentProgFile = LibraryApi.list(base, token, progFolder.id).files.first { it.id == progFile.id }
+            val replaceBytes = makeExportTestPdf()
+            val replaceSha = sha256Hex(replaceBytes)
+            val replaceInit = LibraryApi.uploadInitReplace(
+                base, token, progFile.id, replaceBytes.size.toLong(), rev = currentProgFile.rev, sha256 = replaceSha,
+            )
+            val replaceUploadId = replaceInit.uploadId ?: error("progress replace init returned no uploadId")
+            val replaceChunkLen = minOf(replaceInit.chunkSize.takeIf { it > 0 } ?: replaceBytes.size, replaceBytes.size)
+            val replaceChunk = replaceBytes.copyOfRange(0, replaceChunkLen)
+            LibraryApi.uploadChunk(base, token, replaceUploadId, 0, replaceChunk, crc32Hex(replaceChunk))
+            val replacedFile = LibraryApi.uploadComplete(base, token, replaceUploadId)
+            var replaceOk = false
+            var replaceDetail = ""
+            val rReplace = PdfReaderController(cloud, replacedFile)
+            try {
+                rReplace.load()
+                val ready = waitReader(rReplace)
+                val startIdx = rReplace.pageIndex
+                Thread.sleep(30)
+                rReplace.goToPage(1)
+                val moved = waitUntil(20000) { rReplace.pageIndex == 1 && store.findReading(progFile.id)?.pageIndex == 1 }
+                val eAfter = store.findReading(progFile.id)
+                var oldResetOk = false
+                var oldStayOk = false
+                var oldStart = -1
+                val rOld = PdfReaderController(cloud, progFile)
+                try {
+                    rOld.load()
+                    val readyOld = waitReader(rOld)
+                    oldStart = rOld.pageIndex
+                    val eOld = store.findReading(progFile.id)
+                    oldResetOk = readyOld && rOld.pageIndex == 0 && eOld?.sha256 == replaceSha && eOld.pageIndex == 0
+                    // After the mismatch handler adopts the server sha, navigating must keep the new sha (no reset loop).
+                    rOld.goToPage(1)
+                    val eOldMoved = store.findReading(progFile.id)
+                    oldStayOk = waitUntil(10000) { rOld.pageIndex == 1 && store.findReading(progFile.id)?.pageIndex == 1 } &&
+                        eOldMoved != null && eOldMoved.sha256 == replaceSha && eOldMoved.pageIndex == 1
+                } finally {
+                    rOld.close()
+                }
+                replaceOk = ready && startIdx == 0 && beforeReplace?.pageIndex == 1 && beforeReplace.sha256 == progFile.sha256 &&
+                    replacedFile.id == progFile.id && replacedFile.sha256 == replaceSha && replaceSha != progFile.sha256 &&
+                    rReplace.pageIndex == 1 && moved && eAfter != null && eAfter.sha256 == replaceSha && eAfter.pageIndex == 1 &&
+                    oldResetOk && oldStayOk && oldStart == 0 &&
+                    store.findReading(progFile.id)?.sha256 == replaceSha && store.findReading(progFile.id)?.pageIndex == 1
+                replaceDetail = "before=${beforeReplace?.sha256?.take(6)}/${beforeReplace?.pageIndex}; replaced sha=${replaceSha.take(6)} open start=$startIdx -> goToPage(1) store=${eAfter?.sha256?.take(6)}/${eAfter?.pageIndex}; stale old-sha reader reset page=$oldStart/$oldResetOk, then nav keeps new sha=$oldStayOk"
+            } finally {
+                rReplace.close()
+            }
+            check.check("progress.sha.replace.reset", replaceOk, replaceDetail)
+
+            val outlineBytes = makeOutlineTestPdf()
+            val outlineFile = uploadLibraryBytes(base, token, progFolder.id, "progress-outline-selftest.pdf", outlineBytes)
+            var outlineOk = false
+            var outlineDetail = ""
+            val rOutline = PdfReaderController(cloud, outlineFile)
+            try {
+                rOutline.load()
+                val loaded = waitUntil(30000) {
+                    rOutline.loadState == ReaderLoadState.READY && rOutline.annotationsLoaded &&
+                        !rOutline.annotationsLoading && !rOutline.outlineLoading
+                }
+                val rows = flattenPdfOutline(rOutline.outline, emptySet())
+                val target = rows.firstOrNull { it.entry.pageIndex == 2 }
+                val before = store.findReading(outlineFile.id)
+                if (target != null) rOutline.goToPage(target.entry.pageIndex)
+                val jumped = waitUntil(20000) {
+                    rOutline.pageIndex == 2 && store.findReading(outlineFile.id)?.pageIndex == 2 &&
+                        rOutline.bitmap != null && !rOutline.rendering
+                }
+                val after = store.findReading(outlineFile.id)
+                outlineOk = loaded && rows.isNotEmpty() && target != null && before != null &&
+                    before.pageIndex == 0 && before.pageCount == 4 && jumped && after != null &&
+                    after.pageIndex == 2 && after.pageCount == 4 && after.sha256 == outlineFile.sha256
+                outlineDetail = "loaded=$loaded outline rows=${rows.size} target='${target?.entry?.title}' page=${target?.entry?.pageIndex}; store ${before?.pageIndex}->${after?.pageIndex}/${after?.pageCount}"
+            } finally {
+                rOutline.close()
+            }
+            check.check("progress.outline.jump", outlineOk, outlineDetail)
+
+            val missingId = "missing-" + newId().take(8)
+            val missingFile = LibraryFile(id = missingId, name = "gone.pdf", ext = "pdf", previewKind = "pdf", sha256 = "d".repeat(64), size = 100)
+            val entriesBeforeFailure = store.readingEntries.toList()
+            var failState: ReaderLoadState? = null
+            var failError: String? = null
+            val rMissing = PdfReaderController(cloud, missingFile)
+            try {
+                rMissing.load()
+                waitUntil(30000) { rMissing.loadState == ReaderLoadState.ERROR }
+                failState = rMissing.loadState
+                failError = rMissing.loadError
+                rMissing.goToPage(1)
+                rMissing.nextPage()
+                rMissing.previousPage()
+            } finally {
+                rMissing.close()
+            }
+            val entriesAfterFailure = store.readingEntries
+            val unchanged = entriesAfterFailure.size == entriesBeforeFailure.size &&
+                entriesAfterFailure.map { it.fileId to it.pageIndex } == entriesBeforeFailure.map { it.fileId to it.pageIndex }
+            check.check(
+                "progress.failure.no.record",
+                failState == ReaderLoadState.ERROR && !failError.isNullOrBlank() && store.findReading(missingId) == null && unchanged,
+                "missing file -> ERROR (${failError?.take(60)}); no history entry written=$unchanged",
             )
         }
 

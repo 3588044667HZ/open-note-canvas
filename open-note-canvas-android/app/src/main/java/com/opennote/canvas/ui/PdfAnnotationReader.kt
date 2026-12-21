@@ -109,9 +109,10 @@ fun PdfAnnotationReaderOverlay(
     onClose: () -> Unit,
     onOpenAsCanvasNote: ((LibraryFile) -> Unit)? = null,
     pdfImporting: Boolean = false,
+    initialPage: Int = 0,
 ) {
     val context = LocalContext.current
-    val reader = remember(file.id) {
+    val reader = remember(file.id, initialPage) {
         PdfReaderState(
             context = context.applicationContext,
             file = file,
@@ -123,6 +124,10 @@ fun PdfAnnotationReaderOverlay(
             deleteAnnotationRemote = { id -> state.readerDeleteAnnotation(id) },
             clearAnnotationsRemote = { state.readerClearAnnotations(file) },
             onToast = { message -> state.postMessage(message) },
+            initialPage = initialPage,
+            onPageChanged = { pageIndex, pageCount ->
+                state.onReaderPageChanged(file, pageIndex, pageCount)
+            },
         )
     }
     DisposableEffect(reader) {

@@ -25,6 +25,12 @@ fun OpenNoteApp(controller: AppController) {
     OpenNoteTheme {
         Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
             var route by remember { mutableStateOf<Route>(Route.Library) }
+            val openEditor: (String, String) -> Unit = { canvasId, pageId ->
+                if (controller.findPage(canvasId, pageId) != null) {
+                    controller.recordNoteOpened(canvasId, pageId)
+                }
+                route = Route.Editor(canvasId, pageId)
+            }
             LaunchedEffect(Unit) {
                 println("Open Note Canvas desktop started")
                 println("Open Note Canvas home: ${controller.paths.home.absolutePath}")
@@ -34,9 +40,7 @@ fun OpenNoteApp(controller: AppController) {
                 PairScreen(controller)
             } else {
                 when (val r = route) {
-                    is Route.Library -> LibraryScreen(controller) { canvasId, pageId ->
-                        route = Route.Editor(canvasId, pageId)
-                    }
+                    is Route.Library -> LibraryScreen(controller, openEditor)
                     is Route.Editor -> {
                         val exists = controller.findPage(r.canvasId, r.pageId) != null
                         if (!exists) {
@@ -50,7 +54,7 @@ fun OpenNoteApp(controller: AppController) {
                                 canvasId = r.canvasId,
                                 pageId = r.pageId,
                                 onBack = { route = Route.Library },
-                                onOpenPage = { c, p -> route = Route.Editor(c, p) },
+                                onOpenPage = openEditor,
                             )
                         }
                     }

@@ -25,6 +25,7 @@ import com.opennote.canvas.core.LibraryFolder
 import com.opennote.canvas.core.LibraryLimits
 import com.opennote.canvas.core.LibraryTrashItem
 import com.opennote.canvas.core.canPreview
+import com.opennote.canvas.core.effectivePreviewKind
 import com.opennote.canvas.core.isFolder
 import com.opennote.canvas.core.libraryExtOf
 import com.opennote.canvas.data.SessionStore
@@ -97,6 +98,7 @@ data class CloudDownloadState(
 data class CloudPreviewRequest(
     val file: LibraryFile,
     val nonce: Long,
+    val initialPage: Int = 0,
 )
 
 data class CloudTextPreview(
@@ -171,6 +173,7 @@ class CloudLibraryState(
     private val scope: CoroutineScope,
     private val io: CoroutineDispatcher,
     private val onUnauthorized: () -> Unit,
+    private val recentStore: RecentStore? = null,
 ) {
     var ui by mutableStateOf(CloudLibraryUiState())
         private set
@@ -1244,6 +1247,25 @@ class CloudLibraryState(
             download(file)
             return
         }
+        val isPdf = file.effectivePreviewKind.equals("pdf", ignoreCase = true)
+        val existing = recentStore?.findReading(file.id)
+        val initialPage = if (isPdf) {
+            val page = RecentLogic.initialPdfPage(existing, file.sha256)
+            val savedCount = if (existing != null && !RecentLogic.shaChanged(existing.sha256, file.sha256)) {
+                existing.pageCount
+            } else {
+                0
+            }
+            recentStore?.recordReadingOpen(
+                file,
+                pageIndex = page,
+                pageCount = savedCount,
+            )
+            page
+        } else {
+            recentStore?.recordReadingOpen(file, pageIndex = 0, pageCount = 0)
+            0
+        }
         scope.launch {
             try {
                 callOpenIgnoringErrors(file.id)
@@ -1253,8 +1275,13 @@ class CloudLibraryState(
             }
         }
         update {
-            it.copy(preview = CloudPreviewRequest(file, previewNonce.incrementAndGet()))
+            it.copy(preview = CloudPreviewRequest(file, previewNonce.incrementAndGet(), initialPage))
         }
+    }
+
+    /** Persists PDF reader progress after a successful load or page change (local only). */
+    fun onReaderPageChanged(file: LibraryFile, pageIndex: Int, pageCount: Int) {
+        recentStore?.updatePdfProgress(file.id, file.sha256, pageIndex, pageCount)
     }
 
     fun closePreview() {

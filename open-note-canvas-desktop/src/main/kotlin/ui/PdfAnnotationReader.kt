@@ -124,6 +124,7 @@ fun PdfAnnotationReaderDialog(
     file: LibraryFile,
     onDismiss: () -> Unit,
     onOpenAsNotebook: (() -> Unit)? = null,
+    initialPage: Int? = null,
 ) {
     DialogWindow(
         onCloseRequest = onDismiss,
@@ -132,7 +133,7 @@ fun PdfAnnotationReaderDialog(
     ) {
         OpenNoteTheme {
             Surface(Modifier.fillMaxSize(), color = Color.White) {
-                val state = remember(file.id) { PdfReaderController(controller, file) }
+                val state = remember(file.id, initialPage) { PdfReaderController(controller, file, initialPage) }
                 DisposableEffect(state) {
                     onDispose { state.close() }
                 }

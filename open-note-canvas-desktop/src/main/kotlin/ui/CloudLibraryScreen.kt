@@ -120,8 +120,15 @@ fun CloudLibraryView(
         controller.startDownload(file, dest)
     }
 
+    fun withCurrentFolderPath(file: LibraryFile): LibraryFile {
+        if (!file.folderPath.isNullOrBlank() || controller.breadcrumb.isEmpty()) return file
+        val path = controller.breadcrumb.joinToString("/") { it.name }.trim('/')
+        return if (path.isBlank()) file else file.copy(folderPath = "/$path")
+    }
+
     fun openFileByClick(file: LibraryFile) {
-        if (file.canPreview) previewFile = file else startDownload(file)
+        val target = withCurrentFolderPath(file)
+        if (target.canPreview) previewFile = target else startDownload(target)
     }
 
     fun openAsCanvasNote(file: LibraryFile) {
@@ -275,7 +282,7 @@ fun CloudLibraryView(
 
     LaunchedEffect(controller.pendingOpenFile) {
         val pending = controller.consumePendingOpenFile() ?: return@LaunchedEffect
-        openFileByClick(pending)
+        if (pending.canPreview) previewFile = pending else startDownload(pending)
     }
 
     val files = controller.files
@@ -371,7 +378,7 @@ fun CloudLibraryView(
                                         onMoveFolder = { promptMoveFolder(it) },
                                         onDeleteFolder = { promptDeleteFolder(it) },
                                         onOpenFile = { openFileByClick(it) },
-                                        onPreviewFile = { previewFile = it },
+                                        onPreviewFile = { previewFile = withCurrentFolderPath(it) },
                                         onDownloadFile = { startDownload(it) },
                                         onToggleFavorite = { controller.toggleFavorite(it) },
                                         onRenameFile = { promptRenameFile(it) },
@@ -440,7 +447,7 @@ fun CloudLibraryView(
                                                     subtitleOverride = null,
                                                     showFolderPath = false,
                                                     onOpen = { openFileByClick(file) },
-                                                    onPreview = { previewFile = file },
+                                                    onPreview = { previewFile = withCurrentFolderPath(file) },
                                                     onDownload = { startDownload(file) },
                                                     onToggleFavorite = { controller.toggleFavorite(file) },
                                                     onRename = { promptRenameFile(file) },

@@ -161,6 +161,33 @@ cd F:\open-note-workspace\projects\open-note-canvas-desktop
         `maxSlides=1` 上限截断；幻灯片上限 200、每页形状 500、预览 50MB 常量
       - `pptx.parse.empty_presentation` / `pptx.parse.errors`：0 页演示文稿解析为 0 slides 不抛异常（视图显示空提示）；
         空字节、非 pptx 文本、截断 ZIP、OLE2 魔数（加密/旧 .ppt）、>50MB 字节均抛 `PptxParseException` 且消息可读
+  21. 最近/继续首页 + PDF 阅读进度（阶段 5，当前共 196 项检查，新增 19 项）：
+      - `activity.clamp`：`clampPageIndex` 负数/越界/单页/`pageCount<=0` 归 0
+      - `activity.reading.record.order.dedupe.cap`：打开记录时间倒序、重复打开移到最前并去重、更新名称/路径/页码、保留已存页码、
+        上限 30 丢弃最旧、自定义 cap
+      - `activity.reading.nonpdf.page0`：TXT/MD 等非 PDF 记录 `pageIndex=0/pageCount=0` 与预览类型；`readingProgressLabel`
+        （`Page 3 / 12`、无页数 `Page 5`、越界 clamp、非 PDF 为 null）与 `readingTypeLabel`
+      - `activity.reading.sha.reset`：同 sha 更新页码、重命名保留页码、sha 变化重置 0 并采用新 sha、更新 clamp、
+        `recordReading` sha 变化即使传显式页码也重置、`savedPageIndex`（同 sha/变化/initialPage 优先/clamp）、未知 fileId 不变
+      - `activity.notes.record.dedupe.cap`：笔记时间倒序、重复打开移到最前、标题快照、null 标题保留旧快照、上限 30、空 id 忽略
+      - `activity.notes.tree.filter`：已删除 notebook/section/page 与缺失页面过滤、最新标题解析、移动页面按实际 section 解析、
+        limit 截断
+      - `activity.home.data.compose`：`buildHomeData` 阅读与笔记各自倒序取前 10、过滤 ghost 页面、自定义 limit
+      - `activity.json.roundtrip` / `activity.json.corrupt.tolerance`：`encodeActivity`/`decodeActivity` 往返相等与字段完整；
+        垃圾/数组/null/空白 → 空；坏条目跳过、合法条目 clamp；`normalizeReading`/`normalizeNotes` 去重最新 + clamp
+      - `activity.store.persist.reload` / `activity.store.corrupt.recover` / `activity.store.write_failure_tolerant`：
+        临时 `recent.json` 原子写入（无 `.tmp` 残留）、重新实例化恢复阅读进度与笔记、损坏文件加载为空且下次记录恢复、
+        嵌套目录创建、写入失败（目标为目录）不抛异常且内存历史仍更新
+      - `activity.notes.open.integration`：`AppController.recordNoteOpened` 从树解析标题、缺失页面/notebook 拒绝、
+        重复打开去重移前、页面重命名后 Home 显示最新标题、删除页面后 Home 过滤但历史保留、落盘 `recent.json`
+      - `progress.open.initial.clamp`：上传 2 页测试 PDF 到私有服务；`PdfReaderController(initialPage=1)` 加载后停在第 1 页
+        且记录 `ReadingEntry`（sha/name/ext/previewKind/folderPath/pageCount）；`initialPage=99` clamp 到 1；`-5` clamp 到 0
+      - `progress.goto.persist`：`goToPage(1)` 更新内存与磁盘 `recent.json` 页码及 `lastReadAt`；`previousPage`/`nextPage` 同样更新
+      - `progress.reopen.restore`：关闭后新 Reader（无 `initialPage`）重新打开恢复上次第 1 页并渲染
+      - `progress.sha.replace.reset`：真实替换上传（`uploadInitReplace` → 新 sha）后打开从第 0 页开始并采用新 sha；
+        旧 sha 快照打开时因 `annotations` sha 不一致重置为第 0 页并切换到服务端 sha，随后翻页保持新 sha 不循环重置
+      - `progress.outline.jump`：4 页带大纲测试 PDF 点击大纲目标页（第 2 页）更新进度为 `2/4`
+      - `progress.failure.no.record`：不存在的文件加载失败为 ERROR、不写入历史、不影响已有进度
 
 ## UI 离屏冒烟（`--smoke-ui`，可选）
 
@@ -168,14 +195,16 @@ cd F:\open-note-workspace\projects\open-note-canvas-desktop
 .\gradlew.bat run --args="--smoke-ui" --no-daemon
 ```
 
-用 Compose `ImageComposeScene` 在无窗口/无显示器的情况下把三个界面真实渲染成 PNG
-（`build/ui-smoke/01-pair.png`、`02-library.png`、`03-editor.png`、`04-pptx.png`、`05-pptx-empty.png`，其中 04/05 用离屏
-`PptxView` 渲染含中文/粗斜体下划线/圆角矩形/椭圆/星形/三角形/直线/表格/PNG 图片的幻灯片与空演示文稿，校验 `ui.pptx.render`），
-并向编辑器画布发送合成鼠标拖拽事件：
+用 Compose `ImageComposeScene` 在无窗口/无显示器的情况下把界面真实渲染成 PNG
+（`build/ui-smoke/01-pair.png`、`02-home-empty.png`、`02-library.png`、`03-editor.png`、`04-pptx.png`、`05-pptx-empty.png`：
+其中 `02-home-empty.png` 校验配对后默认 Home 的空状态（`ui.home.empty.screen`），记录一条阅读历史与一条笔记历史后
+`02-library.png` 渲染带 Continue Reading `Page 2 / 3` 与 Recent Notes 的 Home（`ui.home.screen`，校验 Home 数据组合）；
+04/05 用离屏 `PptxView` 渲染含中文/粗斜体下划线/圆角矩形/椭圆/星形/三角形/直线/表格/PNG 图片的幻灯片与空演示文稿，
+校验 `ui.pptx.render`），并向编辑器画布发送合成鼠标拖拽事件：
 验证 Pen 工具产生笔迹对象，再用 Select 工具拖拽预置的表格，确认 rect 平移且 payload 保留；
 预置对象包含带勾选项的 checklist、三角形、箭头与粗体/高亮文本，`editor.content.render` 校验这些内容进入最终画面；
 最终 `03-editor.png` 重新渲染为拖拽后的画面（含表格、列表、checklist、新图形、样式文本与 Inspector）。
-输出 `PASS ui.*` 并以 0 退出；同样使用临时 home 和 5056 私有服务器，结束后停服清理。
+输出 `PASS ui.*`（当前 10 项）并以 0 退出；同样使用临时 home 和 5056 私有服务器，结束后停服清理。
 
 ## 打包
 
@@ -219,7 +248,7 @@ macOS 上可用 `./gradlew packageDmg`（`nativeDistributions` 已配置 `Exe`�
 - Notebook 列表（卡片选中）+ Notebook 详情：Sections 卡片、Pages 列表
 - 新建 / 重命名 / 删除 Notebook、Section、Page（删除为软删除：本地 op 入队 + 服务端 DELETE，随后同步）
 - 打开 Page 进入编辑器；支持整库或单个 Notebook 导出 ZIP、导出 PDF、导入 ZIP
-- 顶栏 `Notes | Cloud Library` 顶层切换；Notes 页原有功能全部保留
+- 顶栏 `Home | Notes | Cloud Library` 顶层切换（配对后默认 Home，见 3h）；Notes 页原有功能全部保留
 
 ### 3b. Cloud Library（云端图书馆，阶段 1 基础阅读器）
 - 共用现有配对配置（`serverUrl` / `token` / `deviceId`），不新增第二套配对；所有请求经 core `LibraryApi`
@@ -401,6 +430,43 @@ macOS 上可用 `./gradlew packageDmg`（`nativeDistributions` 已配置 `Exe`�
 - **限制**：复杂自选图形按基础形状近似；旋转/翻转/阴影/渐变/纹理填充/动画/切换/备注/图表/SmartArt 不渲染；母版/版式中的
   非占位符装饰形状不展开；主题色依赖 POI 解析，失败回退默认；超链接只显示样式不可点击；无编辑能力。
 
+### 3h. 最近/继续首页 + PDF 阅读进度（阶段 5，Desktop）
+- **本地历史存储（`data/ActivityStore.kt`）**：JSON 文件 `~/.open-note-canvas/recent.json`（`AppPaths.activityFile`，可用
+  `OPEN_NOTE_CANVAS_HOME` 覆盖目录），只保存本设备历史，不新增服务端 API/不改 core。模型：
+  `ReadingEntry(fileId, name, ext, folderPath, sha256, previewKind, mime, size, pageIndex, pageCount, lastReadAt, folderId, rev)`
+  与 `NoteEntry(notebookId, sectionId, pageId, notebookTitle?, sectionTitle?, pageTitle?, lastOpenedAt)`；
+  `ReadingEntry.toLibraryFile()` 可还原 `LibraryFile` 快照用于 Home 继续打开。
+  - 纯逻辑（可单测）：`clampPageIndex`（0..pageCount-1，无页数归 0）、`savedPageIndex`（同 `fileId+sha256` 恢复上次页，
+    `initialPage` 优先于保存页，sha 变化重置 0）、`recordReading` / `updatePdfProgress`（按 fileId 去重移到最前、时间倒序、
+    上限 30；sha 变化时 `pageIndex=0` 并更新 sha；重命名/移动仅更新名称/path 快照保留页码；非 PDF `pageIndex=0/pageCount=0`）、
+    `recordNote`（按 pageId 去重、时间倒序、上限 30、可选标题快照）、`resolveRecentNotes`（用当前树解析最新标题，
+    过滤已删除/不存在的 notebook/section/page，页面移动后按实际 section 解析）、`buildHomeData`（阅读/笔记各自倒序取前 10）。
+  - 持久化：`encodeActivity` / `decodeActivity` 容错 JSON（缺失/损坏/数组/条目类型错误 → 空或跳过坏条目，不崩溃）；
+    写入为同步小文件 + 临时文件原子替换（`ATOMIC_MOVE` 失败回退普通替换/直写），写入失败静默不影响主功能；
+    `readingEntries` / `noteEntries` 为 Compose 状态，`ActivityStore` 在 `AppController` 持有并暴露。
+- **接线**：
+  - 笔记历史：`ui/App.kt` 统一 `openEditor(canvasId, pageId)` 在进入 `Route.Editor` 前调用
+    `controller.recordNoteOpened(canvasId, pageId)`（从当前 `tree` 解析 notebook/section/page 标题并落盘；不存在的页面不记录），
+    覆盖 Notes 页、Home、统一搜索、PDF 转画布笔记、Editor 内页面切换等所有路径；Editor 返回 `Route.Library` 重新进入首页默认 Home。
+  - 阅读历史：`PdfReaderController` 在 PDF 成功加载后 `store.recordReadingOpen(file, pageIndex = startIndex, pageCount = total)`
+    （起始页 = `store.savedPageFor(file, initialPage, total)`：传入 `initialPage` > 同 sha 保存页 > 0，按页数 clamp；sha 变化重置 0）。
+    `PdfReaderController(cloud, file, initialPage = ...)` / `PdfAnnotationReaderDialog` / `CloudPreviewDialog` 支持可选
+    `initialPage`。`goToPage`（上一页/下一页、缩略图、大纲、Annotations 点击均经此）同步 `updatePdfProgress` 并更新
+    `lastReadAt` 立即持久化；缩放/平移/标注/导出/历史栈逻辑不受影响。若保存的 sha 与当前服务端不符（例如从 Home 旧快照打开后
+    `annotations` 返回新 sha），沿用既有 `contentChanged` 提示/禁用标注，同时把进度重置为第 0 页并以服务端 sha 为新键（不沿用旧页码）。
+    `/open` 仍沿用；下载/解析失败不写历史/错误进度。
+  - 非 PDF：TXT/MD/Word/PPTX 预览成功加载后记录 `ReadingEntry(pageIndex=0, pageCount=0)`；`CloudLibraryController` 列表/搜索/预览
+    打开时尽量附带当前 `folderPath`（列表接口本身不返回时由面包屑补齐）。
+- **Home UI（`ui/HomeScreen.kt` + `ui/LibraryScreen.kt`）**：顶层切换 `Home | Notes | Cloud Library`，配对后默认 `Home`；
+  顶栏保留 App 标题、`Search all`、同步/设备状态、Sync/Export/Import/Connection test/Unpair；Home 内提供快捷按钮
+  `Open Cloud Library` / `Open Notes` / `New note`（在首个 notebook/section 新建页面并进入 Editor，标题 `Page N`）。
+  - **Continue Reading**：最多 10 条（`ACTIVITY_HOME_LIMIT`），每条显示类型徽标/文件名、类型、`folderPath`（如有）、最近阅读时间，
+    PDF 显示 `Page n / N`（无页数时 `Page n`）；点击切到 Cloud Library 页走既有 `requestOpenFile` → 预览/Reader 流程
+    （PDF 恢复保存页码；非 PDF 正常预览；仅下载类型走既有另存；失败显示可读错误且不清空历史）。空状态提示去图书馆打开文件。
+  - **Recent Notes**：最多 10 条，显示最新页面标题与 `Notebook / Section`、最近打开时间；点击直接进入该页 Editor。
+    已删除/缺失页面自动过滤（仍保留在本地历史中）；空状态提示新建/打开笔记。页面重命名后显示最新标题。
+  - 原有 Notes 三栏、Cloud Library 全部功能、统一搜索（Search all）、Reader/导出/标注/PDF 转笔记/PPTX/Word 预览入口保持可用。
+
 ### 4. Editor UI（Compose Canvas / Skiko）
 - 无限画布：滚轮缩放（以光标为锚点，10%–1200%）；右键/中键拖动或 Hand 工具平移；左下角快捷键提示；右下角缩放控件
 - 工具：**Hand / Pen / Text / Sticky / Shape(Rect|Ellipse|Line|Arrow|Triangle|Diamond|Star) / Table / List / Todo / Select / Erase**
@@ -488,6 +554,7 @@ macOS 上可用 `./gradlew packageDmg`（`nativeDistributions` 已配置 `Exe`�
 | `~/.open-note-canvas/desktop.db` | 本地 SQLDelight 库（文档树 + outbox + 游标） |
 | `~/.open-note-canvas/assets/<sha256>` | 本地资源副本（图片 / PDF / PDF 渲染页 PNG） |
 | `~/.open-note-canvas/pdf-pages.json` | 页面 ↔ 原始 PDF 的页码映射（翻页用） |
+| `~/.open-note-canvas/recent.json` | 本机最近活动：Continue Reading 历史（含 PDF 页码/sha/页数）与 Recent Notes（`ActivityStore`，原子写入） |
 
 ## 源码结构
 
@@ -498,6 +565,7 @@ src/main/kotlin/
   Controller.kt      AppController：配对、同步循环、库操作、对象、资源、导入导出、状态
   Selftest.kt        --selftest 端到端自检（自动起停 5056 私有服务器）
   data/
+    ActivityStore.kt           本机最近活动（recent.json）：ReadingEntry/NoteEntry、PDF 进度 clamp/sha 重置、去重排序/上限、树过滤/Home 数据、容错 JSON 与原子写
     CloudLibraryController.kt  Cloud Library 状态/控制器（视图/搜索/操作/下载/预览数据/401 处理，调用 core LibraryApi；统一搜索入口与 PDF→画布笔记导入编排）
     CloudLibraryUpload.kt      上传队列（4MB 分片、CRC32、秒传、续传、取消/重试/替换校验）
     UnifiedNoteSearch.kt       本地笔记统一搜索纯函数（notebook/page 标题 + TEXT/STICKY/LIST/CHECKLIST/TABLE 文本、snippet、limit）
@@ -518,9 +586,10 @@ src/main/kotlin/
     PdfUtil.kt       PDFBox 渲染与 PDF 导出
     Transfer.kt      服务器附加 API、TreeMerger、TreeReconciler、ZIP 导出导入、PDF 导出封装
   ui/
-    App.kt           路由（Pair / Library / Editor）
+    App.kt           路由（Pair / Library / Editor；进入 Editor 统一记录笔记历史）
     PairScreen.kt    配对页
-    LibraryScreen.kt 库（Notebook / Section / Page 管理、Notes/Cloud tab 与 Search all 接线）
+    HomeScreen.kt    最近/继续首页（快捷入口、Continue Reading 列表含 PDF 进度/路径/时间、Recent Notes 列表、空状态、时间格式化）
+    LibraryScreen.kt 库（Home | Notes | Cloud Library 顶层切换默认 Home、Notebook / Section / Page 管理、Search all 接线、New note）
     UnifiedSearchDialog.kt     统一搜索独立对话框（Notes / Cloud Library 两区块、防抖/回车、点击打开笔记或图书馆文件夹/文件）
     CloudLibraryScreen.kt      Cloud Library 首页（Notes 顶栏切换嵌入、Search all、PDF Open as canvas note 按钮/菜单/导入进度）
     CloudLibraryDialogs.kt     图书馆输入/确认/移动对话框、校验、文件选择器（多选/另存确认覆盖）
@@ -557,4 +626,10 @@ src/main/kotlin/
   母版装饰形状不渲染或按基础图形近似，超链接只显示不可点击；图片解码依赖 ImageIO（SVG/EMF 等跳过）与 Skia；单页逐页浏览
   （Previous/Next + `Slide n / N`），最大 200 页/每页 500 形状/50MB 预览上限；本机无交互桌面截图能力，PPTX 解析与分类由
   `--selftest` 覆盖，`PptxView` 渲染路径由编译与逻辑校验覆盖。
+- 阶段 5 最近/继续首页与 PDF 进度：历史仅保存在本机 `recent.json`，不跨设备同步、不改变服务端 `/open` 最近记录；首页各展示前 10 条
+  （存储上限各 30 条）；PDF 备份仅页码（不含缩放/滚动位置）。仅下载类型（`.doc/.ppt` 等）不进入 Continue Reading，点击历史中的
+  仅下载/不可预览条目走既有另存流程。删除/移动的笔记与文件仍保留在本地历史中（Home 过滤已删除笔记；文件 404 时点开提示错误并保留历史）。
+  从 Home 打开 PDF 使用历史快照（旧 sha），若服务端内容已被替换，Reader 下载后由 `annotations` 返回的新 sha 触发 `contentChanged`
+  提示并重置进度到第 0 页/新 sha（短暂先按旧页启动）；若点击时服务端已不可达，则沿用 Reader 既有错误提示，无法校验 sha。
+  文件在 Cloud Library 当前文件夹打开时若列表接口未返回 `folderPath`，用面包屑补全用于 Home 显示。
 - 本机无交互桌面截图能力：UI 通过 `gradlew run` 启动日志（`Open Note Canvas desktop started`）与 `--selftest` 覆盖验证。

@@ -351,3 +351,30 @@ Cloud Library 的 `.pptx` 现在可点击名称 / **Preview** 进入离线 PPTX 
 - 同一对象并发编辑依赖 core LWW（clock, deviceId）；改名/删除同时尽力调用 REST 更新，树刷新仅插入本地缺失项，不覆盖本地较新状态。
 - 导出 PDF 仅渲染页面默认区域 1190×1684 世界坐标内的内容（超出部分会裁切）。
 - 第三方依赖仅业务所需；无遥测、无广告、无账号体系（仅设备配对码）。
+
+## 最近 / 继续首页 + PDF 阅读进度（阶段 5，2026-12-21 增量，仅 Android）
+
+配合 `docs/features/library/RECENT_HOME_CONTRACT.md` 的阶段 5 Android 实现；仅改 Android 客户端，服务端/core/Desktop 未改，无新依赖，本地历史只保存在本设备（SharedPreferences + JSON）。原 Notes / Cloud Library / Reader / 标注 / 导出 / Unified Search / PPTX 预览行为保持不变。
+
+**新增/修改文件**
+
+- `library/RecentStore.kt`（新增）：
+  - `ReadingEntry`（`fileId/name/ext/folderPath/sha256/previewKind/mime/size/pageIndex/pageCount/lastReadAt` + `folderId/fileRef/originalName/favorite/rev/createdAt/updatedAt` 快照，`toLibraryFile()` 还原 `LibraryFile` 供现有预览/Reader 打开；`typeLabel` / `progressLabel` / `isPdf`）与 `NoteEntry`（`notebookId/sectionId/pageId` + `notebookTitle/sectionTitle/pageTitle` 快照 + `lastOpenedAt`）；`RecentSnapshot` 使用严格 JSON（拒绝类型错误/损坏数据）。
+  - `RecentLogic` 纯逻辑：`clampPage`、`shaChanged`、`initialPdfPage`（同 `fileId+sha256` 取保存页，sha 变化/无记录回 0）、`entryFromFile`、`upsertReading`（按 `fileId` 去重移前、`lastReadAt` 倒序、上限 30、sha 变化重置 `pageIndex=0`）、`applyPdfProgress`、`upsertNote`（按 `pageId` 去重移前、上限 30）、`resolveRecentNotes`（用当前 tree 最新标题解析 `Notebook / Section`，过滤已删除/缺失的 notebook/section/page，空标题回退快照）与 JSON 编解码。
+  - `PdfProgressRules` 纯函数：`resolveInitialPage`（`0..pageCount-1` clamp）、`targetPage`（未知页数/未变化返回 null）、`progressForPage`（无效页数不写回）。
+  - `SharedPreferencesRecentPersistence`（`open_note_recent` / `recent_json_v1`，同步 `commit`）+ `RecentStore`（加锁、每次变更持久化、读损坏/写失败均不崩溃且不影响内存状态）：`recordReadingOpen`（非 PDF 强制 `pageIndex=0/pageCount=0`；同 sha 保留进度并刷新名称/路径快照；sha 变化重置为 0）、`updatePdfProgress`（仅更新已有条目、clamp `pageIndex`、忽略未知 fileId/非正 `pageCount`、sha 变化重置并更新 sha、更新 `lastReadAt` 并移前）、`recordNoteOpen` 等。
+- `AppState.kt`（修改）：新增 `recentVersion`（Compose 状态，供 Home 重组）与 `recentStore`，并传入 `CloudLibraryState`；`openPage()` 在页面成功加载后调用 `recordNoteOpen`（标题取自当前 tree 与页面），覆盖 Notes / Home / 统一搜索 / 创建页 / PDF 转笔记等全部页面打开入口；`closeEditor()` 不变（返回后显示 Home）。
+- `library/CloudLibraryState.kt`（修改）：`CloudPreviewRequest` 增加 `initialPage`；`openPreview(file)`（`onFileClick` 的预览路径）记录 Reading：PDF 读取 `RecentLogic.initialPdfPage`（同 `fileId+sha256` 的保存页）作为 `initialPage`，TXT/MD/Word/PPTX 记录 `pageIndex=0/pageCount=0`；新增 `onReaderPageChanged(file, pageIndex, pageCount)` 写回 `updatePdfProgress`。
+- `library/PdfReaderState.kt`（修改）：构造参数新增 `initialPage` 与 `onPageChanged`；PDF 成功加载页数后按 `PdfProgressRules.resolveInitialPage` clamp 并跳到保存页（`pageSize`/渲染/标注/导出均针对该页），并回调一次 `(pageIndex, pageCount)`；`goToPage`（上一页/下一页/缩略图/大纲/标注跳页均经此）按 `targetPage` clamp，切换时更新 `resumePage` 并回调新进度；失败/重试/关闭不写错误进度；缩放、标注、Undo/Redo、导出、历史栈逻辑不变。
+- `ui/HomeScreen.kt`（新增）：Home 顶栏（Open Note Canvas 标题、设备/同步状态、Search all、Sync）、快捷按钮（打开图书馆 / Cloud Library、打开笔记 / Notes、新建笔记复用现有创建流程）、Continue Reading（最多 10 条：类型徽标、文件名、`folderPath`、最近阅读时间、PDF `Page n / N` 或页码、Resume/Open）、Recent Notes（最多 10 条：最新标题、`Notebook / Section`、时间，点击 `app.openPage`）与各自空状态。
+- `ui/LibraryScreen.kt`（修改）：顶层切换改为 `Home | Notes | Cloud Library`，默认 Home（从 Editor 返回重新进入即 Home）；Home 打开图书馆文件走 `cloudLibrary.onFileClick(entry.toLibraryFile())`；Cloud Library 全屏预览/Reader 覆盖层上移到 `LibraryScreen`，从 Home 打开关闭后回 Home、从 Cloud Library 打开关闭后回 Cloud Library；Search all 行为保留（文件结果切到 Cloud Library tab 再打开）；`statusLine` 改为 internal 供 Home 复用。
+- `ui/CloudLibraryPreview.kt` / `ui/PdfAnnotationReader.kt`（修改）：透传 `initialPage`，并在创建 `PdfReaderState` 时接上 `onPageChanged -> state.onReaderPageChanged`。
+- `ui/CloudLibraryScreen.kt`（修改）：移除内部预览覆盖层块（统一由 `LibraryScreen` 承载，避免 Home 打开时无法显示），其余功能不变；PDF 转笔记回调先 `closePreview()` 再导入，编辑返回后不残留预览。
+- `app/src/test/.../RecentStoreTest.kt`（新增 18 项）：clamp、`PdfProgressRules`（初始页/target/写回 guard）、`initialPdfPage`（同 sha/clamp/换 sha/空 sha）、阅读记录去重移前与时间倒序、30 条上限 + 首页 10 条、同 sha 保留进度并更新名称/路径、sha 变化重置（含进度更新时换 sha）、`updatePdfProgress` clamp/`lastReadAt`/忽略无效写入/移前、非 PDF 0 进度与类型标签（PDF/TXT/MD/DOCX/PPTX）、笔记去重/标题快照/上限、`resolveRecentNotes` 最新标题与过滤删除/缺失及标题回退、JSON 往返（含 `LibraryFile` 快照字段）、损坏/空/类型错误/读取失败容错与恢复、写失败不阻断、读写历史独立与移除、模拟重启后恢复保存页码。
+
+**验证（2026-12-21）**
+
+- `JAVA_HOME=E:/jdk17/jdk-17; ANDROID_HOME=C:/Users/Administrator.CHINAMI-3NE749V/AppData/Local/Android/Sdk; .\gradlew.bat :app:assembleDebug :app:testDebugUnitTest --no-daemon` → `BUILD SUCCESSFUL`（41s）。
+- APK `app/build/outputs/apk/debug/app-debug.apk`：31,399,849 字节（29.95 MiB），2026-12-21 13:43:04（阶段 4 为 31,370,048 字节，增量约 29.8 KB）。
+- 单测 96 项全部通过（0 failed / 0 skipped）：原 78 项（`PdfAnnotationsTest` 9 + `PdfAnnotationUxTest` 9 + `PdfExportJvmTest` 3 + `PdfExportTest` 5 + `PdfNavigationTest` 12 + `PdfNotebookImportTest` 12 + `UnifiedNoteSearchTest` 20 + `CloudPptxPreviewTest` 8）+ 新增 `RecentStoreTest` 18。
+- 未做模拟器/真机交互验证（模拟器仍不稳定）：Home 布局、覆盖层返回路径、SharedPreferences 实际持久化与 Reader 翻页写回由编译、纯逻辑单测与代码路径覆盖。

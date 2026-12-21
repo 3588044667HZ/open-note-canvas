@@ -74,9 +74,16 @@ fun CloudPreviewDialog(
     file: LibraryFile,
     onDismiss: () -> Unit,
     onOpenAsNotebook: (() -> Unit)? = null,
+    initialPage: Int? = null,
 ) {
     if (file.effectivePreviewKind.equals("pdf", ignoreCase = true)) {
-        PdfAnnotationReaderDialog(controller = controller, file = file, onDismiss = onDismiss, onOpenAsNotebook = onOpenAsNotebook)
+        PdfAnnotationReaderDialog(
+            controller = controller,
+            file = file,
+            onDismiss = onDismiss,
+            onOpenAsNotebook = onOpenAsNotebook,
+            initialPage = initialPage,
+        )
         return
     }
     DialogWindow(
@@ -213,6 +220,13 @@ private fun CloudPreviewContent(controller: CloudLibraryController, file: Librar
                         slideIndex = 0
                     }
                     else -> error = "This file type is download-only"
+                }
+            }
+            if (error == null) {
+                when (kind) {
+                    "pdf" -> controller.app.activityStore.recordReadingOpen(file, pageIndex = 0, pageCount = pageCount)
+                    "text", "markdown", "word", "pptx" ->
+                        controller.app.activityStore.recordReadingOpen(file, pageIndex = 0, pageCount = 0)
                 }
             }
             loading = false

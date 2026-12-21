@@ -51,6 +51,8 @@ import com.opennote.canvas.data.tableHeightOf
 import com.opennote.canvas.data.tableWidthOf
 import com.opennote.canvas.library.CloudLibraryState
 import com.opennote.canvas.library.PdfNotebookImport
+import com.opennote.canvas.library.RecentStore
+import com.opennote.canvas.library.SharedPreferencesRecentPersistence
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -101,12 +103,19 @@ class AppState(context: Context) {
     val store = openAndroidStore(appContext, "canvas.db")
     val assets = AssetStore(appContext)
     val exporter = ExportManager(appContext, store, assets)
+    var recentVersion by mutableStateOf(0L)
+        private set
+    val recentStore = RecentStore(
+        persistence = SharedPreferencesRecentPersistence(appContext),
+        onChanged = { recentVersion += 1L },
+    )
     val cloudLibrary = CloudLibraryState(
         context = appContext,
         session = session,
         scope = scope,
         io = io,
         onUnauthorized = { handleLibraryUnauthorized() },
+        recentStore = recentStore,
     )
 
     var repo: CanvasRepository? = null
@@ -571,6 +580,21 @@ class AppState(context: Context) {
         openPageId = pageId
         selectedObjectId = null
         refreshLocal()
+        val page = currentPage ?: return
+        if (page.id != pageId) return
+        val notebook = tree.firstOrNull { it.id == notebookId }
+        val section = notebook?.sections?.firstOrNull { it.id == sectionId }
+        val treePage = section?.pages?.firstOrNull { it.id == pageId }
+        runCatching {
+            recentStore.recordNoteOpen(
+                notebookId = notebookId,
+                sectionId = sectionId,
+                pageId = pageId,
+                notebookTitle = notebook?.title.orEmpty(),
+                sectionTitle = section?.title.orEmpty(),
+                pageTitle = treePage?.title ?: page.title,
+            )
+        }
     }
 
     fun closeEditor() {

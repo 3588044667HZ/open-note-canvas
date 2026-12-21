@@ -36,6 +36,7 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -79,32 +80,66 @@ fun LibraryScreen(app: AppState) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     TopSwitchTab(
-                        label = "Notes",
+                        label = "Home",
                         selected = topTab == 0,
                         onClick = { topTab = 0 },
                         modifier = Modifier.weight(1f),
                     )
                     TopSwitchTab(
-                        label = "Cloud Library",
+                        label = "Notes",
                         selected = topTab == 1,
                         onClick = { topTab = 1 },
+                        modifier = Modifier.weight(1f),
+                    )
+                    TopSwitchTab(
+                        label = "Cloud Library",
+                        selected = topTab == 2,
+                        onClick = { topTab = 2 },
                         modifier = Modifier.weight(1f),
                     )
                 }
             }
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                if (topTab == 0) {
-                    NotesLibraryScreen(app, onSearchAll = { showSearch = true })
-                } else {
-                    CloudLibraryScreen(
+                when (topTab) {
+                    0 -> HomeScreen(
+                        app = app,
+                        onOpenNotes = { topTab = 1 },
+                        onOpenLibrary = { topTab = 2 },
+                        onOpenReading = { entry ->
+                            app.cloudLibrary.ensureLoaded()
+                            app.cloudLibrary.onFileClick(entry.toLibraryFile())
+                        },
+                        onSearchAll = { showSearch = true },
+                    )
+                    1 -> NotesLibraryScreen(app, onSearchAll = { showSearch = true })
+                    else -> CloudLibraryScreen(
                         state = app.cloudLibrary,
                         onSearchAll = { showSearch = true },
-                        onOpenAsCanvasNote = { file -> app.importLibraryPdfAsNotebook(file) },
+                        onOpenAsCanvasNote = { file ->
+                            app.cloudLibrary.closePreview()
+                            app.importLibraryPdfAsNotebook(file)
+                        },
                         pdfImporting = app.pdfImporting,
                         pdfImportFileId = app.pdfImportFileId,
                         pdfImportProgress = app.pdfImportProgress,
                     )
                 }
+            }
+        }
+
+        app.cloudLibrary.ui.preview?.let { preview ->
+            key(preview.nonce) {
+                CloudLibraryPreviewOverlay(
+                    file = preview.file,
+                    state = app.cloudLibrary,
+                    onClose = { app.cloudLibrary.closePreview() },
+                    onOpenAsCanvasNote = { file ->
+                        app.cloudLibrary.closePreview()
+                        app.importLibraryPdfAsNotebook(file)
+                    },
+                    pdfImporting = app.pdfImporting,
+                    initialPage = preview.initialPage,
+                )
             }
         }
 
@@ -118,13 +153,13 @@ fun LibraryScreen(app: AppState) {
                 },
                 onOpenCloudFolder = { folderId ->
                     showSearch = false
-                    topTab = 1
+                    topTab = 2
                     app.cloudLibrary.ensureLoaded()
                     app.cloudLibrary.enterFolder(folderId)
                 },
                 onOpenCloudFile = { file ->
                     showSearch = false
-                    topTab = 1
+                    topTab = 2
                     app.cloudLibrary.ensureLoaded()
                     app.cloudLibrary.onFileClick(file)
                 },
@@ -443,7 +478,7 @@ private fun NotesLibraryScreen(app: AppState, onSearchAll: () -> Unit = {}) {
     }
 }
 
-private fun statusLine(app: AppState): String {
+internal fun statusLine(app: AppState): String {
     val sync = if (app.lastSyncAt > 0L) {
         SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(app.lastSyncAt))
     } else {
