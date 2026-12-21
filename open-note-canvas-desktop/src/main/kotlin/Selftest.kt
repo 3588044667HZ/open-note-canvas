@@ -35,6 +35,11 @@ import data.ACTIVITY_READING_LIMIT
 import data.ActivitySnapshot
 import data.ActivityStore
 import data.DEFAULT_NOTE_SEARCH_LIMIT
+import data.DocxBlock
+import data.DocxListNumberer
+import data.DocxNumbering
+import data.DocxOmml
+import data.DocxPreview
 import data.ImagePayload
 import data.NoteEntry
 import data.ReadingEntry
@@ -109,6 +114,22 @@ import data.PptxParseException
 import data.PptxPreview
 import data.PptxShape
 import data.PptxSimpleType
+import data.MAX_MD_EDIT_BYTES
+import data.MD_EDIT_CONFLICT_MESSAGE
+import data.MD_EDIT_EMPTY_MESSAGE
+import data.MD_EDIT_TOO_LARGE_MESSAGE
+import data.MD_TABLE_TEMPLATE
+import data.MdToolbarAction
+import data.applyMdToolbarAction
+import data.decodeMarkdownBytes
+import data.encodeMarkdownText
+import data.isMarkdownConflictError
+import data.isMarkdownDirty
+import data.isMarkdownWithinEditLimit
+import data.markdownSaveBlockReason
+import data.markdownStats
+import data.markdownTemplate
+import data.normalizeMarkdownFileName
 import data.READER_MAX_ZOOM
 import data.READER_MIN_ZOOM
 import data.READER_RENDER_MAX_PIXELS
@@ -160,6 +181,10 @@ import data.tableRect
 import data.widthUnits
 import ui.previewKindLabel
 import ui.previewFullscreenChrome
+import ui.MarkdownEditorMode
+import ui.MarkdownEditorState
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -198,8 +223,11 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.file.Files
+import java.nio.charset.Charset
 import java.util.concurrent.TimeUnit
+import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
+import java.util.zip.ZipOutputStream
 import javax.imageio.ImageIO
 import kotlin.math.roundToLong
 
@@ -4477,6 +4505,12 @@ fun runSelftest(args: Array<String>): Int {
             )
         }
 
+        // ---------------------------------------------- Word .docx: OMML math + numbering (stage 7)
+        runDocxStage7Checks(check)
+
+        // ---------------------------------------------- Markdown editor (stage 7, desktop)
+        runMarkdownEditorChecks(check, ctl, base)
+
         // -------------------------------------------------------------- persistence/reopen
         ctl.close()
         controller = null
@@ -4513,4 +4547,863 @@ fun runSelftest(args: Array<String>): Int {
     }
     println("SELFTEST RESULT: ${check.passed} passed, ${check.failed} failed")
     return exitCode
+}
+
+private fun runDocxStage7Checks(check: Checker) {
+        val mns = DocxOmml.MATH_NS
+        val wns = DocxOmml.WORD_NS
+
+        val scriptsXml = """
+            <m:oMath xmlns:m="$mns">
+              <m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup>
+              <m:r><m:t> </m:t></m:r>
+              <m:sSub><m:e><m:r><m:t>A</m:t></m:r></m:e><m:sub><m:r><m:t>1</m:t></m:r></m:sub></m:sSub>
+              <m:r><m:t> </m:t></m:r>
+              <m:sSubSup><m:e><m:r><m:t>C</m:t></m:r></m:e><m:sub><m:r><m:t>n</m:t></m:r></m:sub><m:sup><m:r><m:t>k</m:t></m:r></m:sup></m:sSubSup>
+              <m:r><m:t> </m:t></m:r>
+              <m:sPre><m:sub><m:r><m:t>2</m:t></m:r></m:sub><m:sup><m:r><m:t>3</m:t></m:r></m:sup><m:e><m:r><m:t>X</m:t></m:r></m:e></m:sPre>
+              <m:r><m:t> </m:t></m:r>
+              <m:sSub><m:e><m:r><m:t>F</m:t></m:r></m:e><m:sub><m:r><m:t>q</m:t></m:r></m:sub></m:sSub>
+              <m:sSup><m:e><m:r><m:t>y</m:t></m:r></m:e><m:sup><m:r><m:t>n+1</m:t></m:r></m:sup></m:sSup>
+            </m:oMath>
+        """.trimIndent()
+        val scriptsOut = DocxOmml.linearizeXml(scriptsXml)
+        check.check(
+            "docx.omml.scripts",
+            scriptsOut.contains("x²") && scriptsOut.contains("A₁") && scriptsOut.contains("Cₙᵏ") &&
+                scriptsOut.contains("₂³X") && scriptsOut.contains("F_{q}") && scriptsOut.contains("yⁿ⁺¹"),
+            "sSup/sSub/sSubSup/sPre Unicode + brace fallback: [$scriptsOut]",
+        )
+
+        val fracDelimXml = """
+            <m:oMath xmlns:m="$mns">
+              <m:f><m:num><m:r><m:t>n</m:t></m:r></m:num><m:den><m:r><m:t>k</m:t></m:r></m:den></m:f>
+              <m:r><m:t>; </m:t></m:r>
+              <m:f><m:num><m:r><m:t>p∧q</m:t></m:r></m:num><m:den><m:r><m:t>r∨s</m:t></m:r></m:den></m:f>
+              <m:r><m:t>; </m:t></m:r>
+              <m:f><m:num><m:r><m:t>1</m:t></m:r></m:num><m:den><m:r><m:t>n+1</m:t></m:r></m:den></m:f>
+              <m:r><m:t>; </m:t></m:r>
+              <m:d><m:e><m:r><m:t>x</m:t></m:r></m:e></m:d>
+              <m:r><m:t>; </m:t></m:r>
+              <m:d><m:dPr><m:begChr m:val="["/><m:endChr m:val="]"/><m:sepChr m:val=","/></m:dPr>
+                <m:e><m:r><m:t>a</m:t></m:r></m:e><m:e><m:r><m:t>b</m:t></m:r></m:e></m:d>
+              <m:r><m:t>; </m:t></m:r>
+              <m:d><m:dPr><m:begChr m:val="|"/><m:endChr m:val="|"/><m:sepChr m:val=""/></m:dPr>
+                <m:e><m:r><m:t>x</m:t></m:r></m:e></m:d>
+              <m:r><m:t>; </m:t></m:r>
+              <m:d><m:dPr><m:begChr m:val=""/><m:endChr m:val=""/></m:dPr>
+                <m:e><m:r><m:t>a</m:t></m:r></m:e><m:e><m:r><m:t>b</m:t></m:r></m:e></m:d>
+            </m:oMath>
+        """.trimIndent()
+        val fracDelimOut = DocxOmml.linearizeXml(fracDelimXml)
+        check.check(
+            "docx.omml.frac.delim",
+            fracDelimOut.contains("n/k") && fracDelimOut.contains("(p∧q)/(r∨s)") &&
+                fracDelimOut.contains("1/(n+1)") && fracDelimOut.contains("(x)") &&
+                fracDelimOut.contains("[a,b]") && fracDelimOut.contains("|x|") &&
+                fracDelimOut.contains("a|b"),
+            "fraction simple/parenthesized + delimiters beg/end/sep: [$fracDelimOut]",
+        )
+
+        val radNaryLimXml = """
+            <m:oMath xmlns:m="$mns">
+              <m:rad><m:radPr><m:degHide m:val="on"/></m:radPr><m:deg/>
+                <m:e><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:e></m:rad>
+              <m:r><m:t>; </m:t></m:r>
+              <m:rad><m:radPr><m:degHide m:val="off"/></m:radPr><m:deg><m:r><m:t>3</m:t></m:r></m:deg>
+                <m:e><m:r><m:t>x</m:t></m:r></m:e></m:rad>
+              <m:r><m:t>; </m:t></m:r>
+              <m:nary><m:naryPr><m:chr m:val="∑"/><m:subHide m:val="off"/><m:supHide m:val="off"/></m:naryPr>
+                <m:sub><m:r><m:t>k=0</m:t></m:r></m:sub><m:sup><m:r><m:t>n</m:t></m:r></m:sup>
+                <m:e><m:r><m:t>x</m:t></m:r></m:e></m:nary>
+              <m:r><m:t>; </m:t></m:r>
+              <m:nary><m:naryPr><m:chr m:val="∫"/><m:subHide m:val="1"/><m:supHide m:val="true"/></m:naryPr>
+                <m:sub><m:r><m:t>0</m:t></m:r></m:sub><m:sup><m:r><m:t>1</m:t></m:r></m:sup>
+                <m:e><m:r><m:t>f(x) dx</m:t></m:r></m:e></m:nary>
+              <m:r><m:t>; </m:t></m:r>
+              <m:limLow><m:e><m:r><m:t>lim</m:t></m:r></m:e><m:lim><m:r><m:t>x→0</m:t></m:r></m:lim></m:limLow>
+              <m:r><m:t> f(x)</m:t></m:r>
+              <m:r><m:t>; </m:t></m:r>
+              <m:limUpp><m:e><m:r><m:t>a</m:t></m:r></m:e><m:lim><m:r><m:t>i=1</m:t></m:r></m:lim></m:limUpp>
+            </m:oMath>
+        """.trimIndent()
+        val radNaryLimOut = DocxOmml.linearizeXml(radNaryLimXml)
+        check.check(
+            "docx.omml.rad.nary.lim",
+            radNaryLimOut.contains("√(x²)") && radNaryLimOut.contains("√[3](x)") &&
+                radNaryLimOut.contains("∑ₖ₌₀ⁿ x") && radNaryLimOut.contains("∫ f(x) dx") &&
+                    radNaryLimOut.contains("lim_{x→0} f(x)") && radNaryLimOut.contains("aⁱ⁼¹"),
+            "rad hidden/visible degree, nary sub/sup/hidden, limLow/limUpp: [$radNaryLimOut]",
+        )
+
+        val accBarMatrixXml = """
+            <m:oMath xmlns:m="$mns">
+              <m:acc><m:accPr><m:chr m:val="‾"/></m:accPr><m:e><m:r><m:t>A</m:t></m:r></m:e></m:acc>
+              <m:r><m:t>; </m:t></m:r>
+              <m:bar><m:barPr><m:pos m:val="top"/></m:barPr><m:e><m:r><m:t>AB</m:t></m:r></m:e></m:bar>
+              <m:r><m:t>; </m:t></m:r>
+              <m:bar><m:barPr><m:pos m:val="bot"/></m:barPr><m:e><m:r><m:t>x</m:t></m:r></m:e></m:bar>
+              <m:r><m:t>; </m:t></m:r>
+              <m:m><m:mPr><m:baseJc m:val="center"/></m:mPr>
+                <m:mr><m:e><m:r><m:t>a</m:t></m:r></m:e><m:e><m:r><m:t>b</m:t></m:r></m:e></m:mr>
+                <m:mr><m:e><m:r><m:t>c</m:t></m:r></m:e><m:e><m:r><m:t>d</m:t></m:r></m:e></m:mr></m:m>
+              <m:r><m:t>; </m:t></m:r>
+              <m:eqArr><m:e><m:r><m:t>p→q</m:t></m:r></m:e><m:e><m:r><m:t>q→r</m:t></m:r></m:e></m:eqArr>
+              <m:r><m:t>; </m:t></m:r>
+              <m:func><m:fName><m:r><m:t>f</m:t></m:r></m:fName><m:e><m:r><m:t>(x)</m:t></m:r></m:e></m:func>
+              <m:r><m:t>; </m:t></m:r>
+              <m:groupChr><m:groupChrPr><m:chr m:val="⏞"/><m:pos m:val="top"/></m:groupChrPr><m:e><m:r><m:t>x</m:t></m:r></m:e></m:groupChr>
+              <m:r><m:t>; </m:t></m:r>
+              <m:box><m:e><m:r><m:t>z</m:t></m:r></m:e></m:box>
+              <m:borderBox><m:e><m:r><m:t>z</m:t></m:r></m:e></m:borderBox>
+              <m:phant><m:e><m:r><m:t>z</m:t></m:r></m:e></m:phant>
+              <m:r><m:t>; </m:t></m:r>
+              <m:unknownWrap><m:r><m:t>keep</m:t></m:r><m:rPr><m:sty m:val="p"/></m:rPr></m:unknownWrap>
+              <m:r><m:rPr><m:nor/></m:rPr><m:t> if and only if</m:t></m:r>
+            </m:oMath>
+        """.trimIndent()
+        val accBarMatrixOut = DocxOmml.linearizeXml(accBarMatrixXml)
+        check.check(
+            "docx.omml.acc.bar.matrix",
+            accBarMatrixOut.contains("A\u0305") && accBarMatrixOut.contains("A\u0305B\u0305") &&
+                accBarMatrixOut.contains("x\u0332") && accBarMatrixOut.contains("[a, b; c, d]") &&
+                accBarMatrixOut.contains("p→q; q→r") && accBarMatrixOut.contains("f(x)") &&
+                accBarMatrixOut.contains("⏞x") && accBarMatrixOut.contains("zzz") &&
+                accBarMatrixOut.contains("keep if and only if") && !accBarMatrixOut.contains("no"),
+            "acc overline/bar top+bot/matrix/eqArr/func/groupChr/box+unknown/m:nor: [$accBarMatrixOut]",
+        )
+
+        val numberingXml = """
+            <w:numbering xmlns:w="$wns">
+              <w:abstractNum w:abstractNumId="0">
+                <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl>
+                <w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="lowerLetter"/><w:lvlText w:val="%2)"/></w:lvl>
+                <w:lvl w:ilvl="2"><w:start w:val="1"/><w:numFmt w:val="lowerRoman"/><w:lvlText w:val="%1.%2.%3"/></w:lvl>
+              </w:abstractNum>
+              <w:abstractNum w:abstractNumId="1">
+                <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="upperLetter"/><w:lvlText w:val="(%1)"/></w:lvl>
+                <w:lvl w:ilvl="2"><w:start w:val="1"/><w:numFmt w:val="decimalZero"/><w:lvlText w:val="%3."/></w:lvl>
+                <w:lvl w:ilvl="3"><w:start w:val="1"/><w:numFmt w:val="upperRoman"/><w:lvlText w:val="%4."/></w:lvl>
+              </w:abstractNum>
+              <w:abstractNum w:abstractNumId="2">
+                <w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/><w:lvlText w:val="&#xF0B7;"/><w:pPr><w:ind w:left="720" w:hanging="360"/></w:pPr></w:lvl>
+                <w:lvl w:ilvl="1"><w:numFmt w:val="bullet"/><w:lvlText w:val="o"/></w:lvl>
+                <w:lvl w:ilvl="2"><w:numFmt w:val="bullet"/><w:lvlText w:val=" "/></w:lvl>
+              </w:abstractNum>
+              <w:abstractNum w:abstractNumId="3">
+                <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="(%1)"/></w:lvl>
+              </w:abstractNum>
+              <w:abstractNum w:abstractNumId="4">
+                <w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="upperRoman"/><w:lvlText w:val="%1."/></w:lvl>
+              </w:abstractNum>
+              <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+              <w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num>
+              <w:num w:numId="3"><w:abstractNumId w:val="2"/></w:num>
+              <w:num w:numId="4"><w:abstractNumId w:val="3"/></w:num>
+              <w:num w:numId="5"><w:abstractNumId w:val="3"/><w:lvlOverride w:ilvl="0"><w:startOverride w:val="6"/></w:lvlOverride></w:num>
+              <w:num w:numId="6"><w:abstractNumId w:val="4"/></w:num>
+            </w:numbering>
+        """.trimIndent()
+        val parsedNumbering = DocxNumbering.parseXml(numberingXml)
+        val numOk = parsedNumbering != null
+        val seqOut = mutableListOf<String?>()
+        if (parsedNumbering != null) {
+            val numberer = DocxListNumberer(parsedNumbering)
+            seqOut += numberer.prefixFor("1", 0)
+            seqOut += numberer.prefixFor("1", 1)
+            seqOut += numberer.prefixFor("1", 1)
+            seqOut += numberer.prefixFor("1", 0)
+            seqOut += numberer.prefixFor("1", 1)
+            seqOut += numberer.prefixFor("1", 2)
+            seqOut += numberer.prefixFor("1", 2)
+            seqOut += numberer.prefixFor("1", 1)
+            seqOut += numberer.prefixFor("2", 0)
+            seqOut += numberer.prefixFor("2", 0)
+            seqOut += numberer.prefixFor("2", 2)
+            seqOut += numberer.prefixFor("2", 2)
+            seqOut += numberer.prefixFor("2", 3)
+            seqOut += numberer.prefixFor("2", 3)
+        }
+        val expectedSeq = listOf(
+            "1. ", "a) ", "b) ", "2. ", "a) ", "2.a.i ", "2.a.ii ", "b) ",
+            "(A) ", "(B) ", "01. ", "02. ", "I. ", "II. ",
+        )
+        check.check(
+            "docx.numbering.formats.multilevel",
+            numOk && seqOut == expectedSeq,
+            "decimal/lowerLetter/lowerRoman/%1.%2.%3 reset/different numId/upperLetter/decimalZero/upperRoman: $seqOut",
+        )
+
+        val fmtCheck = DocxListNumberer.formatNumber(1, "lowerLetter") == "a" &&
+            DocxListNumberer.formatNumber(27, "lowerLetter") == "aa" &&
+            DocxListNumberer.formatNumber(4, "upperRoman") == "IV" &&
+            DocxListNumberer.formatNumber(9, "decimalZero") == "09" &&
+            DocxListNumberer.formatNumber(12, "chineseCounting") == "十二"
+        val numIdBulletOut = mutableListOf<String?>()
+        if (parsedNumbering != null) {
+            val numberer = DocxListNumberer(parsedNumbering)
+            numIdBulletOut += numberer.prefixFor("4", 0)
+            numIdBulletOut += numberer.prefixFor("5", 0)
+            numIdBulletOut += numberer.prefixFor("4", 0)
+            numIdBulletOut += numberer.prefixFor("5", 0)
+            numIdBulletOut += numberer.prefixFor("3", 0)
+            numIdBulletOut += numberer.prefixFor("3", 1)
+            numIdBulletOut += numberer.prefixFor("3", 2)
+            numIdBulletOut += numberer.prefixFor("3", 3)
+            numIdBulletOut += numberer.prefixFor("99", 0, "lowerLetter", "ListNumber")
+            numIdBulletOut += numberer.prefixFor("99", 0, "lowerLetter", "ListNumber")
+            numIdBulletOut += numberer.prefixFor(null, 0, null, "ListParagraph")
+            numIdBulletOut += numberer.prefixFor(null, 0, null, "ListNumber")
+            numIdBulletOut += numberer.prefixFor(null, 0, null, "ListNumber")
+        }
+        val listIndentOut = if (parsedNumbering != null) DocxListNumberer(parsedNumbering).indentTwips("3", 0) else -1
+        val expectedBullet = listOf(
+            "(1) ", "(6) ", "(2) ", "(7) ", "• ", "◦ ", "▪ ", "• ",
+            "a. ", "b. ", "• ", "1. ", "2. ",
+        )
+        check.check(
+            "docx.numbering.start.bullet.fallback",
+            fmtCheck && numIdBulletOut == expectedBullet && listIndentOut == 360,
+            "formatNumber + independent numId/startOverride/bullet mapping/default bullet/fallback increment/indent: $numIdBulletOut indent=$listIndentOut",
+        )
+
+        fun zipBytes(entries: List<Pair<String, String>>): ByteArray {
+            val bos = ByteArrayOutputStream()
+            ZipOutputStream(bos, Charsets.UTF_8).use { zos ->
+                for ((name, content) in entries) {
+                    zos.putNextEntry(ZipEntry(name))
+                    zos.write(content.toByteArray(Charsets.UTF_8))
+                    zos.closeEntry()
+                }
+            }
+            return bos.toByteArray()
+        }
+
+        val syntheticDocXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="$wns" xmlns:m="$mns"><w:body>
+<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>公式测试</w:t></w:r></w:p>
+<w:p><w:r><w:t xml:space="preserve">设 </w:t></w:r><m:oMath><m:sSup><m:e><m:r><m:t>x</m:t></m:r></m:e><m:sup><m:r><m:t>2</m:t></m:r></m:sup></m:sSup></m:oMath><w:r><w:t xml:space="preserve"> 与 </w:t></w:r><m:oMath><m:f><m:num><m:r><m:t>n</m:t></m:r></m:num><m:den><m:r><m:t>k</m:t></m:r></m:den></m:f></m:oMath><w:r><w:t xml:space="preserve"> 成立</w:t></w:r></w:p>
+<w:p><m:oMathPara><m:oMathParaPr><m:jc m:val="center"/></m:oMathParaPr><m:oMath><m:r><m:t>p∨(q∧r)</m:t></m:r></m:oMath></m:oMathPara></w:p>
+<w:p><w:r><w:rPr><w:b/><w:i/><w:u w:val="single"/><w:strike/><w:color w:val="FF0000"/><w:sz w:val="28"/><w:highlight w:val="yellow"/><w:rFonts w:ascii="Arial"/></w:rPr><w:t>Styled</w:t></w:r><w:r><w:tab/><w:t>Tab</w:t><w:br/><w:t>Next</w:t></w:r><w:hyperlink w:anchor="x"><w:r><w:t>Link</w:t></w:r></w:hyperlink><w:ins w:id="1"><w:r><w:t>Ins</w:t></w:r></w:ins><w:del w:id="2"><w:r><w:delText>Gone</w:delText></w:r></w:del><w:r><w:instrText>HIDDEN</w:instrText><w:t>After</w:t></w:r></w:p>
+<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>第一条</w:t></w:r></w:p>
+<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>第二条</w:t></w:r></w:p>
+<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="2"/></w:numPr></w:pPr><w:r><w:t>字母项</w:t></w:r></w:p>
+<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="3"/></w:numPr></w:pPr><w:r><w:t>项目</w:t></w:r></w:p>
+<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w="2000"/></w:tblGrid><w:tr><w:tc><w:tcPr><w:tcW w:w="2000" w:type="dxa"/></w:tcPr><w:p><w:r><w:t>单元格</w:t></w:r><m:oMath><m:r><m:t>a+b</m:t></m:r></m:oMath></w:p></w:tc></w:tr></w:tbl>
+<w:sectPr/>
+</w:body></w:document>"""
+        val syntheticNumberingXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:numbering xmlns:w="$wns">
+  <w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum>
+  <w:abstractNum w:abstractNumId="1"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="lowerLetter"/><w:lvlText w:val="(%1)"/></w:lvl></w:abstractNum>
+  <w:abstractNum w:abstractNumId="2"><w:lvl w:ilvl="0"><w:numFmt w:val="bullet"/><w:lvlText w:val="•"/></w:lvl></w:abstractNum>
+  <w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num>
+  <w:num w:numId="2"><w:abstractNumId w:val="1"/></w:num>
+  <w:num w:numId="3"><w:abstractNumId w:val="2"/></w:num>
+</w:numbering>"""
+        val contentTypes = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+<Default Extension="xml" ContentType="application/xml"/>
+<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+<Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/>
+</Types>"""
+        val rootRels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
+</Relationships>"""
+        val docRels = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/numbering" Target="numbering.xml"/>
+</Relationships>"""
+        val syntheticDocx = zipBytes(
+            listOf(
+                "[Content_Types].xml" to contentTypes,
+                "_rels/.rels" to rootRels,
+                "word/document.xml" to syntheticDocXml,
+                "word/_rels/document.xml.rels" to docRels,
+                "word/numbering.xml" to syntheticNumberingXml,
+            ),
+        )
+        val parsedSynthetic = runCatching { DocxPreview.parse(syntheticDocx) }.getOrNull()
+        val parasSyn = parsedSynthetic?.blocks?.filterIsInstance<DocxBlock.Paragraph>().orEmpty()
+        val tablesSyn = parsedSynthetic?.blocks?.filterIsInstance<DocxBlock.Table>().orEmpty()
+        val inlineMath = parasSyn.firstOrNull { it.text.contains("设 ") }
+        val mathPara = parasSyn.firstOrNull { it.text == "p∨(q∧r)" }
+        val styledPara = parasSyn.firstOrNull { it.text.contains("Styled") }
+        val styledRun = styledPara?.runs?.firstOrNull { it.text == "Styled" }
+        val tabRun = styledPara?.runs?.firstOrNull { it.text.contains("Tab") }
+        val linkRun = styledPara?.runs?.firstOrNull { it.text == "Link" }
+        val listByText = parasSyn.filter { it.listPrefix != null }.associateBy { it.text }
+        val cellText = tablesSyn.firstOrNull()?.rows?.firstOrNull()?.cells?.firstOrNull()?.blocks?.firstOrNull()?.text
+        val syntheticOk = parsedSynthetic != null &&
+            parsedSynthetic.paragraphCount == 8 && parsedSynthetic.tableCount == 1 &&
+            parasSyn.firstOrNull()?.headingLevel == 1 &&
+            inlineMath?.text == "设 x² 与 n/k 成立" && inlineMath.runs.any { it.math } &&
+            mathPara != null &&
+            styledRun != null && styledRun.bold && styledRun.italic && styledRun.underline && styledRun.strike &&
+            styledRun.color == 0xFFFF0000.toInt() && styledRun.fontSizePt == 14f &&
+            styledRun.highlight == 0xFFFFFF00.toInt() && styledRun.fontFamily == "Arial" &&
+            tabRun?.text == "\tTab\nNext" && linkRun?.hyperlink == true &&
+            styledPara.runs.any { it.text == "Ins" } && styledPara.runs.none { it.text.contains("Gone") || it.text.contains("HIDDEN") } &&
+            styledPara.text.contains("After") &&
+            listByText["第一条"]?.listPrefix == "1. " && listByText["第二条"]?.listPrefix == "2. " &&
+            listByText["字母项"]?.listPrefix == "(a) " && listByText["项目"]?.listPrefix == "• " &&
+            cellText == "单元格a+b"
+        check.check(
+            "docx.omml.synthetic.docx",
+            syntheticOk,
+            "inline DOM order='${inlineMath?.text}' heading=${parasSyn.firstOrNull()?.headingLevel} styles=${styledRun != null} " +
+                "links=${linkRun?.hyperlink} list=${listByText.mapValues { it.value.listPrefix }} cell='$cellText' " +
+                "tables=${parsedSynthetic?.tableCount} images=${parsedSynthetic?.imageCount}",
+        )
+
+        val sampleFile = File("C:/Users/Administrator.CHINAMI-3NE749V/AppData/Local/Temp/opencode/math_sample.docx")
+        if (!sampleFile.isFile) {
+            check.pass("docx.sample.real", "soft-skipped: math_sample.docx not found at ${sampleFile.absolutePath}")
+        } else {
+            val t0 = System.nanoTime()
+            val sample = runCatching { DocxPreview.parse(sampleFile.readBytes()) }.getOrNull()
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000
+            if (sample == null) {
+                check.fail("docx.sample.real", "parse returned null/exception in ${elapsedMs}ms")
+            } else {
+                val allText = buildString {
+                    fun appendPara(p: DocxBlock.Paragraph) {
+                        append(p.text).append('\n')
+                    }
+                    for (b in sample.blocks) {
+                        when (b) {
+                            is DocxBlock.Paragraph -> appendPara(b)
+                            is DocxBlock.Table -> b.rows.forEach { row ->
+                                row.cells.forEach { cell -> cell.blocks.forEach(::appendPara) }
+                            }
+                        }
+                    }
+                }
+                val i1 = allText.indexOf("p∨(q∧r)")
+                val i2 = allText.indexOf("(p↔r)∧(¬q∨s)")
+                val i3 = allText.indexOf("¬(p∨(q→(r∧¬p)))→(r∨¬s)")
+                val titleIdx = allText.indexOf("题 1.6")
+                val placeholderAfter = titleIdx >= 0 && allText.substring(titleIdx).contains("1. 。")
+                val topParas = sample.blocks.filterIsInstance<DocxBlock.Paragraph>()
+                val listParas = topParas.filter { it.listPrefix != null }
+                val prefixes = listParas.mapNotNull { it.listPrefix }
+                val firstThree = prefixes.take(3)
+                val hasParenNum = prefixes.any { p ->
+                    p.startsWith("(") && p.endsWith(") ") &&
+                        p.substring(1, p.length - 2).all { it.isDigit() } && p.substring(1, p.length - 2).isNotEmpty()
+                }
+                val hasParenLetter = prefixes.any { p ->
+                    p.startsWith("(") && p.endsWith(") ") &&
+                        p.substring(1, p.length - 2).all { it.isLetter() } && p.substring(1, p.length - 2).isNotEmpty()
+                }
+                val hasBullet = prefixes.any { it.startsWith("• ") || it.startsWith("◦ ") || it.startsWith("▪ ") }
+                val notAllOne = prefixes.toSet().size >= 10 && firstThree == listOf("1. ", "2. ", "3. ")
+                val headings = topParas.count { it.headingLevel != null }
+                val sampleOk = i1 >= 0 && i2 > i1 && i3 > i2 &&
+                    titleIdx >= 0 && !placeholderAfter &&
+                    sample.imageCount == 11 && sample.tableCount == 140 && headings >= 90 &&
+                    listParas.size >= 100 && hasParenNum && hasParenLetter && hasBullet && notAllOne
+                check.check(
+                    "docx.sample.real",
+                    sampleOk,
+                    "parsed in ${elapsedMs}ms: formulas=[$i1,$i2,$i3] title@$titleIdx placeholder='1. 。'=$placeholderAfter " +
+                        "images=${sample.imageCount} tables=${sample.tableCount} headings=$headings paras=${sample.paragraphCount} " +
+                        "lists=${listParas.size} first3=$firstThree prefixKinds={parenNum=$hasParenNum,parenLetter=$hasParenLetter,bullet=$hasBullet} " +
+                        "distinctPrefixes=${prefixes.toSet().size}",
+                )
+            }
+        }
+}
+
+private fun runMarkdownEditorChecks(check: Checker, ctl: AppController, base: String) {
+    // ------------------------------------------------------------ pure: inline formatting
+    run {
+        val b1 = applyMdToolbarAction("hello", 0, 5, MdToolbarAction.BOLD)
+        val b2 = applyMdToolbarAction(b1.text, b1.selectionStart, b1.selectionEnd, MdToolbarAction.BOLD)
+        val bEmpty = applyMdToolbarAction("", 0, 0, MdToolbarAction.BOLD)
+        val bMid = applyMdToolbarAction("ab", 1, 1, MdToolbarAction.BOLD)
+        val i1 = applyMdToolbarAction("hi", 0, 2, MdToolbarAction.ITALIC)
+        val i2 = applyMdToolbarAction(i1.text, i1.selectionStart, i1.selectionEnd, MdToolbarAction.ITALIC)
+        val iEmpty = applyMdToolbarAction("", 0, 0, MdToolbarAction.ITALIC)
+        val iOnBold = applyMdToolbarAction("**hi**", 2, 4, MdToolbarAction.ITALIC)
+        val c1 = applyMdToolbarAction("x", 0, 1, MdToolbarAction.INLINE_CODE)
+        val c2 = applyMdToolbarAction(c1.text, c1.selectionStart, c1.selectionEnd, MdToolbarAction.INLINE_CODE)
+        val cEmpty = applyMdToolbarAction("", 0, 0, MdToolbarAction.INLINE_CODE)
+        val ok = b1.text == "**hello**" && b1.selectionStart == 2 && b1.selectionEnd == 7 &&
+            b2.text == "hello" && b2.selectionStart == 0 && b2.selectionEnd == 5 &&
+            bEmpty.text == "****" && bEmpty.selectionStart == 2 && bEmpty.selectionEnd == 2 &&
+            bMid.text == "a****b" && bMid.selectionStart == 3 && bMid.selectionEnd == 3 &&
+            i1.text == "*hi*" && i1.selectionStart == 1 && i1.selectionEnd == 3 &&
+            i2.text == "hi" && i2.selectionStart == 0 && i2.selectionEnd == 2 &&
+            iEmpty.text == "**" && iEmpty.selectionStart == 1 && iEmpty.selectionEnd == 1 &&
+            iOnBold.text == "***hi***" && iOnBold.selectionStart == 3 && iOnBold.selectionEnd == 5 &&
+            c1.text == "`x`" && c1.selectionStart == 1 && c1.selectionEnd == 2 &&
+            c2.text == "x" && c2.selectionStart == 0 && c2.selectionEnd == 1 &&
+            cEmpty.text == "``" && cEmpty.selectionStart == 1 && cEmpty.selectionEnd == 1
+        check.check(
+            "md.edit.bold.italic.code",
+            ok,
+            "bold=${b1.text}/${b1.selectionStart},${b1.selectionEnd} toggle=${b2.text}; empty='${bEmpty.text}'@${bEmpty.selectionStart}; " +
+                "italic='${i1.text}' onBold='${iOnBold.text}'; code='${c1.text}'/${c2.text}",
+        )
+    }
+
+    // ------------------------------------------------------------ pure: heading (cycle + multi-line)
+    run {
+        val h1 = applyMdToolbarAction("Title", 0, 0, MdToolbarAction.HEADING)
+        val h2 = applyMdToolbarAction(h1.text, h1.selectionStart, h1.selectionEnd, MdToolbarAction.HEADING)
+        val h3 = applyMdToolbarAction(h2.text, h2.selectionStart, h2.selectionEnd, MdToolbarAction.HEADING)
+        val h4 = applyMdToolbarAction(h3.text, h3.selectionStart, h3.selectionEnd, MdToolbarAction.HEADING)
+        val hm = applyMdToolbarAction("A\nB\nC", 2, 5, MdToolbarAction.HEADING)
+        val hmixed = applyMdToolbarAction("# B\nC", 0, 5, MdToolbarAction.HEADING)
+        val ok = h1.text == "# Title" && h1.selectionStart == 2 && h1.selectionEnd == 2 &&
+            h2.text == "## Title" && h2.selectionStart == 3 && h2.selectionEnd == 3 &&
+            h3.text == "### Title" && h3.selectionStart == 4 && h3.selectionEnd == 4 &&
+            h4.text == "Title" && h4.selectionStart == 0 && h4.selectionEnd == 0 &&
+            hm.text == "A\n# B\n# C" && hm.selectionStart == 4 && hm.selectionEnd == 9 &&
+            hmixed.text == "## B\n## C" && hmixed.selectionStart == 3 && hmixed.selectionEnd == 9
+        check.check(
+            "md.edit.heading.multiline",
+            ok,
+            "cycle: '${h1.text}' -> '${h2.text}' -> '${h3.text}' -> '${h4.text}'; multi='${hm.text.replace("\n", "\\n")}' " +
+                "sel=${hm.selectionStart}..${hm.selectionEnd}; mixed='${hmixed.text.replace("\n", "\\n")}' sel=${hmixed.selectionStart}..${hmixed.selectionEnd}",
+        )
+    }
+
+    // ------------------------------------------------------------ pure: quote / bullet / numbered / task
+    run {
+        val q1 = applyMdToolbarAction("one\ntwo\nthree", 0, 13, MdToolbarAction.QUOTE)
+        val q2 = applyMdToolbarAction(q1.text, q1.selectionStart, q1.selectionEnd, MdToolbarAction.QUOTE)
+        val qKeep = applyMdToolbarAction("> a\nb", 0, 5, MdToolbarAction.QUOTE)
+        val bl1 = applyMdToolbarAction("one\ntwo\nthree", 0, 7, MdToolbarAction.BULLET_LIST)
+        val bl2 = applyMdToolbarAction(bl1.text, bl1.selectionStart, bl1.selectionEnd, MdToolbarAction.BULLET_LIST)
+        val blEmpty = applyMdToolbarAction("", 0, 0, MdToolbarAction.BULLET_LIST)
+        val blSkip = applyMdToolbarAction("a\n\nb", 0, 4, MdToolbarAction.BULLET_LIST)
+        val num1 = applyMdToolbarAction("a\nb\nc", 0, 5, MdToolbarAction.NUMBERED_LIST)
+        val num2 = applyMdToolbarAction(num1.text, num1.selectionStart, num1.selectionEnd, MdToolbarAction.NUMBERED_LIST)
+        val numFromBullet = applyMdToolbarAction("- a\n- b", 0, 7, MdToolbarAction.NUMBERED_LIST)
+        val task1 = applyMdToolbarAction("a\nb", 0, 3, MdToolbarAction.TASK_LIST)
+        val task2 = applyMdToolbarAction(task1.text, task1.selectionStart, task1.selectionEnd, MdToolbarAction.TASK_LIST)
+        val taskMixed = applyMdToolbarAction("a\n- [ ] b", 0, 9, MdToolbarAction.TASK_LIST)
+        val ok = q1.text == "> one\n> two\n> three" && q1.selectionStart == 2 && q1.selectionEnd == 19 &&
+            q2.text == "one\ntwo\nthree" && q2.selectionStart == 0 && q2.selectionEnd == 13 &&
+            qKeep.text == "> a\n> b" &&
+            bl1.text == "- one\n- two\nthree" && bl1.selectionStart == 2 && bl1.selectionEnd == 11 &&
+            bl2.text == "one\ntwo\nthree" && bl2.selectionStart == 0 && bl2.selectionEnd == 7 &&
+            blEmpty.text == "- " && blEmpty.selectionStart == 2 && blEmpty.selectionEnd == 2 &&
+            blSkip.text == "- a\n\n- b" && blSkip.selectionStart == 2 && blSkip.selectionEnd == 8 &&
+            num1.text == "1. a\n2. b\n3. c" && num1.selectionStart == 3 && num1.selectionEnd == 14 &&
+            num2.text == "a\nb\nc" && num2.selectionStart == 0 && num2.selectionEnd == 5 &&
+            numFromBullet.text == "1. a\n2. b" &&
+            task1.text == "- [ ] a\n- [ ] b" && task1.selectionStart == 6 && task1.selectionEnd == 15 &&
+            task2.text == "a\nb" && task2.selectionStart == 0 && task2.selectionEnd == 3 &&
+            taskMixed.text == "- [ ] a\n- [ ] b"
+        check.check(
+            "md.edit.quote.bullet.numbered.task",
+            ok,
+            "quote='${q1.text.replace("\n", "\\n")}'${q1.selectionStart}..${q1.selectionEnd} toggle='${q2.text.replace("\n", "\\n")}' keep='${qKeep.text.replace("\n", "\\n")}'; " +
+                "bullet='${bl1.text.replace("\n", "\\n")}'/${bl2.text.replace("\n", "\\n")} empty='${blEmpty.text}' skip='${blSkip.text.replace("\n", "\\n")}'; " +
+                "numbered='${num1.text.replace("\n", "\\n")}'/${num2.text.replace("\n", "\\n")} fromBullet='${numFromBullet.text.replace("\n", "\\n")}'; " +
+                "task='${task1.text.replace("\n", "\\n")}'/${task2.text.replace("\n", "\\n")} mixed='${taskMixed.text.replace("\n", "\\n")}'",
+        )
+    }
+
+    // ------------------------------------------------------------ pure: code block / link / table / divider
+    run {
+        val cbEmpty = applyMdToolbarAction("", 0, 0, MdToolbarAction.CODE_BLOCK)
+        val cbWrap = applyMdToolbarAction("code line", 0, 9, MdToolbarAction.CODE_BLOCK)
+        val cbUnwrap = applyMdToolbarAction("```\ncode\n```", 0, 12, MdToolbarAction.CODE_BLOCK)
+        val cbMid = applyMdToolbarAction("abc", 3, 3, MdToolbarAction.CODE_BLOCK)
+        val l1 = applyMdToolbarAction("Open Note", 0, 9, MdToolbarAction.LINK)
+        val lEmpty = applyMdToolbarAction("", 0, 0, MdToolbarAction.LINK)
+        val t1 = applyMdToolbarAction("", 0, 0, MdToolbarAction.TABLE)
+        val tMid = applyMdToolbarAction("abc", 3, 3, MdToolbarAction.TABLE)
+        val d1 = applyMdToolbarAction("", 0, 0, MdToolbarAction.DIVIDER)
+        val d2 = applyMdToolbarAction("abc\ndef", 5, 5, MdToolbarAction.DIVIDER)
+        val d3 = applyMdToolbarAction("abc\ndef", 0, 2, MdToolbarAction.DIVIDER)
+        val ok = cbEmpty.text == "```\n\n```" && cbEmpty.selectionStart == 4 && cbEmpty.selectionEnd == 4 &&
+            cbWrap.text == "```\ncode line\n```" && cbWrap.selectionStart == 4 && cbWrap.selectionEnd == 13 &&
+            cbUnwrap.text == "code" && cbUnwrap.selectionStart == 0 && cbUnwrap.selectionEnd == 4 &&
+            cbMid.text == "abc\n```\n\n```" && cbMid.selectionStart == 8 && cbMid.selectionEnd == 8 &&
+            l1.text == "[Open Note](https://)" && l1.selectionStart == 1 && l1.selectionEnd == 10 &&
+            lEmpty.text == "[链接文字](https://)" && lEmpty.selectionStart == 1 && lEmpty.selectionEnd == 5 &&
+            t1.text == MD_TABLE_TEMPLATE && t1.selectionStart == MD_TABLE_TEMPLATE.length && t1.selectionEnd == MD_TABLE_TEMPLATE.length &&
+            tMid.text == "abc\n$MD_TABLE_TEMPLATE" && tMid.selectionStart == tMid.text.length &&
+            d1.text == "---" && d1.selectionStart == 3 && d1.selectionEnd == 3 &&
+            d2.text == "abc\nd\n---\nef" && d2.selectionStart == 10 && d2.selectionEnd == 10 &&
+            d3.text == "abc\n---\ndef" && d3.selectionStart == 7 && d3.selectionEnd == 7
+        check.check(
+            "md.edit.codeblock.link.table.divider",
+            ok,
+            "codeblock empty='${cbEmpty.text.replace("\n", "\\n")}'@${cbEmpty.selectionStart} wrap='${cbWrap.text.replace("\n", "\\n")}' " +
+                "unwrap='${cbUnwrap.text}' mid=${cbMid.selectionStart}; link='${l1.text}'/'${lEmpty.text}'; " +
+                "table rows=${t1.text.split('\n').size} cursor=${t1.selectionStart}; divider='${d1.text}' '${d2.text.replace("\n", "\\n")}'@${d2.selectionStart} '${d3.text.replace("\n", "\\n")}'@${d3.selectionStart}",
+        )
+    }
+
+    // ------------------------------------------------------------ pure: file name normalization
+    run {
+        val noExt = normalizeMarkdownFileName("notes")
+        val md = normalizeMarkdownFileName("notes.md")
+        val markdown = normalizeMarkdownFileName("notes.MARKDOWN")
+        val trailingDot = normalizeMarkdownFileName("notes.")
+        val badExt = normalizeMarkdownFileName("notes.txt")
+        val slash = normalizeMarkdownFileName("dir/notes.md")
+        val backslash = normalizeMarkdownFileName("a\\b.md")
+        val blank = normalizeMarkdownFileName("   ")
+        val ctrl = normalizeMarkdownFileName("bad\u0001name.md")
+        val dotOnly = normalizeMarkdownFileName(".md")
+        val longRaw = normalizeMarkdownFileName("x".repeat(256))
+        val maxOk = normalizeMarkdownFileName("x".repeat(252))
+        val tooLongAfterExt = normalizeMarkdownFileName("x".repeat(253))
+        val ok = noExt.normalizedName == "notes.md" && noExt.error == null &&
+            md.normalizedName == "notes.md" && markdown.normalizedName == "notes.MARKDOWN" &&
+            trailingDot.normalizedName == "notes.md" &&
+            badExt.normalizedName == null && badExt.error?.contains("仅支持 .md/.markdown") == true &&
+            slash.error != null && backslash.error != null && blank.error != null && ctrl.error != null &&
+            dotOnly.error != null && longRaw.error != null && maxOk.normalizedName?.length == 255 &&
+            tooLongAfterExt.normalizedName == null && tooLongAfterExt.error != null
+        check.check(
+            "md.filename.rules",
+            ok,
+            "notes->${noExt.normalizedName}; notes.txt->'${badExt.error}'; notes.->${trailingDot.normalizedName}; " +
+                "slash/backslash/blank/ctrl rejected; maxOk=${maxOk.normalizedName?.length}; 253+ext->'${tooLongAfterExt.error}'",
+        )
+    }
+
+    // ------------------------------------------------------------ pure: dirty / baseline / stats
+    run {
+        val stats = markdownStats("hello world\nsecond")
+        val emptyStats = markdownStats("")
+        val ok = !isMarkdownDirty("same", "same") &&
+            isMarkdownDirty("same ", "same") &&
+            isMarkdownDirty("line\n", "line") &&
+            isMarkdownDirty("", "x") &&
+            stats.chars == 18 && stats.words == 3 && stats.lines == 2 &&
+            emptyStats.chars == 0 && emptyStats.words == 0 && emptyStats.lines == 0
+        check.check(
+            "md.dirty.baseline.stats",
+            ok,
+            "dirty ignores nothing (no trim): trailing space/newline/empty -> dirty; stats=${stats.chars} chars/${stats.words} words/${stats.lines} lines",
+        )
+    }
+
+    // ------------------------------------------------------------ pure: 4 MB limit + empty guard
+    run {
+        val exactText = "a".repeat(MAX_MD_EDIT_BYTES.toInt())
+        val emptyReason = markdownSaveBlockReason("")
+        val okReason = markdownSaveBlockReason("hello")
+        val spaceReason = markdownSaveBlockReason(" ")
+        val exactReason = markdownSaveBlockReason(exactText)
+        val overReason = markdownSaveBlockReason(exactText + "b")
+        val ok = MAX_MD_EDIT_BYTES == 4L * 1024L * 1024L &&
+            isMarkdownWithinEditLimit(MAX_MD_EDIT_BYTES) && isMarkdownWithinEditLimit(0) &&
+            !isMarkdownWithinEditLimit(MAX_MD_EDIT_BYTES + 1) && !isMarkdownWithinEditLimit(-1) &&
+            emptyReason != null && emptyReason.contains("文档不能为空") &&
+            okReason == null && spaceReason == null && exactReason == null &&
+            overReason != null && overReason.contains("文件过大")
+        check.check(
+            "md.limits.empty",
+            ok,
+            "MAX=$MAX_MD_EDIT_BYTES bytes; empty->'${emptyReason?.take(14)}…'; exact 4MB ok=${exactReason == null}; over+1->'${overReason?.take(10)}…'",
+        )
+    }
+
+    // ------------------------------------------------------------ pure: decode / encode / template
+    run {
+        val bom = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte())
+        val decBom = decodeMarkdownBytes(bom + "你好\n".toByteArray(Charsets.UTF_8))
+        val enc = encodeMarkdownText(decBom)
+        val gbBytes = "中文测试\r\n".toByteArray(Charset.forName("GB18030"))
+        val decGb = decodeMarkdownBytes(gbBytes)
+        val decBad = decodeMarkdownBytes(byteArrayOf(0xFF.toByte(), 0xFE.toByte()))
+        val crlf = "a\r\nb\nc"
+        val crlfRound = encodeMarkdownText(crlf).contentEquals(crlf.toByteArray(Charsets.UTF_8))
+        val tpl1 = markdownTemplate("notes.md")
+        val tpl2 = markdownTemplate("My Doc.markdown")
+        val tpl3 = markdownTemplate("a.b.md")
+        val ok = decBom == "你好\n" && enc.size == 7 && enc[0] != 0xEF.toByte() &&
+            decGb == "中文测试\r\n" && decBad.isNotEmpty() && crlfRound &&
+            tpl1 == "# notes\n\n" && tpl2 == "# My Doc\n\n" && tpl3 == "# a.b\n\n"
+        check.check(
+            "md.encode.decode.template",
+            ok,
+            "UTF-8 BOM stripped='${decBom.replace("\n", "\\n")}' saveBytes=${enc.size} noBOM=${enc[0] != 0xEF.toByte()}; " +
+                "GB18030='${decGb.replace("\r", "\\r").replace("\n", "\\n")}'; invalid fallback='$decBad'; CRLF kept=$crlfRound; " +
+                "template='${tpl1.replace("\n", "\\n")}'",
+        )
+    }
+
+    // ------------------------------------------------------------ pure: 409 detection
+    run {
+        val ok = isMarkdownConflictError(ApiException(ApiCode.CONFLICT, "Conflict: file rev mismatch", 409)) &&
+            isMarkdownConflictError(ApiException(10400, "conflict", 409)) &&
+            !isMarkdownConflictError(ApiException(ApiCode.NOT_FOUND, "File not found", 404)) &&
+            !isMarkdownConflictError(RuntimeException("network"))
+        check.check("md.conflict.detect", ok, "409 code/status -> conflict; 404/network -> not conflict")
+    }
+
+    // ------------------------------------------------------------ integration: real private server
+    runBlocking {
+        val token = ctl.config.token
+        val cloud = ctl.cloudLibrary
+        val store = ctl.activityStore
+        val folder = LibraryApi.createFolder(base, token, "MD Editor Selftest", null)
+        cloud.loadCurrent()
+        cloud.openFolder(folder.id)
+        cloud.loadCurrent()
+
+        val created = cloud.createMarkdownFile("notes")
+        val createdBytes = LibraryApi.contentBytes(base, token, created.id)
+        val createdList = LibraryApi.list(base, token, folder.id).files
+        cloud.loadCurrent()
+        val createdInCloud = cloud.files.firstOrNull { it.id == created.id }
+        check.check(
+            "md.integration.create",
+            created.name == "notes.md" && created.folderId == folder.id && created.folderPath == "/MD Editor Selftest" &&
+                created.rev == 1 && created.size == 9L &&
+                createdBytes.contentEquals("# notes\n\n".toByteArray(Charsets.UTF_8)) &&
+                createdList.any { it.id == created.id && it.name == "notes.md" } &&
+                createdInCloud != null && cloud.notice?.contains("Created") == true,
+            "create 'notes' -> ${created.name} in folder=${created.folderId == folder.id} path=${created.folderPath} " +
+                "rev=${created.rev} size=${created.size} content='${decodeMarkdownBytes(createdBytes).replace("\n", "\\n")}' " +
+                "list=${createdList.any { it.id == created.id }} refresh=${createdInCloud != null}",
+        )
+
+        val dup = cloud.createMarkdownFile("notes.md")
+        val dupContent = decodeMarkdownBytes(LibraryApi.contentBytes(base, token, dup.id))
+        check.check(
+            "md.integration.create.duplicate",
+            dup.id != created.id && dup.name == "notes (1).md" && dup.folderId == folder.id && dup.rev == 1 &&
+                dupContent == "# notes\n\n",
+            "duplicate 'notes.md' -> server dedupe name='${dup.name}' id diff=${dup.id != created.id} content='${dupContent.replace("\n", "\\n")}'",
+        )
+
+        val beforeInvalid = LibraryApi.list(base, token, folder.id).files.size
+        val invalidErr = runCatching { cloud.createMarkdownFile("bad.txt") }.exceptionOrNull()
+        val afterInvalid = LibraryApi.list(base, token, folder.id).files.size
+        check.check(
+            "md.integration.create.invalid",
+            invalidErr is IllegalArgumentException && invalidErr.message?.contains("仅支持 .md/.markdown") == true &&
+                beforeInvalid == afterInvalid,
+            "bad.txt rejected: '${invalidErr?.message}'; files unchanged ($beforeInvalid -> $afterInvalid)",
+        )
+
+        val editor = MarkdownEditorState(cloud, created, initialMode = MarkdownEditorMode.SPLIT)
+        try {
+            editor.load()
+            val recentHit = LibraryApi.recent(base, token).any { it.id == created.id }
+            val hist = store.findReading(created.id)
+            check.check(
+                "md.integration.load",
+                !editor.loading && editor.loadError == null && !editor.tooLarge &&
+                    editor.text == "# notes\n\n" && editor.baseline == "# notes\n\n" && !editor.dirty &&
+                    editor.file.rev == 1 && editor.mode == MarkdownEditorMode.SPLIT &&
+                    recentHit && hist != null && hist.name == "notes.md" && hist.sha256 == created.sha256 &&
+                    hist.pageIndex == 0 && hist.pageCount == 0 && hist.previewKind == "markdown",
+                "loaded text='${editor.text.replace("\n", "\\n")}' rev=${editor.file.rev} dirty=${editor.dirty}; " +
+                    "/open recent=$recentHit; history=${hist?.name}/${hist?.previewKind}/${hist?.sha256?.take(8)}…",
+            )
+
+            val draft1 = "# notes\n\nMDEDITOKEN7788 first line\n"
+            editor.updateText(TextFieldValue(draft1, TextRange(0, 0)))
+            val dirtyAfterEdit = editor.dirty
+            val selStart = draft1.indexOf("first line")
+            val selEnd = selStart + "first line".length
+            editor.updateText(TextFieldValue(draft1, TextRange(selStart, selEnd)))
+            editor.applyToolbar(MdToolbarAction.BOLD)
+            val boldedText = editor.text
+            val boldSelOk = editor.textFieldValue.selection.start == selStart + 2 &&
+                editor.textFieldValue.selection.end == selEnd + 2
+            val tvBefore = editor.textFieldValue
+            editor.selectMode(MarkdownEditorMode.EDIT)
+            val keep1 = editor.textFieldValue == tvBefore && editor.mode == MarkdownEditorMode.EDIT
+            editor.selectMode(MarkdownEditorMode.PREVIEW)
+            val keep2 = editor.textFieldValue == tvBefore && editor.mode == MarkdownEditorMode.PREVIEW
+            editor.selectMode(MarkdownEditorMode.SPLIT)
+            val keep3 = editor.textFieldValue == tvBefore && editor.mode == MarkdownEditorMode.SPLIT && editor.dirty
+            check.check(
+                "md.state.mode.keeps.draft",
+                dirtyAfterEdit && boldedText == draft1.replace("first line", "**first line**") && boldSelOk &&
+                    keep1 && keep2 && keep3,
+                "dirty=$dirtyAfterEdit; toolbar BOLD -> '${boldedText.replace("\n", "\\n")}' sel=${tvBefore.selection.start}..${tvBefore.selection.end}; " +
+                    "mode switches keep text/selection/dirty=$keep1/$keep2/$keep3",
+            )
+
+            val savedText = boldedText + "Second line\n"
+            editor.updateText(TextFieldValue(savedText, TextRange(5, 9)))
+            val savedOk = editor.save()
+            val savedBytes = encodeMarkdownText(savedText)
+            val savedSha = sha256Hex(savedBytes)
+            val serverContent = LibraryApi.contentBytes(base, token, created.id)
+            val serverFile = LibraryApi.list(base, token, folder.id).files.first { it.id == created.id }
+            cloud.loadCurrent()
+            val cloudFile = cloud.files.firstOrNull { it.id == created.id }
+            val histAfterSave = store.findReading(created.id)
+            check.check(
+                "md.integration.save.replace",
+                savedOk && !editor.saving && editor.conflict == null && editor.error == null && editor.message != null &&
+                    editor.file.rev == 2 && editor.file.sha256 == savedSha && editor.file.size == savedBytes.size.toLong() &&
+                    editor.file.sha256 != created.sha256 && editor.file.name == "notes.md" &&
+                    editor.baseline == savedText && !editor.dirty && editor.text == savedText &&
+                    serverContent.contentEquals(savedBytes) &&
+                    serverFile.rev == 2 && serverFile.sha256 == savedSha && serverFile.size == savedBytes.size.toLong() &&
+                    serverFile.name == "notes.md" && serverFile.folderId == folder.id &&
+                    cloudFile?.rev == 2 && cloudFile.sha256 == savedSha &&
+                    histAfterSave != null && histAfterSave.sha256 == savedSha && histAfterSave.rev == 2 &&
+                    histAfterSave.name == "notes.md" && histAfterSave.pageIndex == 0,
+                "save -> rev=${editor.file.rev} sha=${savedSha.take(10)}… size=${editor.file.size} baselineOk=${editor.baseline == savedText} " +
+                    "dirty=${editor.dirty}; server rev=${serverFile.rev} sha=${serverFile.sha256.take(10)}…; " +
+                    "list refreshed=${cloudFile?.rev == 2}; history sha=${histAfterSave?.sha256?.take(10)}… rev=${histAfterSave?.rev}",
+            )
+
+            var searchHit: com.opennote.canvas.core.LibraryFile? = null
+            val searchDeadline = System.currentTimeMillis() + 25_000
+            while (System.currentTimeMillis() < searchDeadline && searchHit == null) {
+                searchHit = runCatching { LibraryApi.search(base, token, "MDEDITOKEN7788") }.getOrNull()
+                    ?.files?.firstOrNull { it.id == created.id }
+                if (searchHit == null) delay(300)
+            }
+            check.check(
+                "md.integration.save.search",
+                searchHit != null && searchHit.excerpt.orEmpty().contains("MDEDITOKEN7788"),
+                "FTS hits saved Markdown by new token; excerpt='${searchHit?.excerpt?.take(70)}'",
+            )
+
+            // Another device replaces the file (rev 2 -> 3).
+            val externalText = "# notes\n\nExternal edit from another device CONFLICTMARK\n"
+            val externalFile = cloud.replaceMarkdownContent(editor.file, externalText)
+            val localDraft = "# notes\n\nLocal unsaved draft must survive CONFLICT\n"
+            editor.updateText(TextFieldValue(localDraft, TextRange(5, 10)))
+            val conflictSaveOk = editor.save()
+            val serverAfterConflict = decodeMarkdownBytes(LibraryApi.contentBytes(base, token, created.id))
+            val serverRevAfterConflict = LibraryApi.list(base, token, folder.id).files.first { it.id == created.id }.rev
+            check.check(
+                "md.integration.conflict.keep",
+                externalFile.rev == 3 &&
+                    !conflictSaveOk && !editor.saving && editor.conflict?.contains("其他设备") == true &&
+                    editor.error == null && editor.text == localDraft && editor.dirty &&
+                    editor.textFieldValue.selection.start == 5 && editor.textFieldValue.selection.end == 10 &&
+                    editor.file.rev == 2 &&
+                    serverAfterConflict == externalText && serverRevAfterConflict == 3,
+                "external rev=${externalFile.rev}; stale save -> false conflict='${editor.conflict?.take(22)}…' draft kept=${editor.text == localDraft} " +
+                    "dirty=${editor.dirty} sel=${editor.textFieldValue.selection.start}..${editor.textFieldValue.selection.end} " +
+                    "editorRev=${editor.file.rev}; server unchanged=${serverAfterConflict == externalText} rev=$serverRevAfterConflict",
+            )
+
+            val reloadOk = editor.reloadLatest()
+            cloud.loadCurrent()
+            val cloudReloaded = cloud.files.firstOrNull { it.id == created.id }
+            val histReloaded = store.findReading(created.id)
+            check.check(
+                "md.integration.conflict.reload",
+                reloadOk && !editor.reloadingLatest &&
+                    editor.file.rev == 3 && editor.file.sha256 == externalFile.sha256 && editor.file.name == "notes.md" &&
+                    editor.text == externalText && editor.baseline == externalText && !editor.dirty &&
+                    editor.conflict == null && editor.error == null && editor.message?.contains("Reloaded") == true &&
+                    cloudReloaded?.rev == 3 && cloudReloaded.sha256 == externalFile.sha256 &&
+                    histReloaded != null && histReloaded.sha256 == externalFile.sha256 && histReloaded.rev == 3,
+                "reload latest -> rev=${editor.file.rev} sha=${editor.file.sha256.take(10)}… textMatches=${editor.text == externalText} " +
+                    "dirty=${editor.dirty} conflict=${editor.conflict}; list rev=${cloudReloaded?.rev}; history sha=${histReloaded?.sha256?.take(10)}…",
+            )
+
+            val afterReloadText = externalText + "Saved after reload\n"
+            editor.updateText(TextFieldValue(afterReloadText, TextRange(0, 0)))
+            val resaveOk = editor.save()
+            val serverAfterResave = decodeMarkdownBytes(LibraryApi.contentBytes(base, token, created.id))
+            check.check(
+                "md.integration.conflict.save.after.reload",
+                resaveOk && editor.file.rev == 4 && editor.conflict == null && !editor.dirty &&
+                    serverAfterResave == afterReloadText,
+                "save after reload -> rev=${editor.file.rev} content matches=$serverAfterResave == afterReloadText=${serverAfterResave == afterReloadText}",
+            )
+
+            // Empty content protection: no upload request, server unchanged.
+            val serverRevBeforeEmpty = LibraryApi.list(base, token, folder.id).files.first { it.id == created.id }.rev
+            editor.updateText(TextFieldValue("", TextRange(0, 0)))
+            val emptySaveOk = editor.save()
+            val serverAfterEmpty = decodeMarkdownBytes(LibraryApi.contentBytes(base, token, created.id))
+            val serverRevAfterEmpty = LibraryApi.list(base, token, folder.id).files.first { it.id == created.id }.rev
+            val directEmptyErr = runCatching { cloud.replaceMarkdownContent(editor.file, "") }.exceptionOrNull()
+            check.check(
+                "md.integration.empty.block",
+                !emptySaveOk && editor.error?.contains("文档不能为空") == true && editor.saving == false &&
+                    editor.file.rev == 4 && editor.dirty &&
+                    serverRevBeforeEmpty == 4 && serverRevAfterEmpty == 4 && serverAfterEmpty == afterReloadText &&
+                    directEmptyErr is IllegalArgumentException && directEmptyErr.message == MD_EDIT_EMPTY_MESSAGE,
+                "empty save blocked: error='${editor.error?.take(18)}…' rev=${editor.file.rev}; server rev $serverRevBeforeEmpty -> $serverRevAfterEmpty; " +
+                    "controller direct guard=${directEmptyErr is IllegalArgumentException}",
+            )
+
+            // Other server errors (deleted file -> 404) keep the draft and dirty state for retry.
+            val errFile = cloud.createMarkdownFile("error-case")
+            val errEditor = MarkdownEditorState(cloud, errFile)
+            try {
+                errEditor.load()
+                val errDraft = "# error-case\n\nDraft survives server error\n"
+                errEditor.updateText(TextFieldValue(errDraft, TextRange(4, 9)))
+                LibraryApi.deleteFile(base, token, errFile.id)
+                val errSaveOk = errEditor.save()
+                check.check(
+                    "md.integration.save.error.keep",
+                    !errSaveOk && errEditor.error != null && errEditor.conflict == null && !errEditor.saving &&
+                        errEditor.text == errDraft && errEditor.dirty && errEditor.file.rev == errFile.rev &&
+                        errEditor.textFieldValue.selection.start == 4 && errEditor.textFieldValue.selection.end == 9,
+                    "deleted file -> save false error='${errEditor.error?.take(40)}' conflict=${errEditor.conflict != null} " +
+                        "draft kept=${errEditor.text == errDraft} dirty=${errEditor.dirty} rev=${errEditor.file.rev}",
+                )
+            } finally {
+                errEditor.close()
+                runCatching { LibraryApi.trashDelete(base, token, errFile.id) }
+            }
+
+            // Too-large guard: never fetches content, editor disabled, save blocked.
+            val bigState = MarkdownEditorState(cloud, created.copy(size = MAX_MD_EDIT_BYTES + 1))
+            try {
+                bigState.load()
+                val bigSave = bigState.save()
+                check.check(
+                    "md.integration.toolarge",
+                    bigState.tooLarge && !bigState.loading && !bigState.editable && bigState.loadError == null &&
+                        bigState.text.isEmpty() && !bigState.dirty &&
+                        !bigSave && bigState.error?.contains("文件过大") == true && !bigState.saving,
+                    "size=${MAX_MD_EDIT_BYTES + 1} -> tooLarge=${bigState.tooLarge} editable=${bigState.editable} " +
+                        "textEmpty=${bigState.text.isEmpty()} saveBlocked=${!bigSave}",
+                )
+            } finally {
+                bigState.close()
+            }
+
+            // Conflict reload when the folder was deleted -> prompt to reopen, keep draft.
+            val goneFolder = LibraryApi.createFolder(base, token, "MD Gone Folder", null)
+            cloud.openFolder(goneFolder.id)
+            cloud.loadCurrent()
+            val goneFile = cloud.createMarkdownFile("gone")
+            val goneEditor = MarkdownEditorState(cloud, goneFile)
+            try {
+                goneEditor.load()
+                val goneDraft = "# gone\n\nkeep this draft\n"
+                goneEditor.updateText(TextFieldValue(goneDraft, TextRange(2, 7)))
+                LibraryApi.deleteFile(base, token, goneFile.id)
+                runCatching { LibraryApi.trashDelete(base, token, goneFile.id) }
+                LibraryApi.deleteFolder(base, token, goneFolder.id)
+                val goneReload = goneEditor.reloadLatest()
+                check.check(
+                    "md.integration.reload.missing",
+                    !goneReload && goneEditor.error?.contains("重新打开") == true &&
+                        goneEditor.text == goneDraft && goneEditor.dirty &&
+                        goneEditor.file.rev == goneFile.rev,
+                    "deleted folder -> reloadLatest=false error='${goneEditor.error?.take(24)}…' draft kept=${goneEditor.text == goneDraft} dirty=${goneEditor.dirty}",
+                )
+            } finally {
+                goneEditor.close()
+                runCatching { LibraryApi.deleteFolder(base, token, goneFolder.id) }
+                runCatching { LibraryApi.trashDelete(base, token, goneFolder.id) }
+            }
+        } finally {
+            editor.close()
+        }
+    }
 }

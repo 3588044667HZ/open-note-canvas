@@ -53,6 +53,11 @@ import ui.OpenNoteTheme
 import ui.PairScreen
 import ui.PdfReaderFullscreenPreview
 import ui.PptxView
+import ui.MarkdownEditorMode
+import ui.MarkdownEditorPreview
+import ui.MarkdownEditorState
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
@@ -652,6 +657,56 @@ fun runUiSmoke(args: Array<String>): Int {
                 fail(
                     "preview.fullscreen.screen",
                     "fullscreen preview render failed (txt=$txtSize, pptx=$pptxFsSize, txtKept=$txtKept, pptxKept=$pptxKept)",
+                )
+            }
+        }
+
+        // 4e) Markdown editor (stage 7): Split + fullscreen render keeps draft/selection/dirty/mode
+        run {
+            val mdFile = LibraryFile(
+                id = "smoke-md-editor",
+                folderId = "smoke-folder",
+                name = "notes.md",
+                ext = "md",
+                previewKind = "markdown",
+                mime = "text/markdown",
+                size = 4096L,
+                sha256 = "e".repeat(64),
+                rev = 1,
+                folderPath = "/Docs",
+            )
+            val mdState = MarkdownEditorState(ctl.cloudLibrary, mdFile, initialMode = MarkdownEditorMode.SPLIT)
+            mdState.loadForPreview("# Smoke Notes\n\n")
+            val draft = "# Smoke Notes\n\n- item one\n- item **two**\n\n| Col A | Col B |\n| --- | --- |\n| 1 | 2 |\n\n> quoted line\n"
+            mdState.updateText(TextFieldValue(draft, TextRange(16, 24)))
+            val (mdSize, mdScene) = renderScene("09-markdown-editor-split", 1280, 800, outDir) {
+                MarkdownEditorPreview(mdState, fullscreen = false)
+            }
+            mdScene.close()
+            val mdDirty = mdState.dirty
+            val mdTv = mdState.textFieldValue
+            mdState.selectMode(MarkdownEditorMode.EDIT)
+            val keepEdit = mdState.textFieldValue == mdTv && mdState.mode == MarkdownEditorMode.EDIT
+            mdState.selectMode(MarkdownEditorMode.PREVIEW)
+            val keepPreview = mdState.textFieldValue == mdTv && mdState.mode == MarkdownEditorMode.PREVIEW
+            mdState.selectMode(MarkdownEditorMode.SPLIT)
+            val (mdFsSize, mdFsScene) = renderScene("10-markdown-editor-fullscreen", 1600, 900, outDir) {
+                MarkdownEditorPreview(mdState, fullscreen = true)
+            }
+            mdFsScene.close()
+            val kept = keepEdit && keepPreview && mdState.text == draft && mdState.textFieldValue == mdTv &&
+                mdState.dirty && mdState.mode == MarkdownEditorMode.SPLIT
+            mdState.close()
+            if (mdSize > 5000 && mdFsSize > 5000 && mdDirty && kept) {
+                pass(
+                    "markdown.editor.screen",
+                    "Split editor rendered 09-markdown-editor-split.png (${mdSize} bytes) + fullscreen 10-markdown-editor-fullscreen.png " +
+                        "(${mdFsSize} bytes; draft/dirty/selection/mode kept=$kept) -> ${File(outDir, "09-markdown-editor-split.png").absolutePath}",
+                )
+            } else {
+                fail(
+                    "markdown.editor.screen",
+                    "markdown editor render failed (split=$mdSize, fullscreen=$mdFsSize, dirty=$mdDirty, kept=$kept)",
                 )
             }
         }

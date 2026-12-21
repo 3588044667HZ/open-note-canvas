@@ -316,6 +316,14 @@ fun CloudPreviewDialog(
         )
         return
     }
+    if (file.effectivePreviewKind.equals("markdown", ignoreCase = true)) {
+        MarkdownEditorDialog(
+            controller = controller,
+            file = file,
+            onDismiss = onDismiss,
+        )
+        return
+    }
     val state = remember(file.id) { CloudPreviewState(controller, file) }
     DisposableEffect(state) {
         onDispose { state.close() }

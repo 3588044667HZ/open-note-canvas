@@ -188,6 +188,19 @@ cd F:\open-note-workspace\projects\open-note-canvas-desktop
         旧 sha 快照打开时因 `annotations` sha 不一致重置为第 0 页并切换到服务端 sha，随后翻页保持新 sha 不循环重置
       - `progress.outline.jump`：4 页带大纲测试 PDF 点击大纲目标页（第 2 页）更新进度为 `2/4`
       - `progress.failure.no.record`：不存在的文件加载失败为 ERROR、不写入历史、不影响已有进度
+  22. 图书馆 Markdown 编辑器（阶段 7，当前共 230 项检查 = 原 207 + 新增 23 项）：
+      - 纯函数 `md.edit.*` / `md.filename.rules` / `md.dirty.baseline.stats` / `md.limits.empty` /
+        `md.encode.decode.template` / `md.conflict.detect`：工具栏全部动作（空选/选区/多行/切换取消/光标与选区映射）、
+        文件名补 `.md`/非法扩展名/非法字符/超长、dirty/baseline 不 trim、4MB 精确边界与空内容保护、
+        UTF-8 去 BOM→GB18030→容错回退、UTF-8 无 BOM 保存与 CRLF 保留、新建模板、409 判定
+      - 真实私有服务集成：`md.integration.create`（All Files 当前文件夹新建 `notes` → 自动 `.md` + 模板 + 列表刷新）、
+        `.create.duplicate`（重名返回 `notes (1).md`）、`.create.invalid`（`.txt` 拒绝不发请求）、`.load`（加载/`/open`/阅读历史）、
+        `md.state.mode.keeps.draft`（工具栏 BOLD + Edit/Split/Preview 切换保持文本/选区/dirty）、
+        `.save.replace`（replace 上传 rev+1/sha/size/baseline/列表/历史）、`.save.search`（FTS 命中新词）、
+        `.conflict.keep`（旧 rev 409 保留草稿与选区、服务端不被覆盖）、`.conflict.reload`（重新加载最新 rev/sha/内容并重置 dirty）、
+        `.conflict.save.after.reload`（重新加载后可再次保存）、`.empty.block`（0 字节禁止保存且不发上传）、
+        `.save.error.keep`（文件已删除 404 等其它错误保留草稿可重试）、`.toolarge`（>4MB 不读取内容、禁止编辑/保存）、
+        `.reload.missing`（文件夹被删除后重载提示重新打开且保留草稿）
 
 ## UI 离屏冒烟（`--smoke-ui`，可选）
 
@@ -206,7 +219,9 @@ cd F:\open-note-workspace\projects\open-note-canvas-desktop
 最终 `03-editor.png` 重新渲染为拖拽后的画面（含表格、列表、checklist、新图形、样式文本与 Inspector）。
 阶段 6/6.1 追加 `06-reader-fullscreen.png`（PDF Reader 全屏）与 `07-preview-fullscreen-txt.png` /
 `08-preview-fullscreen-pptx.png`（TXT/PPTX 全屏预览，校验 CloudPreviewState 提升状态保持）。
-输出 `PASS ui.*`（当前 12 项）并以 0 退出；同样使用临时 home 和 5056 私有服务器，结束后停服清理。
+阶段 7 追加 `09-markdown-editor-split.png`（Markdown 编辑器 Split 分栏 + 格式工具栏 + 未保存标记）与
+`10-markdown-editor-fullscreen.png`（全屏编辑器，校验切换模式/全屏后草稿/选区/dirty 保持）。
+输出 `PASS ui.*`（当前 13 项 = 原 12 + 新增 1）并以 0 退出；同样使用临时 home 和 5056 私有服务器，结束后停服清理。
 
 ## 打包
 
@@ -511,6 +526,79 @@ macOS 上可用 `./gradlew packageDmg`（`nativeDistributions` 已配置 `Exe`�
   loading/空/越界 clamp，当前共 199 项全过）；`--smoke-ui` 新增 `preview.fullscreen.screen`（离屏渲染
   `07-preview-fullscreen-txt.png`、`08-preview-fullscreen-pptx.png`，校验提升状态保持，当前共 12 项全过）。
 
+### 3k. Word `.docx` 预览补全：OMML 公式 + 列表编号（阶段 7，Desktop）
+- **OMML 线性化（`data/DocxOmml.kt`）**：按 `m:oMath`/`m:oMathPara` 的 XML 文档顺序递归转换为可读文本，
+  与普通 `w:r` 文本合并（不再只依赖 POI `getIRuns()`）；支持 `m:r/m:t`（含 `m:nor`）、`sSup/sSub/sSubSup/sPre`
+  （逐字符可映射时输出 Unicode 上下标如 `x²`、`Cₙᵏ`，否则 `_{...}`/`^{...}`）、`f`（简单 token 直接 `n/k`，
+  复合分子分母加括号如 `(p∧q)/(r∨s)`、`1/(n+1)`）、`d`（`begChr/endChr/sepChr`，默认 `()`/`|`，空定界符省略）、
+  `rad`（`√(x)`、可见次数 `√[3](x)`）、`nary`（默认 `∫`、`subHide/supHide`，如 `∑ₖ₌₀ⁿ ...`）、
+  `limLow/limUpp`、`acc`（重音映射，`‾/¯/—`→U+0305 上划线）、`bar`（上划线 U+0305 / 下划线 U+0332）、
+  `m` 矩阵 `[a, b; c, d]`、`eqArr`、`func`、`groupChr`、`box/borderBox/phant`；`*Pr` 属性一律跳过，
+  未知元素递归拼接不丢内容。
+- **段落 DOM 解析（`data/DocxPreview.kt`）**：遍历 `XWPFParagraph.getCTP().getDomNode()`，按顺序处理
+  `w:r`（`w:t/w:tab/w:br/w:cr`，跳过 `instrText/delText/w:del`）与 `m:oMath/m:oMathPara`，递归
+  `hyperlink/sdt/ins/smartTag` 等容器并保留超链接文本；从 `w:rPr` 解析 bold/italic/underline/strike/color/
+  sz(半磅)/highlight/rFonts；图片仍由现有 `p.getIRuns()/embeddedPictures` 收集（样本文档 11 张图、140 个表格、
+  94 个标题不回归）；DOM 不可用时回退旧 run 文本 + 递归 `m:t` 兜底。`DocxRun` 新增可选 `math: Boolean = false`，
+  `WordDocxView` 对公式 run 使用衬线字体显示。
+- **列表编号（`data/DocxNumbering.kt` + `DocxPreview`）**：解析 `word/numbering.xml` 的
+  `numId → abstractNum → lvl(numFmt/lvlText/start/indent)` 与 `lvlOverride/startOverride`；按 `numId/ilvl`
+  维护计数（当前级递增、重置更深级、不同 `numId` 独立、`start/startOverride` 生效）；支持
+  `decimal/decimalZero/lowerLetter/upperLetter/lowerRoman/upperRoman/chineseCounting`、bullet（`\uF0B7`→`•`、
+  `o`→`◦`、`\uF0A7`→`▪`，空 lvlText 按级默认符号）及 `%1..%9` 模板替换（如 `(%1)`、`%1.`、`%1.%2.%3`）并追加空格；
+  编号层级缩进退避段落已有缩进；numbering.xml 无法解析时保留 bullet/ListParagraph 兜底且有序计数递增。
+- **测试**：`--selftest` 新增 8 项（`docx.omml.scripts`、`docx.omml.frac.delim`、`docx.omml.rad.nary.lim`、
+  `docx.omml.acc.bar.matrix`、`docx.numbering.formats.multilevel`、`docx.numbering.start.bullet.fallback`、
+  `docx.omml.synthetic.docx`、`docx.sample.real` 软跳过样本）；真实样本验证含 `p∨(q∧r)`、
+  `(p↔r)∧(¬q∨s)`、`¬(p∨(q→(r∧¬p)))→(r∨¬s)`、列表前缀递增且含 `1. 2. 3.`/`(1)`/`(a)`/`• ◦ ▪`，
+  当前共 207 项全过；`--smoke-ui` 原 12 项全过。
+
+### 3l. 图书馆 Markdown 编辑器（阶段 7，Desktop：新建 / 编辑 / 保存 / 冲突 / 未保存保护 / 全屏）
+- **入口与布局**：`.md` / `.markdown` 文件在 Cloud Library 列表/搜索/收藏/最近、Home Continue Reading 与统一搜索中
+  打开时，`CloudPreviewDialog` 自动路由到 `MarkdownEditorDialog`（`ui/MarkdownEditor.kt`），不再直接进入旧只读预览；
+  打开仍调用 `/open`（失败忽略）并写入 `ActivityStore` 阅读历史（page 0）。TXT 仍走只读预览，PDF/Word/PPTX 不变。
+  独立 `DialogWindow`（1080×840）顶栏：文件徽章/文件名/未保存 **● Unsaved**（保存后 **Saved**、保存中 **Saving…**）、
+  **Edit / Split / Preview** 分段切换、**Save**、**Fullscreen**、**Close**、副标题（类型/大小/version）、底部状态栏
+  （字符/词/行数、保存状态、UTF-8 · max 4 MB）。`Split` 左侧等宽多行 `BasicTextField` + 右侧实时 `MarkdownView`
+  （独立滚动，基于当前草稿无需先保存）；`Edit` 仅编辑器；`Preview` 复用只读安全 Markdown 渲染器。
+- **格式工具栏（`data/MarkdownEdit.kt` 纯函数 `applyMdToolbarAction`）**：Heading（H1→H2→H3→取消循环，多行按首行级别统一）、
+  Bold / Italic / Inline code（选区包裹、再次点击取消、空选插入 `****`/`**`/`` `` `` 并把光标放中间，不破坏已有文字）、
+  Code block（空选插入围栏块且光标落在中间空行；选区按整行包裹/去围栏）、Quote、Bullet、Numbered（`1.` 起逐行递增）、
+  Task（`- [ ] `）、Link（`[选中文本](https://)` / `[链接文字](https://)`）、Table（2 列 2 行数据 Markdown 表格模板）、
+  Divider（`---` 独占行，不覆盖选区文字）；多行前缀作用于选中行并跳过空行，行映射保持光标/选区合理位置；
+  工具栏变更计入 dirty（不接管编辑器自身撤销栈）；`Ctrl+B` / `Ctrl+I` 快捷键。
+- **新建 Markdown**：`normalizeMarkdownFileName` 校验（非空、不含 `/ \` 控制字符、≤255；无扩展名/尾点补 `.md`；
+  非 `.md`/`.markdown` 扩展拒绝并提示“仅支持 .md/.markdown”）。Cloud Library **All Files** 当前文件夹顶栏
+  **New Markdown** 按钮（Favorites / Recent / Trash / 搜索结果中不显示）→ 文件名校验对话框 → 模板
+  `# <文件名去扩展名>\n\n`（非空 UTF-8）→ `LibraryApi.uploadInitCreate` + 单分片 `uploadChunk(seq 0)` + `uploadComplete`
+  在当前文件夹创建；服务端重名自动去重返回实际文件名（如 `notes (1).md`）；成功后刷新列表并直接打开返回文件的编辑器；
+  失败在 Cloud Library 顶部错误横幅提示且不打开编辑器。
+- **加载 / 限制 / 编码**：`MarkdownEditorState` 通过 controller `fetchPreviewBytes(fileId, maxBytes=MAX_MD_EDIT_BYTES=4MB)`
+  带 token 读取 content；文件元数据或流超过 4 MB 不进入编辑器（不把大文件读入内存），列出提示
+  “文件过大，暂不支持在线编辑，请下载后修改”并提供 **Download** 与 **Read-only preview**（只读 `MarkdownView` 预览，仍可全屏/下载）。
+  解码复用 `decodeTextBytes`（UTF-8 去 BOM → GB18030 → UTF-8 容错回退）；保存统一 UTF-8 无 BOM，原样保存不 trim、
+  不强制转换 CRLF/LF。内容为空（0 字节）时禁止保存并提示“文档不能为空，至少输入一个字符”，
+  不发送空上传（controller 与状态层双重校验）。
+- **保存 / 冲突**：`CloudLibraryController.replaceMarkdownContent` 走替换上传：`uploadInitReplace(fileId, totalSize, rev=当前 rev, sha256)`
+  （不传 name，保持文件名/扩展名/文件夹）→ `uploadChunk(seq 0)`（≤4 MB 单分片，兼容服务端多分片）→ `uploadComplete`；
+  成功后编辑器更新 `file`（rev+1 / sha256 / size / updatedAt 等）、`baseline=当前文本`、`dirty=false`、提示
+  `Saved "<name>" (version N)`；`onMarkdownSaved` 刷新 controller `files` / `searchResult` 条目、递增 `reloadKey`
+  并更新 `ActivityStore` 阅读历史（sha/rev/size/name，page 0）。**409**（init 或 complete，rev 冲突）不覆盖服务器内容：
+  保留草稿/选区/dirty，显示冲突横幅“文件已在其他设备修改…”，**Reload latest** 经确认后重新 `LibraryApi.list(folderId)`
+  取最新 file 元数据并重新拉 content，替换编辑器文本、重置 `baseline`/`dirty`、清冲突并刷新列表/历史；
+  若文件或所在文件夹已删除/不存在则保留草稿并提示关闭后重新打开。网络/其它错误保留草稿与 dirty 并提示可重试；
+  `saving` 状态禁止重复保存（`Ctrl+S` 同样受限）。
+- **未保存保护 / 快捷键 / 全屏**：关闭窗口、Close 按钮或 `Esc` 时若 `dirty` 弹确认框 **Save / Don't Save / Cancel**
+  （保存失败留在编辑器并显示错误；不保存才丢弃；取消返回继续编辑）；模式/全屏切换不提示、不丢内容。
+  `Ctrl+S` 保存、`Ctrl+B/I` 格式化、`F11` 进出全屏。全屏复用 `CloudPreviewDialog` 的 undecorated
+  `Window(WindowPlacement.Fullscreen)` + 隐藏原 `DialogWindow`，共享同一个 `MarkdownEditorState`
+  （`textFieldValue` 草稿+选区、`baseline`/dirty、`mode`、`file`、`editorScroll`/`previewScroll` 等）不重新下载/解析；
+  全屏保留紧凑顶栏（模式切换 / Save / Exit fullscreen / Close / 工具栏），`Esc`/`F11` 优先退出全屏不关闭编辑器，
+  退出恢复原窗口并清理 `GraphicsDevice.fullScreenWindow`。
+- **测试**：`--selftest` 新增 23 项纯函数 + 真实私有服务集成（见上），原 207 项全部保持通过，**当前共 230 项全过**；
+  `--smoke-ui` 新增 `markdown.editor.screen`（离屏渲染 `09-markdown-editor-split.png` / `10-markdown-editor-fullscreen.png`，
+  校验 Split/全屏渲染与草稿/选区/dirty/模式保持），原 12 项保持通过，**当前共 13 项全过**。
+
 ### 4. Editor UI（Compose Canvas / Skiko）
 - 无限画布：滚轮缩放（以光标为锚点，10%–1200%）；右键/中键拖动或 Hand 工具平移；左下角快捷键提示；右下角缩放控件
 - 工具：**Hand / Pen / Text / Sticky / Shape(Rect|Ellipse|Line|Arrow|Triangle|Diamond|Star) / Table / List / Todo / Select / Erase**
@@ -610,12 +698,13 @@ src/main/kotlin/
   Selftest.kt        --selftest 端到端自检（自动起停 5056 私有服务器）
   data/
     ActivityStore.kt           本机最近活动（recent.json）：ReadingEntry/NoteEntry、PDF 进度 clamp/sha 重置、去重排序/上限、树过滤/Home 数据、容错 JSON 与原子写
-    CloudLibraryController.kt  Cloud Library 状态/控制器（视图/搜索/操作/下载/预览数据/401 处理，调用 core LibraryApi；统一搜索入口与 PDF→画布笔记导入编排）
+    CloudLibraryController.kt  Cloud Library 状态/控制器（视图/搜索/操作/下载/预览数据/401 处理，调用 core LibraryApi；统一搜索入口、PDF→画布笔记导入编排、Markdown 保存/新建上传与保存后列表/历史刷新）
     CloudLibraryUpload.kt      上传队列（4MB 分片、CRC32、秒传、续传、取消/重试/替换校验）
     UnifiedNoteSearch.kt       本地笔记统一搜索纯函数（notebook/page 标题 + TEXT/STICKY/LIST/CHECKLIST/TABLE 文本、snippet、limit）
     UnifiedSearchController.kt 统一搜索状态（Notes 本地同步 + Cloud Library 异步独立 loading/error、过期请求丢弃）
     LibraryPdfImport.kt        PDF→画布笔记纯函数（仅 PDF 判定、标题去 .pdf、100 页计划、Page N/orderKey/世界尺寸、提示文案、搜索结果模型）
     TextDecode.kt              文本解码（UTF-8→GB18030→容错）
+    MarkdownEdit.kt            Markdown 编辑器纯函数：工具栏变换（Heading/Bold/Italic/InlineCode/CodeBlock/Quote/Bullet/Numbered/Task/Link/Table/Divider 与选区/光标映射）、文件名规范化（.md）、dirty/baseline、4MB 上限与空内容保护、UTF-8 编码/解码、新建模板、字数统计、409 判定
     PdfPreview.kt              PDFBox 按页渲染 PdfDocument（像素限制、临时文件清理、renderThumbnail 缩略图）
     PdfAnnotations.kt          PDF 标注纯函数：归一化/文本选择/ink 处理/anchor JSON/调色板与常量/id 生成/橡皮擦命中测试/Undo-Redo 历史栈
     PdfViewport.kt             Reader 视口/缩放/平移纯函数：PageViewport、viewportToNorm/normToViewport、clampPan、zoom 限制与步进、readerRenderSpec、全屏视口重映射 resizeReaderViewport/ReaderViewportState
@@ -623,7 +712,9 @@ src/main/kotlin/
     PdfTextLayer.kt            PDFBox 3 文本层提取（crop box + rotation 归一化、按页缓存、与渲染页对齐）
     PdfExport.kt               导出带标注 PDF（PDFBox 3 追加 highlight/underline/strikeout/ink/note/大纲、crop+旋转坐标换算、原子写入）
     PdfReaderController.kt     PDF Reader 状态与协程（下载/渲染/文本层/标注同步 CRUD/书签/Undo-Redo/Eraser/便签编辑/下载/导出/错误处理/zoom-pan/大纲/缩略图）
-    DocxPreview.kt             POI .docx 解析模型（段落/格式/表格/图片）
+    DocxPreview.kt             POI .docx 解析模型（段落 DOM 顺序/格式/表格/图片/OMML 合并/编号前缀）
+    DocxOmml.kt                OMML 公式线性化（上下标/分数/根号/求和/定界符/重音/矩阵/方程组等）
+    DocxNumbering.kt           numbering.xml 解析、列表计数状态与编号格式模板渲染
     PptxPreview.kt             POI XSLF .pptx 解析模型（幻灯片尺寸/背景色/文本 runs 样式/图片/表格/自选图形/组合变换/上限与错误保护）
     Models.kt        Stroke/Text/Sticky/Shape/Image/Table/List payload 模型、颜色与包围盒工具、movedObject 拖拽平移
     Assets.kt        AssetManager：本地资源、上传/下载、PDF 导入与翻页渲染、PDF 页码映射
@@ -637,9 +728,10 @@ src/main/kotlin/
     UnifiedSearchDialog.kt     统一搜索独立对话框（Notes / Cloud Library 两区块、防抖/回车、点击打开笔记或图书馆文件夹/文件）
     CloudLibraryScreen.kt      Cloud Library 首页（Notes 顶栏切换嵌入、Search all、PDF Open as canvas note 按钮/菜单/导入进度）
     CloudLibraryDialogs.kt     图书馆输入/确认/移动对话框、校验、文件选择器（多选/另存确认覆盖）
-    CloudLibraryPreview.kt     PDF/TXT/MD/Word/PPTX 独立基础预览弹窗 + 下载入口（PPTX：50MB 上限/后台下载进度/IO 解析/翻页/错误重试；CloudPreviewState 提升内容/滚动/slideIndex + 全屏独立 Window/Exit 悬浮条/Esc/F11）
+    CloudLibraryPreview.kt     PDF/TXT/Word/PPTX 独立基础预览弹窗 + 下载入口（PPTX：50MB 上限/后台下载进度/IO 解析/翻页/错误重试；CloudPreviewState 提升内容/滚动/slideIndex + 全屏独立 Window/Exit 悬浮条/Esc/F11；Markdown 文件路由到 MarkdownEditorDialog）
     PdfAnnotationReader.kt     PDF 标注 Reader（顶栏 Fullscreen/Undo/Redo/下载/Export PDF、工具含 Eraser/Pan、−/%/+/Fit 缩放、调色板/书签、缩放平移舞台与手势、便签新建/编辑弹窗、Annotations|Pages|Outline 面板；全屏独立 Window + Exit fullscreen/Prev/Page/Next 最小悬浮层，Esc/F11 退出）
     Markdown.kt                只读安全 Markdown 渲染
+    MarkdownEditor.kt          Markdown 编辑器（MarkdownEditorState + DialogWindow/全屏独立 Window、Edit/Split/Preview、格式工具栏、实时预览、保存/冲突重载/未保存确认、4MB 过大下载/只读预览、Ctrl+S/B/I、Esc/F11）
     WordDocxView.kt            Word 预览视图（标题/段落/表格/图片）
     PptxView.kt                PPTX 幻灯片舞台渲染视图（fit 宽高比/背景色/按 anchor 叠层绘制文本/图片/表格/简单形状/裁剪/中文回退）
     EditorScreen.kt  编辑器（工具栏、页面侧栏、Inspector、文件对话框）

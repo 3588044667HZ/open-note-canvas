@@ -37,6 +37,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -290,6 +291,7 @@ private fun buildParagraphText(p: DocxBlock.Paragraph, forceBold: Boolean): Anno
                 color = finalColor,
                 fontSize = sizeSp.sp,
                 background = background ?: Color.Unspecified,
+                fontFamily = if (run.math) FontFamily.Serif else null,
             )
             withStyle(span) { append(run.text) }
         }

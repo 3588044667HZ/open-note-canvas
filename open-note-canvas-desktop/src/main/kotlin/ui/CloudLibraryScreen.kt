@@ -77,6 +77,7 @@ import data.PdfImportUiState
 import data.cloudFileExt
 import data.formatCloudSize
 import data.isPdfLibraryFile
+import data.normalizeMarkdownFileName
 import kotlinx.coroutines.delay
 import java.io.File
 import java.time.Instant
@@ -158,6 +159,22 @@ fun CloudLibraryView(
             confirmLabel = "Create",
             validate = { validateCloudPlainName(it) },
             onConfirm = { name -> controller.createFolder(name) },
+        )
+    }
+
+    fun promptCreateMarkdown() {
+        prompt = CloudPromptSpec(
+            title = "New Markdown",
+            label = "File name",
+            confirmLabel = "Create",
+            hint = "Created in the current folder. \".md\" is appended when no extension is given; only .md / .markdown are supported.",
+            normalize = { normalizeMarkdownFileName(it).normalizedName ?: it.trim() },
+            validate = { normalizeMarkdownFileName(it).error },
+            onConfirm = { name ->
+                controller.createMarkdownAndOpen(name) { created ->
+                    previewFile = withCurrentFolderPath(created)
+                }
+            },
         )
     }
 
@@ -308,10 +325,12 @@ fun CloudLibraryView(
                 onSearchClear = { controller.exitSearch() },
                 view = controller.view,
                 onNewFolder = { promptCreateFolder() },
+                onNewMarkdown = { promptCreateMarkdown() },
                 onUpload = { chooseAndUpload() },
                 onRefresh = { controller.reload() },
                 loading = controller.loading,
                 onSearchAll = onSearchAll,
+                showNewMarkdown = controller.searchQuery.isBlank(),
             )
 
             CloudBreadcrumbBar(
@@ -574,10 +593,12 @@ private fun CloudTopBar(
     onSearchClear: () -> Unit,
     view: CloudNavView,
     onNewFolder: () -> Unit,
+    onNewMarkdown: () -> Unit,
     onUpload: () -> Unit,
     onRefresh: () -> Unit,
     loading: Boolean,
     onSearchAll: () -> Unit,
+    showNewMarkdown: Boolean = true,
 ) {
     Column(Modifier.fillMaxWidth().background(Color.White)) {
         Row(
@@ -612,6 +633,9 @@ private fun CloudTopBar(
             OutlinedButton(onClick = onSearchAll) { Text("Search all") }
             if (view == CloudNavView.ALL) {
                 Button(onClick = onNewFolder) { Text("New folder") }
+                if (showNewMarkdown) {
+                    Button(onClick = onNewMarkdown) { Text("New Markdown") }
+                }
                 Button(onClick = onUpload) { Text("Upload files") }
             }
             OutlinedButton(onClick = onRefresh, enabled = !loading) { Text("Refresh") }
@@ -712,7 +736,7 @@ fun previewKindLabel(file: LibraryFile): String = when (file.effectivePreviewKin
     "pptx" -> "PPTX preview (.pptx)"
     "pdf" -> "PDF reader (annotations)"
     "text" -> "Text preview"
-    "markdown" -> "Markdown read-only preview"
+    "markdown" -> "Markdown editor"
     else -> "Download only"
 }
 
@@ -787,7 +811,11 @@ private fun FolderRow(
     onDelete: () -> Unit,
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(6.dp))
+            .clickable { onOpen() }
+            .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -800,7 +828,6 @@ private fun FolderRow(
                 color = InkSlate,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.clip(RoundedCornerShape(4.dp)).clickable { onOpen() },
             )
             val detail = if (pathLabel != null) {
                 "Path: $pathLabel · ${folder.folderCount ?: 0} subfolder(s) · ${folder.fileCount ?: 0} file(s)"

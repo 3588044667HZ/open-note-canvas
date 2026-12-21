@@ -10,8 +10,11 @@ import com.opennote.canvas.core.LibraryApi
 import com.opennote.canvas.core.LibraryBreadcrumb
 import com.opennote.canvas.core.LibraryFile
 import com.opennote.canvas.core.LibraryFolder
+import com.opennote.canvas.core.LibraryLimits
 import com.opennote.canvas.core.LibrarySearchResult
 import com.opennote.canvas.core.LibraryTrashItem
+import com.opennote.canvas.core.crc32Hex
+import com.opennote.canvas.core.sha256Hex
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.HttpTimeout
@@ -537,6 +540,162 @@ class CloudLibraryController(val app: AppController) {
     /** Global search entry used by the unified search dialog; 401 handling is shared with [withApi]. */
     suspend fun searchLibrary(query: String, limit: Int = LIBRARY_SEARCH_LIMIT): LibrarySearchResult =
         readerApi { b, t -> LibraryApi.search(b, t, query.trim(), limit) }
+
+    // ----------------------------------------------------------- markdown editor
+
+    /** Adds the current folder path (from the breadcrumb) when the server omitted it. */
+    fun withCurrentFolderPath(file: LibraryFile): LibraryFile {
+        if (!file.folderPath.isNullOrBlank() || breadcrumb.isEmpty()) return file
+        val path = breadcrumb.joinToString("/") { it.name }.trim('/')
+        return if (path.isBlank()) file else file.copy(folderPath = "/$path")
+    }
+
+    /**
+     * Replaces the content of an existing Markdown file using the replace upload API
+     * (`uploadInitReplace` with the current rev -> single/multi chunk -> `uploadComplete`).
+     * Never sends a name, so the file name/ext/folder are preserved. A stale rev surfaces as
+     * an [ApiException] with 409 (callers keep the draft and offer reload).
+     */
+    suspend fun replaceMarkdownContent(file: LibraryFile, text: String): LibraryFile {
+        val bytes = encodeMarkdownText(text)
+        if (bytes.isEmpty()) throw IllegalArgumentException(MD_EDIT_EMPTY_MESSAGE)
+        if (bytes.size.toLong() > MAX_MD_EDIT_BYTES) throw IllegalArgumentException(MD_EDIT_TOO_LARGE_MESSAGE)
+        val sha = sha256Hex(bytes)
+        return withContext(Dispatchers.IO) {
+            withApi { b, t ->
+                val init = LibraryApi.uploadInitReplace(
+                    baseUrl = b,
+                    token = t,
+                    fileId = file.id,
+                    totalSize = bytes.size.toLong(),
+                    rev = file.rev,
+                    sha256 = sha,
+                    httpClient = streamHttp,
+                )
+                val existing = init.file
+                if (init.exists && existing != null) {
+                    existing
+                } else {
+                    val uploadId = init.uploadId ?: throw IllegalStateException("Server returned no uploadId")
+                    val chunkSize = if (init.chunkSize > 0) init.chunkSize else LibraryLimits.CHUNK_SIZE
+                    val totalChunks = if (init.totalChunks > 0) {
+                        init.totalChunks
+                    } else {
+                        ((bytes.size + chunkSize - 1) / chunkSize).coerceAtLeast(1)
+                    }
+                    for (seq in 0 until totalChunks) {
+                        val off = seq.toLong() * chunkSize
+                        if (off >= bytes.size) break
+                        val len = minOf(chunkSize.toLong(), bytes.size - off).toInt()
+                        val part = if (seq == 0 && len == bytes.size) bytes else bytes.copyOfRange(off.toInt(), off.toInt() + len)
+                        LibraryApi.uploadChunk(b, t, uploadId, seq, part, crc32Hex(part), httpClient = streamHttp)
+                    }
+                    LibraryApi.uploadComplete(b, t, uploadId, httpClient = streamHttp)
+                }
+            }
+        }
+    }
+
+    /**
+     * Creates a new Markdown file in the current folder from [rawName] with the default template.
+     * Returns the file returned by the server (deduplicated name) and bumps [reloadKey].
+     */
+    suspend fun createMarkdownFile(rawName: String): LibraryFile {
+        val parsed = normalizeMarkdownFileName(rawName)
+        parsed.error?.let { throw IllegalArgumentException(it) }
+        val name = parsed.normalizedName ?: throw IllegalArgumentException("Name cannot be empty")
+        val bytes = encodeMarkdownText(markdownTemplate(name))
+        val sha = sha256Hex(bytes)
+        val folder = folderId
+        val created = withContext(Dispatchers.IO) {
+            withApi { b, t ->
+                val init = LibraryApi.uploadInitCreate(
+                    baseUrl = b,
+                    token = t,
+                    folderId = folder,
+                    name = name,
+                    totalSize = bytes.size.toLong(),
+                    sha256 = sha,
+                    httpClient = streamHttp,
+                )
+                val existing = init.file
+                if (init.exists && existing != null) {
+                    existing
+                } else {
+                    val uploadId = init.uploadId ?: throw IllegalStateException("Server returned no uploadId")
+                    val chunkSize = if (init.chunkSize > 0) init.chunkSize else LibraryLimits.CHUNK_SIZE
+                    val totalChunks = if (init.totalChunks > 0) {
+                        init.totalChunks
+                    } else {
+                        ((bytes.size + chunkSize - 1) / chunkSize).coerceAtLeast(1)
+                    }
+                    for (seq in 0 until totalChunks) {
+                        val off = seq.toLong() * chunkSize
+                        if (off >= bytes.size) break
+                        val len = minOf(chunkSize.toLong(), bytes.size - off).toInt()
+                        val part = if (seq == 0 && len == bytes.size) bytes else bytes.copyOfRange(off.toInt(), off.toInt() + len)
+                        LibraryApi.uploadChunk(b, t, uploadId, seq, part, crc32Hex(part), httpClient = streamHttp)
+                    }
+                    LibraryApi.uploadComplete(b, t, uploadId, httpClient = streamHttp)
+                }
+            }
+        }
+        val enriched = withCurrentFolderPath(created)
+        notice = "Created \"${enriched.name}\""
+        error = null
+        reloadKey += 1
+        return enriched
+    }
+
+    /** UI helper: validates/creates a Markdown file in the current folder and opens it on success. */
+    fun createMarkdownAndOpen(rawName: String, onCreated: (LibraryFile) -> Unit) {
+        scope.launch {
+            try {
+                val created = createMarkdownFile(rawName)
+                onCreated(created)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IllegalArgumentException) {
+                error = e.message ?: "Invalid file name"
+            } catch (e: Throwable) {
+                error = handleApiError(e)
+            }
+        }
+    }
+
+    private fun syncMarkdownFileCaches(file: LibraryFile): LibraryFile {
+        val listEntry = files.firstOrNull { it.id == file.id }
+            ?: searchResult?.files?.firstOrNull { it.id == file.id }
+        val histEntry = app.activityStore.findReading(file.id)
+        val folderPath = file.folderPath ?: listEntry?.folderPath ?: histEntry?.folderPath
+        val effective = if (file.folderPath == null && folderPath != null) file.copy(folderPath = folderPath) else file
+        files = files.map {
+            if (it.id == effective.id) effective.copy(folderPath = it.folderPath ?: effective.folderPath) else it
+        }
+        searchResult = searchResult?.let { res ->
+            res.copy(
+                files = res.files.map {
+                    if (it.id == effective.id) effective.copy(folderPath = it.folderPath ?: effective.folderPath) else it
+                },
+            )
+        }
+        app.activityStore.recordReadingOpen(effective, pageIndex = 0, pageCount = 0)
+        return effective
+    }
+
+    /** Called after a successful editor save: refreshes list/search entry, reading history and notice. */
+    fun onMarkdownSaved(file: LibraryFile) {
+        val effective = syncMarkdownFileCaches(file)
+        notice = "Saved \"${effective.name}\""
+        error = null
+        reloadKey += 1
+    }
+
+    /** Called after reloading the latest server version of a conflicted Markdown file. */
+    fun onMarkdownReloaded(file: LibraryFile) {
+        syncMarkdownFileCaches(file)
+        reloadKey += 1
+    }
 
     /** Requests that the Cloud Library view open [file] using its normal preview/download flow. */
     fun requestOpenFile(file: LibraryFile) {

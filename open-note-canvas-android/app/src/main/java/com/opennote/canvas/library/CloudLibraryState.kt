@@ -49,10 +49,6 @@ import java.io.OutputStream
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
-import java.nio.ByteBuffer
-import java.nio.charset.CharacterCodingException
-import java.nio.charset.Charset
-import java.nio.charset.CodingErrorAction
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
@@ -1289,6 +1285,129 @@ class CloudLibraryState(
         if (ui.view == CloudLibraryView.RECENT && !ui.searchActive) loadRecent()
     }
 
+    // ---------- markdown editor ----------
+
+    /** Backend for the Markdown editor overlay (content fetch, replace upload, latest metadata). */
+    internal fun markdownBackend(): MarkdownEditorBackend = object : MarkdownEditorBackend {
+        override val scope: CoroutineScope get() = this@CloudLibraryState.scope
+
+        override suspend fun readBytes(fileId: String, maxBytes: Int): PreviewBytes =
+            fetchPreviewBytes(fileId, maxBytes)
+
+        override suspend fun replaceFile(file: LibraryFile, bytes: ByteArray): LibraryFile =
+            api { base, token ->
+                // Replace upload: rev checked, no name sent, single chunk for <= 4MB.
+                val init = LibraryApi.uploadInitReplace(
+                    base,
+                    token,
+                    fileId = file.id,
+                    totalSize = bytes.size.toLong(),
+                    rev = file.rev,
+                )
+                val instantFile = init.file
+                if (init.exists && instantFile != null) {
+                    instantFile
+                } else {
+                    val uploadId = init.uploadId?.takeIf { it.isNotBlank() }
+                        ?: throw ApiException(-1, "Upload init failed: missing uploadId")
+                    val chunkSize = init.chunkSize.takeIf { it > 0 } ?: LibraryLimits.CHUNK_SIZE
+                    val totalChunks = init.totalChunks.takeIf { it > 0 }
+                        ?: ((bytes.size + chunkSize - 1) / chunkSize)
+                    val have = init.haveBlocks.toSet()
+                    for (seq in 0 until totalChunks) {
+                        if (seq in have) continue
+                        val offset = seq * chunkSize
+                        val end = min(offset + chunkSize, bytes.size)
+                        val chunk = if (offset == 0 && end == bytes.size) {
+                            bytes
+                        } else {
+                            bytes.copyOfRange(offset, end)
+                        }
+                        LibraryApi.uploadChunk(base, token, uploadId, seq, chunk)
+                    }
+                    LibraryApi.uploadComplete(base, token, uploadId)
+                }
+            }
+
+        override suspend fun latestFile(folderId: String?, fileId: String): LibraryFile? =
+            api { base, token ->
+                LibraryApi.list(base, token, folderId).files.firstOrNull { it.id == fileId }
+            }
+
+        override fun onSaved(updated: LibraryFile) = onMarkdownFileChanged(updated, refreshList = true)
+
+        override fun onReloaded(updated: LibraryFile) = onMarkdownFileChanged(updated, refreshList = false)
+    }
+
+    /**
+     * Creates a new Markdown file in the current folder (non-empty template, UTF-8) with the
+     * create upload flow, refreshes the folder and opens the returned file (server may rename
+     * duplicates). Invalid names / failures only post a message and do not open the editor.
+     */
+    fun createMarkdown(input: String) {
+        val normalized = MarkdownEdit.normalizeFileName(input)
+        if (normalized is MarkdownFileNameResult.Invalid) {
+            update { it.copy(message = normalized.message) }
+            return
+        }
+        val name = (normalized as MarkdownFileNameResult.Valid).name
+        val folderId = ui.currentFolderId
+        val bytes = MarkdownEdit.encodeUtf8(MarkdownEdit.markdownTemplate(name))
+        scope.launch {
+            update { it.copy(busy = true) }
+            try {
+                val created = api { base, token ->
+                    val init = LibraryApi.uploadInitCreate(
+                        base,
+                        token,
+                        folderId = folderId,
+                        name = name,
+                        totalSize = bytes.size.toLong(),
+                    )
+                    val instantFile = init.file
+                    if (init.exists && instantFile != null) {
+                        instantFile
+                    } else {
+                        val uploadId = init.uploadId?.takeIf { it.isNotBlank() }
+                            ?: throw ApiException(-1, "Upload init failed: missing uploadId")
+                        LibraryApi.uploadChunk(base, token, uploadId, 0, bytes)
+                        LibraryApi.uploadComplete(base, token, uploadId)
+                    }
+                }
+                if (created.id.isBlank()) throw ApiException(-1, "Create failed: empty response")
+                val createdFile = if (created.previewKind.isBlank()) {
+                    created.copy(previewKind = "markdown")
+                } else {
+                    created
+                }
+                update { it.copy(busy = false, message = "已新建 Markdown：${createdFile.name.ifBlank { name }}") }
+                refreshAfterMutation()
+                openPreview(createdFile)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: CloudUnauthorizedException) {
+            } catch (e: Exception) {
+                update { it.copy(busy = false, message = "新建 Markdown 失败：${e.toLibraryMessage()}") }
+            }
+        }
+    }
+
+    private fun onMarkdownFileChanged(updated: LibraryFile, refreshList: Boolean) {
+        runCatching {
+            if (recentStore?.findReading(updated.id) != null) {
+                recentStore.recordReadingOpen(updated, pageIndex = 0, pageCount = 0)
+            }
+        }
+        update { st ->
+            st.copy(
+                preview = st.preview?.let { p ->
+                    if (p.file.id == updated.id) p.copy(file = updated) else p
+                },
+            )
+        }
+        if (refreshList) refreshAfterMutation()
+    }
+
     /** TXT / Markdown preview: stream first 4MB and decode UTF-8 -> GB18030 -> fallback. */
     suspend fun loadTextPreview(file: LibraryFile): CloudTextPreview = withContext(io) {
         val res = fetchPreviewBytes(file.id, MAX_TEXT_PREVIEW_BYTES)
@@ -1376,19 +1495,23 @@ class CloudLibraryState(
     /**
      * Word (.docx) preview: reject >50MB before downloading, then download into
      * cacheDir/library-preview/ (deleted on close/retry). Calls /open (failures ignored).
+     * If word/document.xml contains OMML, preprocesses into a sibling *_math.docx with
+     * linearized formula text and serves that file instead (original removed; falls back
+     * to the original on any failure).
      */
     suspend fun prepareWordPreview(file: LibraryFile): File = withContext(io) {
         if (file.size > MAX_WORD_PREVIEW_BYTES) throw IOException(WORD_TOO_LARGE_MESSAGE)
         val dir = File(context.cacheDir, PREVIEW_CACHE_DIR)
         dir.mkdirs()
         cleanupOldPreviewFiles(dir)
-        val safeId = file.id.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        val safeId = safePreviewFileId(file.id)
         runCatching {
             dir.listFiles()?.forEach { f ->
                 if (f.isFile && f.name.startsWith("${safeId}_") && f.name.endsWith(".docx")) f.delete()
             }
         }
-        val dest = File(dir, "${safeId}_${System.currentTimeMillis()}.docx")
+        val timestampMs = System.currentTimeMillis()
+        val dest = wordPreviewTargetFile(dir, file.id, timestampMs)
         callOpenIgnoringErrors(file.id)
         try {
             downloadToFile(file.id, dest)
@@ -1408,7 +1531,27 @@ class CloudLibraryState(
             runCatching { dest.delete() }
             throw e
         }
-        dest
+        val converted = wordMathPreviewTargetFile(dir, file.id, timestampMs)
+        val convertedOk = try {
+            DocxMath.preprocessDocx(dest, converted)
+        } catch (e: CancellationException) {
+            runCatching { converted.delete() }
+            throw e
+        } catch (e: Exception) {
+            false
+        }
+        if (!isActive) {
+            runCatching { converted.delete() }
+            runCatching { dest.delete() }
+            throw CancellationException("Word preview cancelled")
+        }
+        if (convertedOk && converted.isFile && converted.length() > 0L) {
+            runCatching { dest.delete() }
+            converted
+        } else {
+            runCatching { if (converted.exists()) converted.delete() }
+            dest
+        }
     }
 
     /**
@@ -1480,6 +1623,14 @@ internal fun safePreviewFileId(id: String): String = id.replace(Regex("[^A-Za-z0
 internal fun pptxPreviewTargetFile(dir: File, fileId: String, timestampMs: Long): File =
     File(dir, "${safePreviewFileId(fileId)}_$timestampMs.pptx")
 
+/** Downloaded .docx file under cacheDir/library-preview/: <safeId>_<timestamp>.docx */
+internal fun wordPreviewTargetFile(dir: File, fileId: String, timestampMs: Long): File =
+    File(dir, "${safePreviewFileId(fileId)}_$timestampMs.docx")
+
+/** OMML-preprocessed .docx under cacheDir/library-preview/: <safeId>_<timestamp>_math.docx */
+internal fun wordMathPreviewTargetFile(dir: File, fileId: String, timestampMs: Long): File =
+    File(dir, "${safePreviewFileId(fileId)}_${timestampMs}_math.docx")
+
 /** Reads a single chunk (offset..offset+length) from the SAF Uri without loading the whole file. */
 private fun readChunk(resolver: ContentResolver, uri: Uri, offset: Long, length: Long): ByteArray {
     val size = length.toInt()
@@ -1506,26 +1657,5 @@ private fun readChunk(resolver: ContentResolver, uri: Uri, offset: Long, length:
     return out
 }
 
-/** TXT decoding: UTF-8 (with BOM) -> GB18030 -> lenient UTF-8 fallback. */
-internal fun decodeLibraryText(bytes: ByteArray): String {
-    if (bytes.isEmpty()) return ""
-    val data = if (bytes.size >= 3 &&
-        bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()
-    ) {
-        bytes.copyOfRange(3, bytes.size)
-    } else {
-        bytes
-    }
-    decodeStrict(data, Charsets.UTF_8)?.let { return it }
-    decodeStrict(data, Charset.forName("GB18030"))?.let { return it }
-    return String(data, Charsets.UTF_8)
-}
-
-private fun decodeStrict(bytes: ByteArray, charset: Charset): String? = try {
-    val decoder = charset.newDecoder()
-        .onMalformedInput(CodingErrorAction.REPORT)
-        .onUnmappableCharacter(CodingErrorAction.REPORT)
-    decoder.decode(ByteBuffer.wrap(bytes)).toString()
-} catch (_: CharacterCodingException) {
-    null
-}
+/** TXT/Markdown decoding: UTF-8 (with BOM) -> GB18030 -> lenient UTF-8 fallback. */
+internal fun decodeLibraryText(bytes: ByteArray): String = MarkdownEdit.decodeBytes(bytes)

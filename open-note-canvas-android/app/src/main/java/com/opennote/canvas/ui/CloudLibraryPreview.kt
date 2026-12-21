@@ -54,7 +54,8 @@ import kotlinx.coroutines.CancellationException
 
 /**
  * Full-screen preview layer: PDF opens the annotation PDF Reader (PdfRenderer paging + annotation
- * overlay), TXT (decoded, scroll/copy), Markdown (read-only Compose renderer), Word .docx
+ * overlay), Markdown opens the Markdown editor overlay (Edit / Preview of the same draft; the
+ * read-only Compose renderer is used for its Preview mode), TXT (decoded, scroll/copy), Word .docx
  * (offline WebView + docx-preview), PowerPoint .pptx (offline WebView + bundled office renderer).
  * Legacy .doc and .ppt are download-only.
  */
@@ -67,8 +68,8 @@ fun CloudLibraryPreviewOverlay(
     pdfImporting: Boolean = false,
     initialPage: Int = 0,
 ) {
-    if (file.effectivePreviewKind == "pdf") {
-        PdfAnnotationReaderOverlay(
+    when (file.effectivePreviewKind) {
+        "pdf" -> PdfAnnotationReaderOverlay(
             file = file,
             state = state,
             onClose = onClose,
@@ -76,8 +77,12 @@ fun CloudLibraryPreviewOverlay(
             pdfImporting = pdfImporting,
             initialPage = initialPage,
         )
-    } else {
-        CloudDocumentPreviewDialog(
+        "markdown" -> MarkdownEditorOverlay(
+            file = file,
+            state = state,
+            onClose = onClose,
+        )
+        else -> CloudDocumentPreviewDialog(
             file = file,
             state = state,
             onClose = onClose,
@@ -226,8 +231,7 @@ private fun CloudPreviewBody(
     modifier: Modifier = Modifier,
 ) {
     when (file.effectivePreviewKind) {
-        "text" -> TextDocumentPreview(file, state, markdown = false, modifier = modifier)
-        "markdown" -> TextDocumentPreview(file, state, markdown = true, modifier = modifier)
+        "text" -> TextDocumentPreview(file, state, modifier = modifier)
         "word" -> CloudWordPreviewContent(file, state, modifier)
         "pptx" -> CloudPptxPreviewContent(file, state, modifier)
         else -> Box(modifier, contentAlignment = Alignment.Center) {
@@ -302,7 +306,7 @@ internal fun CloudErrorBox(modifier: Modifier = Modifier, message: String, onRet
     }
 }
 
-// ---------- TXT / Markdown ----------
+// ---------- TXT ----------
 
 private sealed interface TextPreviewLoad {
     data object Loading : TextPreviewLoad
@@ -314,7 +318,6 @@ private sealed interface TextPreviewLoad {
 private fun TextDocumentPreview(
     file: LibraryFile,
     state: CloudLibraryState,
-    markdown: Boolean,
     modifier: Modifier = Modifier,
 ) {
     var retry by remember(file.id) { mutableIntStateOf(0) }
@@ -336,25 +339,16 @@ private fun TextDocumentPreview(
             TextPreviewLoad.Loading -> CloudLoadingBox(Modifier.fillMaxSize(), hint = "Loading document...")
             is TextPreviewLoad.Error -> CloudErrorBox(Modifier.fillMaxSize(), s.message) { retry++ }
             is TextPreviewLoad.Success -> {
-                if (markdown) {
-                    CloudMarkdownView(
-                        markdown = s.data.text,
-                        modifier = Modifier.fillMaxSize(),
-                        truncated = s.data.truncated,
-                        state = listState,
-                    )
-                } else {
-                    Column(Modifier.fillMaxSize()) {
-                        if (s.data.truncated) {
-                            Text(
-                                text = "Content is large; showing the first part only",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                            )
-                        }
-                        TextPreviewBody(s.data.text, Modifier.weight(1f), listState)
+                Column(Modifier.fillMaxSize()) {
+                    if (s.data.truncated) {
+                        Text(
+                            text = "Content is large; showing the first part only",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                        )
                     }
+                    TextPreviewBody(s.data.text, Modifier.weight(1f), listState)
                 }
             }
         }

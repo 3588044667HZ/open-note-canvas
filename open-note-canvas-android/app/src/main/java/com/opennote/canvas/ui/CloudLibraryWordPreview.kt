@@ -56,7 +56,10 @@ private sealed interface WordPreviewPhase {
     data class Error(val message: String) : WordPreviewPhase
 }
 
-/** Holds the downloaded .docx temp file; deletes it on retry / file change / dispose. */
+/**
+ * Holds the final .docx temp file served to the WebView (the OMML-preprocessed copy when
+ * generated, otherwise the original download); deletes it on retry / file change / dispose.
+ */
 private class WordTempFile {
     var file: File? = null
 
@@ -68,9 +71,10 @@ private class WordTempFile {
 }
 
 /**
- * Word (.docx) preview: download with token into a temp cache file, then render offline with
- * docx-preview inside a WebView. Only appassets whitelist resources are served; all other URLs
- * are blocked (404) and navigation is disabled.
+ * Word (.docx) preview: download with token into a temp cache file (OMML formulas are linearized
+ * to text in an IO preprocessed copy when present), then render offline with docx-preview inside
+ * a WebView. Only appassets whitelist resources are served; all other URLs are blocked (404) and
+ * navigation is disabled.
  */
 @Composable
 fun CloudWordPreviewContent(

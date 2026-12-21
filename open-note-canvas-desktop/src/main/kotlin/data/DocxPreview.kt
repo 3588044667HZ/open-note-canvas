@@ -10,6 +10,8 @@ import org.apache.poi.xwpf.usermodel.XWPFHyperlinkRun
 import org.apache.poi.xwpf.usermodel.XWPFParagraph
 import org.apache.poi.xwpf.usermodel.XWPFRun
 import org.apache.poi.xwpf.usermodel.XWPFTable
+import org.w3c.dom.Element
+import org.w3c.dom.Node
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 
@@ -28,6 +30,7 @@ data class DocxRun(
     val highlight: Int? = null,
     val fontFamily: String? = null,
     val hyperlink: Boolean = false,
+    val math: Boolean = false,
 )
 
 data class DocxImage(
@@ -80,6 +83,8 @@ data class DocxDocument(
 /**
  * Client-side .docx parser built on Apache POI. It only reads the OOXML body into a
  * Compose-friendly model; hyperlinks are kept as plain text and external images are never fetched.
+ * Paragraph content is read in XML DOM order so Word OMML equations are linearized inline with
+ * normal runs; list labels come from numbering.xml (numId/abstractNum/lvl/startOverride).
  */
 object DocxPreview {
     const val MAX_PREVIEW_BYTES: Long = 50L * 1024 * 1024
@@ -87,6 +92,8 @@ object DocxPreview {
     const val EMPTY_MESSAGE: String = "(Empty document)"
 
     private val headingRe = Regex("""(?:heading|标题|標題)\s*([1-6])""", RegexOption.IGNORE_CASE)
+    private val mathTextRe = Regex("""<m:t(?:\s[^>]*)?>(.*?)</m:t>""", RegexOption.DOT_MATCHES_ALL)
+    private val xmlEntityRe = Regex("""&(#x[0-9a-fA-F]+|#[0-9]+|lt|gt|amp|quot|apos);""")
 
     fun parse(bytes: ByteArray): DocxDocument {
         if (bytes.isEmpty()) throw DocxParseException("Word document is empty or corrupted: no content")
@@ -112,11 +119,18 @@ object DocxPreview {
         var tableCount = 0
         var imageCount = 0
 
+        val numbering = runCatching {
+            doc.numbering?.packagePart?.inputStream?.use { stream ->
+                DocxNumbering.parseXml(stream.readBytes().toString(Charsets.UTF_8))
+            }
+        }.getOrNull()
+        val numberer = DocxListNumberer(numbering)
+
         for (element in doc.bodyElements) {
             when (element) {
                 is XWPFParagraph -> {
                     paragraphCount++
-                    val block = parseParagraph(doc, element, inTable = false)
+                    val block = parseParagraph(doc, element, inTable = false, numberer = numberer)
                     imageCount += block.images.size
                     blocks.add(block)
                 }
@@ -129,7 +143,7 @@ object DocxPreview {
                         row.tableCells.forEach { cell ->
                             val paras = mutableListOf<DocxBlock.Paragraph>()
                             for (p in cell.paragraphs) {
-                                val parsed = parseParagraph(doc, p, inTable = true)
+                                val parsed = parseParagraph(doc, p, inTable = true, numberer = numberer)
                                 imageCount += parsed.images.size
                                 paras.add(parsed)
                             }
@@ -184,21 +198,36 @@ object DocxPreview {
         else -> DocxAlignment.LEFT
     }
 
-    private fun parseParagraph(doc: XWPFDocument, p: XWPFParagraph, inTable: Boolean): DocxBlock.Paragraph {
+    private fun parseParagraph(
+        doc: XWPFDocument,
+        p: XWPFParagraph,
+        inTable: Boolean,
+        numberer: DocxListNumberer,
+    ): DocxBlock.Paragraph {
         val runs = mutableListOf<DocxRun>()
         val images = mutableListOf<DocxImage>()
 
         val iruns: List<IRunElement> = runCatching { p.getIRuns() }.getOrNull().orEmpty()
-        if (iruns.isNotEmpty()) {
-            for (element in iruns) {
-                if (element is XWPFRun) {
-                    collectRun(element, element is XWPFHyperlinkRun, runs, images)
-                }
-            }
+        val runElements: List<XWPFRun> = if (iruns.isNotEmpty()) {
+            iruns.filterIsInstance<XWPFRun>()
         } else {
-            for (run in runCatching { p.runs }.getOrNull().orEmpty()) {
-                collectRun(run, false, runs, images)
+            runCatching { p.runs }.getOrNull().orEmpty()
+        }
+        for (run in runElements) collectRunImages(run, images)
+
+        val domRuns = mutableListOf<DocxRun>()
+        val domOk = runCatching { collectParagraphDom(p, domRuns) }.getOrDefault(false)
+        if (domOk) {
+            runs.addAll(domRuns)
+        } else {
+            for (element in iruns) {
+                if (element is XWPFRun) collectRunText(element, element is XWPFHyperlinkRun, runs)
             }
+            if (iruns.isEmpty()) {
+                for (run in runElements) collectRunText(run, false, runs)
+            }
+            val fallbackMath = runCatching { fallbackMathText(p) }.getOrNull().orEmpty()
+            if (fallbackMath.isNotEmpty()) runs.add(DocxRun(text = fallbackMath, math = true))
         }
 
         val styleId = runCatching { p.styleID ?: p.style }.getOrNull()
@@ -208,13 +237,20 @@ object DocxPreview {
         val textSizes = runs.filter { it.text.isNotBlank() }.mapNotNull { it.fontSizePt }
         val uniformFontPt = if (textSizes.isNotEmpty() && maxFontPt != null && (maxFontPt - textSizes.min()) < 1f) maxFontPt else null
         val headingLevel = if (inTable) null else detectHeadingLevel(styleId, sName, text, uniformFontPt)
-        val listPrefix = if (inTable) null else listPrefixFor(p, styleId, sName)
+
+        val rawIndent = runCatching { p.indentationLeft }.getOrDefault(0).coerceAtLeast(0)
+        val numId = runCatching { p.numID?.toString() }.getOrNull()
+        val ilvl = runCatching { p.numIlvl?.toInt() }.getOrNull() ?: 0
+        val numFmt = runCatching { p.numFmt }.getOrNull()
+        val styleKey = listOfNotNull(styleId, sName).joinToString(" ").lowercase()
+        val listPrefix = if (inTable) null else numberer.prefixFor(numId, ilvl, numFmt, styleKey)
+        val listIndent = if (listPrefix != null && rawIndent == 0) numberer.indentTwips(numId, ilvl) else 0
 
         return DocxBlock.Paragraph(
             runs = runs,
             headingLevel = headingLevel,
             alignment = parseAlignment(runCatching { p.alignment }.getOrNull()),
-            indentLeftTwips = runCatching { p.indentationLeft }.getOrDefault(0).coerceAtLeast(0),
+            indentLeftTwips = if (rawIndent > 0) rawIndent else listIndent,
             spacingBeforeTwips = runCatching { p.spacingBefore }.getOrDefault(0).coerceAtLeast(0),
             spacingAfterTwips = runCatching { p.spacingAfter }.getOrDefault(0).coerceAtLeast(0),
             listPrefix = listPrefix,
@@ -222,26 +258,267 @@ object DocxPreview {
         )
     }
 
-    private fun listPrefixFor(p: XWPFParagraph, styleId: String?, styleName: String?): String? {
-        val styleKey = listOfNotNull(styleId, styleName).joinToString(" ").lowercase()
-        val numId = runCatching { p.numID }.getOrNull()
-        val numFmt = runCatching { p.numFmt }.getOrNull()?.lowercase()
-        val isListStyle = styleKey.contains("listbullet") || styleKey.contains("listnumber") ||
-            styleKey.contains("listparagraph") || styleKey.contains("列表")
-        if (numId == null && !isListStyle) return null
-        val ordered = when {
-            numFmt != null && numFmt != "bullet" && numFmt != "none" -> true
-            styleKey.contains("number") || styleKey.contains("decimal") -> true
-            else -> false
-        }
-        return if (ordered) "1. " else "• "
+    // ------------------------------------------------------------------ XML DOM paragraph extraction
+
+    private data class DomRunStyle(
+        val bold: Boolean = false,
+        val italic: Boolean = false,
+        val underline: Boolean = false,
+        val strike: Boolean = false,
+        val color: Int? = null,
+        val fontSizePt: Float? = null,
+        val highlight: Int? = null,
+        val fontFamily: String? = null,
+    )
+
+    private fun collectParagraphDom(p: XWPFParagraph, out: MutableList<DocxRun>): Boolean {
+        val rootNode = runCatching { p.getCTP().getDomNode() }.getOrNull() ?: return false
+        val root = rootNode as? Element ?: return false
+        walkParagraphNode(root, out, inHyperlink = false)
+        return true
     }
 
-    private fun collectRun(
+    private fun isMathNamespace(el: Element): Boolean {
+        val ns = runCatching { el.namespaceURI }.getOrNull()
+        if (ns == DocxOmml.MATH_NS) return true
+        val prefix = runCatching { el.prefix }.getOrNull()
+            ?: runCatching { el.nodeName?.substringBefore(':', "") }.getOrNull().orEmpty()
+        if (prefix == "m") return true
+        if (!ns.isNullOrEmpty()) return false
+        val name = localNameOf(el)
+        return name == "oMath" || name == "oMathPara"
+    }
+
+    private fun forEachChildElement(el: Element, action: (Element) -> Unit) {
+        val kids = el.childNodes ?: return
+        for (i in 0 until kids.length) {
+            val k = kids.item(i) ?: continue
+            if (k.nodeType == Node.ELEMENT_NODE) action(k as Element)
+        }
+    }
+
+    private fun firstChildElement(el: Element, name: String): Element? {
+        val kids = el.childNodes ?: return null
+        for (i in 0 until kids.length) {
+            val k = kids.item(i) ?: continue
+            if (k.nodeType != Node.ELEMENT_NODE) continue
+            val child = k as Element
+            if (localNameOf(child) == name) return child
+        }
+        return null
+    }
+
+    private fun textOfDom(el: Element): String {
+        val kids = el.childNodes
+        if (kids == null || kids.length == 0) return runCatching { el.textContent }.getOrNull().orEmpty()
+        val sb = StringBuilder()
+        for (i in 0 until kids.length) {
+            val k = kids.item(i) ?: continue
+            when (k.nodeType) {
+                Node.TEXT_NODE, Node.CDATA_SECTION_NODE -> sb.append(k.nodeValue.orEmpty())
+                Node.ELEMENT_NODE -> sb.append(textOfDom(k as Element))
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun walkParagraphNode(node: Element, out: MutableList<DocxRun>, inHyperlink: Boolean) {
+        val name = localNameOf(node)
+        if (isMathNamespace(node)) {
+            val text = runCatching { DocxOmml.linearize(node) }.getOrDefault("")
+            if (text.isNotEmpty()) out.add(DocxRun(text = text, math = true))
+            return
+        }
+        if (name.endsWith("Pr")) return
+        when (name) {
+            "r" -> parseRunDom(node, inHyperlink, out)
+            "hyperlink" -> forEachChildElement(node) { walkParagraphNode(it, out, true) }
+            "del", "moveFrom", "instrText", "delText", "fldChar", "drawing", "pict", "object",
+            "bookmarkStart", "bookmarkEnd", "proofErr", "commentRangeStart", "commentRangeEnd",
+            "commentReference", "footnoteReference", "endnoteReference", "sectPr" -> Unit
+            "t" -> {
+                val text = textOfDom(node)
+                if (text.isNotEmpty()) out.add(DocxRun(text = text, hyperlink = inHyperlink))
+            }
+            "tab" -> out.add(DocxRun(text = "\t", hyperlink = inHyperlink))
+            "br", "cr" -> out.add(DocxRun(text = "\n", hyperlink = inHyperlink))
+            else -> forEachChildElement(node) { child ->
+                val cn = localNameOf(child)
+                if (isMathNamespace(child)) {
+                    val text = runCatching { DocxOmml.linearize(child) }.getOrDefault("")
+                    if (text.isNotEmpty()) out.add(DocxRun(text = text, math = true))
+                } else if (!cn.endsWith("Pr")) {
+                    walkParagraphNode(child, out, inHyperlink)
+                }
+            }
+        }
+    }
+
+    private fun parseRunDom(runEl: Element, hyperlink: Boolean, out: MutableList<DocxRun>) {
+        val style = parseRunStyleDom(runEl)
+        val sb = StringBuilder()
+        forEachChildElement(runEl) { child ->
+            val cn = localNameOf(child)
+            when {
+                cn.endsWith("Pr") -> Unit
+                isMathNamespace(child) -> sb.append(runCatching { DocxOmml.linearize(child) }.getOrDefault(""))
+                cn == "t" -> sb.append(textOfDom(child))
+                cn == "tab" -> sb.append('\t')
+                cn == "br" || cn == "cr" -> sb.append('\n')
+                cn == "instrText" || cn == "delText" || cn == "fldChar" || cn == "drawing" ||
+                    cn == "pict" || cn == "object" || cn == "lastRenderedPageBreak" -> Unit
+                cn == "noBreakHyphen" -> sb.append('-')
+                cn == "softHyphen" -> Unit
+                cn == "sym" -> appendSymbol(child, sb)
+                else -> collectNestedRunText(child, sb)
+            }
+        }
+        if (sb.isNotEmpty()) {
+            out.add(
+                DocxRun(
+                    text = sb.toString(),
+                    bold = style.bold,
+                    italic = style.italic,
+                    underline = style.underline,
+                    strike = style.strike,
+                    color = style.color,
+                    fontSizePt = style.fontSizePt,
+                    highlight = style.highlight,
+                    fontFamily = style.fontFamily,
+                    hyperlink = hyperlink,
+                    math = false,
+                ),
+            )
+        }
+    }
+
+    private fun collectNestedRunText(el: Element, sb: StringBuilder) {
+        val name = localNameOf(el)
+        when {
+            name.endsWith("Pr") -> return
+            isMathNamespace(el) -> {
+                sb.append(runCatching { DocxOmml.linearize(el) }.getOrDefault(""))
+                return
+            }
+            name == "t" -> {
+                sb.append(textOfDom(el))
+                return
+            }
+            name == "tab" -> {
+                sb.append('\t')
+                return
+            }
+            name == "br" || name == "cr" -> {
+                sb.append('\n')
+                return
+            }
+            name == "instrText" || name == "delText" || name == "fldChar" || name == "drawing" ||
+                name == "pict" || name == "object" || name == "del" || name == "moveFrom" -> return
+        }
+        forEachChildElement(el) { collectNestedRunText(it, sb) }
+    }
+
+    private fun appendSymbol(el: Element, sb: StringBuilder) {
+        val raw = attrByLocalName(el, "char")?.trim() ?: return
+        val code = raw.toIntOrNull(16) ?: return
+        if (code in 1..0xFFFF) sb.append(code.toChar())
+    }
+
+    private fun parseOnOffAttr(el: Element): Boolean {
+        val raw = attrByLocalName(el, "val")?.trim()?.lowercase()
+        if (raw.isNullOrEmpty()) return true
+        return raw != "0" && raw != "false" && raw != "off" && raw != "none"
+    }
+
+    private fun parseRunStyleDom(runEl: Element): DomRunStyle {
+        val rPr = firstChildElement(runEl, "rPr") ?: return DomRunStyle()
+        var b: Boolean? = null
+        var bCs: Boolean? = null
+        var i: Boolean? = null
+        var iCs: Boolean? = null
+        var underline = false
+        var strike = false
+        var color: Int? = null
+        var fontSize: Float? = null
+        var highlight: Int? = null
+        var fontFamily: String? = null
+        forEachChildElement(rPr) { child ->
+            when (localNameOf(child)) {
+                "b" -> b = parseOnOffAttr(child)
+                "bCs" -> bCs = parseOnOffAttr(child)
+                "i" -> i = parseOnOffAttr(child)
+                "iCs" -> iCs = parseOnOffAttr(child)
+                "u" -> {
+                    val v = attrByLocalName(child, "val")?.trim()?.lowercase()
+                    underline = v == null || v.isEmpty() || (v != "none" && v != "0" && v != "false" && v != "nil")
+                }
+                "strike" -> if (parseOnOffAttr(child)) strike = true
+                "dstrike" -> if (parseOnOffAttr(child)) strike = true
+                "color" -> {
+                    val raw = attrByLocalName(child, "val")
+                    if (!raw.isNullOrBlank() && !raw.equals("auto", ignoreCase = true)) {
+                        parseDocxHexColor(raw)?.let { color = it }
+                    }
+                }
+                "sz" -> parseHalfPointSize(child)?.let { fontSize = it }
+                "szCs" -> if (fontSize == null) parseHalfPointSize(child)?.let { fontSize = it }
+                "highlight" -> highlightColor(attrByLocalName(child, "val"))?.let { highlight = it }
+                "rFonts" -> {
+                    val picked = listOf("ascii", "hAnsi", "eastAsia", "cs")
+                        .mapNotNull { attrByLocalName(child, it)?.trim()?.takeIf { v -> v.isNotEmpty() } }
+                        .firstOrNull()
+                    if (picked != null) fontFamily = picked
+                }
+            }
+        }
+        return DomRunStyle(
+            bold = b == true || bCs == true,
+            italic = i == true || iCs == true,
+            underline = underline,
+            strike = strike,
+            color = color,
+            fontSizePt = fontSize,
+            highlight = highlight,
+            fontFamily = fontFamily,
+        )
+    }
+
+    private fun parseHalfPointSize(el: Element): Float? {
+        val raw = attrByLocalName(el, "val")?.trim() ?: return null
+        val halfPoints = raw.toFloatOrNull() ?: return null
+        if (halfPoints <= 0f) return null
+        return halfPoints / 2f
+    }
+
+    private fun fallbackMathText(p: XWPFParagraph): String {
+        val xml = runCatching { p.getCTP().xmlText() }.getOrNull() ?: return ""
+        if (!xml.contains("oMath")) return ""
+        return mathTextRe.findAll(xml).joinToString("") { decodeXmlEntities(it.groupValues[1]) }
+    }
+
+    private fun decodeXmlEntities(s: String): String {
+        if (!s.contains('&')) return s
+        return xmlEntityRe.replace(s) { m ->
+            val e = m.groupValues[1]
+            when {
+                e.startsWith("#x", ignoreCase = true) -> e.substring(2).toIntOrNull(16)?.let { String(Character.toChars(it)) } ?: m.value
+                e.startsWith("#") -> e.substring(1).toIntOrNull()?.let { String(Character.toChars(it)) } ?: m.value
+                e == "lt" -> "<"
+                e == "gt" -> ">"
+                e == "amp" -> "&"
+                e == "quot" -> "\""
+                e == "apos" -> "'"
+                else -> m.value
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ POI run fallback + images
+
+    private fun collectRunText(
         run: XWPFRun,
         hyperlink: Boolean,
         runs: MutableList<DocxRun>,
-        images: MutableList<DocxImage>,
     ) {
         val text = runCatching { run.text() }.getOrNull().orEmpty()
         if (text.isNotEmpty()) {
@@ -273,9 +550,13 @@ object DocxPreview {
                     highlight = highlight,
                     fontFamily = fontFamily,
                     hyperlink = hyperlink,
+                    math = false,
                 ),
             )
         }
+    }
+
+    private fun collectRunImages(run: XWPFRun, images: MutableList<DocxImage>) {
         val pictures = runCatching { run.embeddedPictures }.getOrNull().orEmpty()
         for (pic in pictures) {
             val data = runCatching { pic.pictureData?.data }.getOrNull() ?: continue

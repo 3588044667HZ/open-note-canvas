@@ -77,6 +77,7 @@ import java.util.Locale
 
 private sealed interface CloudDialogState {
     data object NewFolder : CloudDialogState
+    data object NewMarkdown : CloudDialogState
     data class RenameFolder(val folder: LibraryFolder) : CloudDialogState
     data class RenameFile(val file: LibraryFile) : CloudDialogState
     data class Move(val target: CloudMoveTarget) : CloudDialogState
@@ -221,6 +222,7 @@ fun CloudLibraryScreen(
                         FolderActionsRow(
                             onNewFolder = { dialog = CloudDialogState.NewFolder },
                             onUpload = { uploadPicker.launch(arrayOf("*/*")) },
+                            onNewMarkdown = { dialog = CloudDialogState.NewMarkdown },
                         )
                         BreadcrumbRow(ui, state)
                         FolderContent(
@@ -276,6 +278,17 @@ fun CloudLibraryScreen(
             onConfirm = {
                 dialog = null
                 state.createFolder(it)
+            },
+        )
+        CloudDialogState.NewMarkdown -> CloudTextInputDialog(
+            title = "New Markdown",
+            label = "File name",
+            initialValue = "",
+            confirmLabel = "Create",
+            onDismiss = { dialog = null },
+            onConfirm = {
+                dialog = null
+                state.createMarkdown(it)
             },
         )
         is CloudDialogState.RenameFolder -> CloudTextInputDialog(
@@ -464,7 +477,11 @@ private fun CloudTabs(ui: CloudLibraryUiState, state: CloudLibraryState) {
 }
 
 @Composable
-private fun FolderActionsRow(onNewFolder: () -> Unit, onUpload: () -> Unit) {
+private fun FolderActionsRow(
+    onNewFolder: () -> Unit,
+    onUpload: () -> Unit,
+    onNewMarkdown: () -> Unit,
+) {
     Row(
         Modifier
             .fillMaxWidth()
@@ -474,6 +491,7 @@ private fun FolderActionsRow(onNewFolder: () -> Unit, onUpload: () -> Unit) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         FilledTonalButton(onClick = onNewFolder) { Text("New Folder") }
+        FilledTonalButton(onClick = onNewMarkdown) { Text("New Markdown") }
         Button(onClick = onUpload) { Text("Upload") }
         Text(
             text = "Allowed: doc, docx, ppt, pptx, pdf, txt, md, markdown · max 500MB",
@@ -542,7 +560,7 @@ private fun FolderContent(
             }
             !hasItems -> CloudEmptyBox(
                 Modifier.weight(1f).fillMaxWidth(),
-                hint = "This folder is empty.\nUse New Folder or Upload to add content.",
+                hint = "This folder is empty.\nUse New Folder, New Markdown or Upload to add content.",
             )
             else -> {
                 if (ui.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -717,11 +735,14 @@ private fun CloudFolderRow(
     onMove: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth()) {
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick),
+    ) {
         Row(
             Modifier
                 .fillMaxWidth()
-                .clickable(onClick = onClick)
                 .padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
