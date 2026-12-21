@@ -13,6 +13,13 @@ val CanvasBg = Color(0xFFEEF1F5)
 val AccentTeal = Color(0xFF0D9488)
 val DangerRed = Color(0xFFDC2626)
 val MutedText = Color(0xFF64748B)
+val SoftBlueBg = Color(0xFFEFF6FF)
+val SoftGreenBg = Color(0xFFECFDF5)
+val SoftRedBg = Color(0xFFFEF2F2)
+val SoftAmberBg = Color(0xFFFFFBEB)
+val GreenText = Color(0xFF166534)
+val AmberText = Color(0xFF92400E)
+val RedText = Color(0xFF991B1B)
 
 @Composable
 fun OpenNoteTheme(content: @Composable () -> Unit) {

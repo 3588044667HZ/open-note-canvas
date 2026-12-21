@@ -23,12 +23,25 @@ import com.opennote.canvas.core.newId
 import com.opennote.canvas.core.toJson
 import app.cash.sqldelight.db.SqlDriver
 import data.AssetManager
+import data.CloudLibraryController
 import data.ExportZipResult
 import data.ImportZipResult
 import data.ImagePayload
 import data.LibraryTransfer
+import data.MAX_PDF_IMPORT_PAGES
+import data.PDF_IMPORT_SECTION_TITLE
 import data.PdfExport
+import data.PdfImportProgress
+import data.PdfNotebookImportResult
 import data.PdfPageLink
+import data.PdfUtil
+import data.pdfImportPlan
+import data.pdfImportSuccessMessage
+import data.pdfNotebookTitle
+import data.pdfPageOrderKey
+import data.pdfPageTitle
+import data.pdfPageWorldSize
+import data.pdfSectionOrderKey
 import data.ServerExtras
 import data.TreeMerger
 import data.TreeReconciler
@@ -91,6 +104,8 @@ class AppController(val paths: AppPaths) {
     private val driver: SqlDriver
     val store: LocalStore
     val assets: AssetManager
+    private val cloudLibraryDelegate = lazy { CloudLibraryController(this) }
+    val cloudLibrary: CloudLibraryController by cloudLibraryDelegate
 
     private var repo: CanvasRepository? = null
     private var pollJob: Job? = null
@@ -593,6 +608,109 @@ class AppController(val paths: AppPaths) {
         reloadFromStore()
     }
 
+    /**
+     * Imports PDF bytes as a new local Canvas notebook: one section "PDF" and one page per PDF page
+     * (first [maxPages] pages at most), each with the rendered page PNG as background asset.
+     * Returns a failure result (and creates nothing) for empty/corrupt/zero-page PDFs.
+     */
+    suspend fun importPdfAsNotebook(
+        pdfBytes: ByteArray,
+        fileName: String,
+        maxPages: Int = MAX_PDF_IMPORT_PAGES,
+        onProgress: (PdfImportProgress) -> Unit = {},
+    ): PdfNotebookImportResult {
+        val displayName = fileName.trim().ifBlank { "document.pdf" }
+        fun failed(msg: String, total: Int = 0) = PdfNotebookImportResult(
+            ok = false,
+            title = pdfNotebookTitle(displayName),
+            totalPages = total,
+            message = msg,
+            error = msg,
+        )
+        if (pdfBytes.isEmpty()) return failed("PDF is empty: $displayName")
+        val r = repo ?: return failed("Pair this device before importing Cloud Library PDFs as canvas notes.")
+        val cfg = config
+        val outcome = withContext(Dispatchers.IO) {
+            val total = runCatching { PdfUtil.pageCount(pdfBytes) }.getOrElse { e ->
+                return@withContext failed("Could not read PDF \"$displayName\": ${e.message ?: e.javaClass.simpleName}")
+            }
+            val plan = pdfImportPlan(total, maxPages)
+            if (plan.importPages <= 0) {
+                return@withContext failed(
+                    if (total <= 0) "PDF \"$displayName\" has no pages" else "PDF import limit is 0 pages",
+                    total,
+                )
+            }
+            val title = pdfNotebookTitle(displayName)
+            onProgress(PdfImportProgress("Importing PDF…", 0, plan.importPages))
+            val imported = runCatching { assets.importPdf(pdfBytes, displayName) }.getOrElse { e ->
+                return@withContext failed(
+                    "Could not import PDF \"$displayName\": ${e.message ?: e.javaClass.simpleName}",
+                    total,
+                )
+            }
+            val pngRefs = ArrayList<AssetRef>(plan.importPages)
+            pngRefs.add(imported.pngRef)
+            onProgress(PdfImportProgress("Rendering PDF pages…", 1, plan.importPages))
+            for (i in 1 until plan.importPages) {
+                val ref = assets.renderPdfPage(imported.pdfSha, i)
+                    ?: return@withContext failed("Could not render PDF page ${i + 1} of \"$displayName\"", total)
+                pngRefs.add(ref)
+                onProgress(PdfImportProgress("Rendering PDF pages…", i + 1, plan.importPages))
+            }
+            var notebookId: String? = null
+            try {
+                val nb = r.createNotebook(title)
+                notebookId = nb.id
+                repairNotebookRevision(r, nb.id)
+                val sec = r.createSection(nb.id, PDF_IMPORT_SECTION_TITLE, orderKey = pdfSectionOrderKey())
+                repairSectionRevision(r, nb.id, sec.id)
+                val pageIds = ArrayList<String>(pngRefs.size)
+                val backgroundShas = ArrayList<String>(pngRefs.size)
+                for ((i, ref) in pngRefs.withIndex()) {
+                    val (w, h) = pdfPageWorldSize(ref.pixelWidth, ref.pixelHeight)
+                    val pg = r.createPage(
+                        sectionId = sec.id,
+                        title = pdfPageTitle(i),
+                        orderKey = pdfPageOrderKey(i),
+                        canvasId = nb.id,
+                        width = w,
+                        height = h,
+                    )
+                    repairPageRevision(r, nb.id, pg.id)
+                    r.setPageBackground(nb.id, pg.id, ref.sha256)
+                    runCatching { ServerExtras.updatePageBackground(normalizeUrl(cfg.serverUrl), cfg.token, pg.id, ref.sha256) }
+                    pageIds.add(pg.id)
+                    backgroundShas.add(ref.sha256)
+                }
+                onProgress(PdfImportProgress("Finalizing notebook…", plan.importPages, plan.importPages))
+                PdfNotebookImportResult(
+                    ok = true,
+                    notebookId = nb.id,
+                    sectionId = sec.id,
+                    firstPageId = pageIds.firstOrNull(),
+                    pageIds = pageIds,
+                    backgroundShas = backgroundShas,
+                    pdfAssetSha = imported.pdfSha,
+                    title = title,
+                    importedPages = pageIds.size,
+                    totalPages = total,
+                    truncated = plan.truncated,
+                    message = pdfImportSuccessMessage(title, pageIds.size, total),
+                )
+            } catch (e: CancellationException) {
+                if (notebookId != null) runCatching { r.deleteNotebook(notebookId) }
+                throw e
+            } catch (e: Throwable) {
+                if (notebookId != null) runCatching { r.deleteNotebook(notebookId) }
+                failed("Could not create notebook \"$title\": ${e.message ?: e.javaClass.simpleName}", total)
+            }
+        }
+        reloadFromStore()
+        message = if (outcome.ok) outcome.message else outcome.error
+        return outcome
+    }
+
     // ------------------------------------------------------------ export/import
 
     suspend fun exportLibraryZip(dest: File, notebookId: String? = null): ExportZipResult? {
@@ -653,6 +771,7 @@ class AppController(val paths: AppPaths) {
     fun close() {
         pollJob?.cancel()
         scope.cancel()
+        if (cloudLibraryDelegate.isInitialized()) runCatching { cloudLibrary.close() }
         assets.close()
         runCatching { driver.close() }
     }

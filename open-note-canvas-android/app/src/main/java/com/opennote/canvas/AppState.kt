@@ -18,12 +18,14 @@ import com.opennote.canvas.core.CanvasObject
 import com.opennote.canvas.core.CanvasOp
 import com.opennote.canvas.core.CanvasPage
 import com.opennote.canvas.core.CanvasRepository
+import com.opennote.canvas.core.LibraryFile
 import com.opennote.canvas.core.ObjectKind
 import com.opennote.canvas.core.OpPayloads
 import com.opennote.canvas.core.OpType
 import com.opennote.canvas.core.RectI
 import com.opennote.canvas.core.Revision
 import com.opennote.canvas.core.SyncProtocol
+import com.opennote.canvas.core.effectivePreviewKind
 import com.opennote.canvas.core.newId
 import com.opennote.canvas.core.openAndroidStore
 import com.opennote.canvas.core.sha256Hex
@@ -47,9 +49,13 @@ import com.opennote.canvas.data.guessMime
 import com.opennote.canvas.data.normalized
 import com.opennote.canvas.data.tableHeightOf
 import com.opennote.canvas.data.tableWidthOf
+import com.opennote.canvas.library.CloudLibraryState
+import com.opennote.canvas.library.PdfNotebookImport
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
@@ -59,13 +65,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToLong
 
 data class TextRequest(val x: Float, val y: Float, val kind: ObjectKind)
 
 data class PdfImport(val file: File, val bytes: ByteArray, val mime: String, val pageCount: Int)
+
+private data class RenderedPdfPageFile(val file: File, val width: Int, val height: Int)
+
+private data class RenderedPdfSet(val totalPages: Int, val pages: List<RenderedPdfPageFile>)
 
 private data class SyncSummary(
     val ok: Boolean,
@@ -89,6 +101,13 @@ class AppState(context: Context) {
     val store = openAndroidStore(appContext, "canvas.db")
     val assets = AssetStore(appContext)
     val exporter = ExportManager(appContext, store, assets)
+    val cloudLibrary = CloudLibraryState(
+        context = appContext,
+        session = session,
+        scope = scope,
+        io = io,
+        onUnauthorized = { handleLibraryUnauthorized() },
+    )
 
     var repo: CanvasRepository? = null
         private set
@@ -133,6 +152,12 @@ class AppState(context: Context) {
     var pendingText by mutableStateOf<TextRequest?>(null)
     var pendingPdf by mutableStateOf<PdfImport?>(null)
     var exporting by mutableStateOf(false)
+        private set
+    var pdfImporting by mutableStateOf(false)
+        private set
+    var pdfImportFileId by mutableStateOf<String?>(null)
+        private set
+    var pdfImportProgress by mutableStateOf<String?>(null)
         private set
 
     private var pollJob: Job? = null
@@ -213,6 +238,7 @@ class AppState(context: Context) {
             }
             result.onSuccess { (pairResult, resolvedDeviceId, remoteTree) ->
                 session.savePair(normalizedUrl, pairResult.token, resolvedDeviceId, finalName)
+                cloudLibrary.reset()
                 loadSessionState()
                 setupRepo()
                 mergeRemoteTree(remoteTree)
@@ -234,6 +260,7 @@ class AppState(context: Context) {
         session.clearPair()
         repo = null
         paired = false
+        cloudLibrary.reset()
         openPageId = null
         openNotebookId = null
         openSectionId = null
@@ -245,6 +272,11 @@ class AppState(context: Context) {
         syncStatus = "Not synced yet"
         refreshLocal()
         message = "Unpaired. Local data stays on this device."
+    }
+
+    private fun handleLibraryUnauthorized() {
+        unpair()
+        message = "Session expired (401). Please pair again. Local notes stay on this device."
     }
 
     fun refreshDeviceName() {
@@ -941,6 +973,189 @@ class AppState(context: Context) {
                 uploadAssetAsync(pdfSha)
                 message = "PDF page ${pageIndex + 1}/${pending.pageCount} set as background"
             }.onFailure { message = "PDF import failed: ${it.message}" }
+        }
+    }
+
+    // -------------------------------------------------- library PDF -> notebook
+
+    /**
+     * Downloads a Cloud Library PDF with the session token and imports it as an independent Canvas
+     * notebook: one section "PDF" + one page per PDF page (up to [PdfNotebookImport.MAX_IMPORT_PAGES]),
+     * each page rendered at 1190px wide as a PNG background asset. The PdfRenderer is opened once for
+     * all pages; assets go into AssetStore/LocalStore and are uploaded via the existing asset queue.
+     * The new notebook's first page is opened in the editor on success; failures clean up the
+     * partially created notebook and never create an empty notebook for unreadable/0-page PDFs.
+     */
+    fun importLibraryPdfAsNotebook(file: LibraryFile) {
+        if (pdfImporting) {
+            message = "A PDF import is already in progress"
+            return
+        }
+        if (!PdfNotebookImport.isPdfFile(file.name, file.ext, file.effectivePreviewKind)) {
+            message = "Only PDF files can be opened as canvas notes"
+            return
+        }
+        val r = repo
+        if (r == null) {
+            message = "Pair with a server before importing library PDFs"
+            return
+        }
+        val displayName = file.name.ifBlank { file.originalName }
+        pdfImporting = true
+        pdfImportFileId = file.id
+        pdfImportProgress = "Downloading PDF..."
+        scope.launch {
+            var tempPdf: File? = null
+            var tempDir: File? = null
+            var createdNotebookId: String? = null
+            val lastPct = AtomicInteger(-1)
+            try {
+                val pdf = withContext(io) {
+                    cloudLibrary.preparePdfPreview(file) { written, total ->
+                        if (total > 0L) {
+                            val pct = ((written * 100L) / total).toInt().coerceIn(0, 100)
+                            if (lastPct.getAndSet(pct) != pct) {
+                                scope.launch { if (pdfImporting) pdfImportProgress = "Downloading PDF... $pct%" }
+                            }
+                        }
+                    }
+                }
+                tempPdf = pdf
+
+                pdfImportProgress = "Rendering pages..."
+                val baseMillis = System.currentTimeMillis()
+                val orderSeq = orderCounter.incrementAndGet()
+                val renderDir = File(appContext.cacheDir, "pdf-import-$baseMillis-$orderSeq")
+                tempDir = renderDir
+                val rendered = withContext(io) { renderPdfPagesToFiles(pdf, renderDir) }
+                val totalPages = rendered.totalPages
+                val pages = rendered.pages
+                if (pages.isEmpty()) error("PDF has no pages")
+
+                pdfImportProgress = "Creating notebook..."
+                val existingTitles = tree.map { it.title.trim() }.toSet()
+                val title = PdfNotebookImport.notebookTitle(displayName, existingTitles)
+                val notebookId = newId()
+                createdNotebookId = notebookId
+                val nb = withContext(io) { r.createNotebook(title, id = notebookId) }
+                refreshLocal()
+                val sec = withContext(io) {
+                    r.createSection(nb.id, PdfNotebookImport.SECTION_TITLE, orderKey = nextOrderKey())
+                }
+                refreshLocal()
+
+                var firstPageId: String? = null
+                var created = 0
+                for ((index, pageFile) in pages.withIndex()) {
+                    pdfImportProgress = "Importing page ${index + 1}/${pages.size}..."
+                    val pngRef = withContext(io) {
+                        val bytes = pageFile.file.readBytes()
+                        val sha = sha256Hex(bytes)
+                        assets.saveBytes(sha, bytes)
+                        val ref = AssetRef(
+                            sha256 = sha,
+                            mime = "image/png",
+                            size = bytes.size.toLong(),
+                            pixelWidth = pageFile.width,
+                            pixelHeight = pageFile.height,
+                        )
+                        store.upsertAsset(ref, assets.file(sha).absolutePath)
+                        ref
+                    }
+                    runCatching { pageFile.file.delete() }
+                    val createdPage = withContext(io) {
+                        r.createPage(
+                            sectionId = sec.id,
+                            title = PdfNotebookImport.pageTitle(index + 1),
+                            orderKey = PdfNotebookImport.orderKeyFor(baseMillis, orderSeq, index),
+                            canvasId = nb.id,
+                            width = pngRef.pixelWidth.toLong(),
+                            height = pngRef.pixelHeight.toLong(),
+                        )
+                    }
+                    r.setPageBackground(nb.id, createdPage.id, pngRef.sha256)
+                    if (firstPageId == null) firstPageId = createdPage.id
+                    created++
+                }
+
+                val first = firstPageId ?: error("No pages were imported")
+                refreshLocal()
+                openPage(nb.id, sec.id, first)
+                message = PdfNotebookImport.resultMessage(created, totalPages)
+                // Existing sync path uploads pending assets sequentially (uploadPendingAssets) and
+                // pushes the create/set_background outbox ops; polling retries if a sync is running.
+                if (paired && !syncing) syncNow()
+            } catch (e: CancellationException) {
+                cleanupFailedImport(createdNotebookId)
+                throw e
+            } catch (t: Throwable) {
+                cleanupFailedImport(createdNotebookId)
+                runCatching { refreshLocal() }
+                if (paired) {
+                    message = "PDF import failed: ${t.message ?: t::class.simpleName ?: "unknown error"}"
+                }
+            } finally {
+                pdfImporting = false
+                pdfImportFileId = null
+                pdfImportProgress = null
+                tempPdf?.let { f -> runCatching { f.delete() } }
+                tempDir?.let { d ->
+                    runCatching { d.listFiles()?.forEach { it.delete() } }
+                    runCatching { d.delete() }
+                }
+            }
+        }
+    }
+
+    private suspend fun cleanupFailedImport(notebookId: String?) {
+        val id = notebookId ?: return
+        withContext(NonCancellable + io) {
+            runCatching { repo?.deleteNotebook(id) }
+        }
+    }
+
+    /** Opens the PDF once with PdfRenderer and writes each page as a PNG file (bounded memory). */
+    private fun renderPdfPagesToFiles(pdf: File, outDir: File): RenderedPdfSet {
+        val pfd = ParcelFileDescriptor.open(pdf, ParcelFileDescriptor.MODE_READ_ONLY)
+        val renderer = try {
+            PdfRenderer(pfd)
+        } catch (t: Throwable) {
+            runCatching { pfd.close() }
+            throw t
+        }
+        try {
+            val total = renderer.pageCount
+            if (total <= 0) error("PDF has no pages")
+            val count = PdfNotebookImport.importPageCount(total)
+            if (count <= 0) error("PDF has no pages")
+            if (!outDir.exists() && !outDir.mkdirs()) error("Cannot prepare PDF import cache")
+            val pages = ArrayList<RenderedPdfPageFile>(count)
+            for (i in 0 until count) {
+                val page = renderer.openPage(i)
+                try {
+                    val (w, h) = PdfNotebookImport.renderDimensions(page.width, page.height)
+                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    try {
+                        bmp.eraseColor(android.graphics.Color.WHITE)
+                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        val dest = File(outDir, "page-${i + 1}.png")
+                        FileOutputStream(dest).use { out ->
+                            if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, out)) {
+                                error("Failed to encode page ${i + 1}")
+                            }
+                        }
+                        pages.add(RenderedPdfPageFile(dest, w, h))
+                    } finally {
+                        bmp.recycle()
+                    }
+                } finally {
+                    runCatching { page.close() }
+                }
+            }
+            return RenderedPdfSet(total, pages)
+        } finally {
+            runCatching { renderer.close() }
+            runCatching { pfd.close() }
         }
     }
 

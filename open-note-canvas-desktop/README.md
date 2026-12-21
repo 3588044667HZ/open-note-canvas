@@ -9,6 +9,7 @@ Windows / macOS 桌面客户端（Compose Multiplatform Desktop，JVM 17）。�
 - Kotlin 2.4.21 + Compose Multiplatform 1.13.0（Material 3）+ `org.jetbrains.kotlin.plugin.compose`
 - 渲染：Compose `Canvas` / Skiko（`Image.makeFromEncoded(...).toComposeImageBitmap()`）
 - PDF：Apache PDFBox 3.0.3（渲染 PDF 页为 PNG 背景；导出 PDF 时绘制笔迹/图形/文本/截图）
+- Word / PPTX 预览：Apache POI `poi-ooxml:5.3.0`（客户端离线解析 `.docx` 与 `.pptx`/XSLF，不联网）
 - 本地：SQLDelight JVM（`openJvmStore` / `createJvmDriver`，SQLite 文件）
 - 网络：Ktor Client CIO 3.0.0 + kotlinx-serialization-json 1.9.0 + kotlinx-coroutines 1.10.2
 - 打包：Compose nativeDistributions（Windows `packageMsi`，macOS `packageDmg`）
@@ -74,6 +75,92 @@ cd F:\open-note-workspace\projects\open-note-canvas-desktop
      校验页/对象/资源完整还原（含移动后的表格/列表 payload 与 rect）
   12. `rename.synced` / `softdelete.page.synced` / `softdelete.section.synced`：重命名与软删除（op + 服务端 API）同步到第二台设备
   13. `localstore.reopen`：关闭后重新打开 `desktop.db`，数据仍在
+  14. Cloud Library（core `LibraryApi` 真实 API 自测，复用同一私有临时服务/数据）：`cloud.folder.create` /
+      `cloud.folder.rename.move`（建/重命名/移动文件夹）、`cloud.upload.multichunk`（>4MB 多分片 + `uploadResume`
+      `haveBlocks` 续传 + complete）、`cloud.upload.instant`（`exists=true` 秒传）、`cloud.search.index`（等待后台索引后
+      按正文/文件夹名搜索命中 + excerpt/folderPath）、`cloud.file.open.recent.favorite.rename.move`、
+      `cloud.download.verify`、`cloud.replace.upload` / `cloud.replace.reindex`（替换上传 rev+1、过期 rev 409、
+      旧索引失效、新索引命中）、`cloud.trash.file.restore` / `cloud.trash.file.purge`、
+       `cloud.trash.folder.restore` / `cloud.trash.folder.purge.release`（彻底删除文件夹时内部文件保留为未归档回到根目录）/
+      `cloud.trash.empty`、`cloud.unauthorized.401`（无效 token → `ApiException(code=10401)`）
+  15. PDF 标注（阶段 2）：
+      - `annotation.select.*` / `annotation.geometry.clamp` / `annotation.ink.filter` / `annotation.anchor.roundtrip` /
+        `annotation.id.palette.constants`：纯函数文本选择（多行、中文、部分选择、空选/中心点语义）、ink 点过滤与短笔画拒绝、
+        anchor JSON 往返、id 正则与 5 色调色板/透明度/线宽常量
+      - `pdf.textlayer.extract` / `pdf.textlayer.aligned.render` / `pdf.textlayer.fancy`：PDFBox 生成中英文两行测试 PDF，
+        校验文本片段非空且 rect 在 0..1、行序正确、与 PDFRenderer 渲染页像素对齐；本机存在 `Fancy_Word_MCP_Demo.pdf` 时额外校验首页
+      - `cloud.annotation.*`：core `LibraryApi` 真实联调（保存 highlight/ink/note/bookmark → 列表排序与 anchor JsonObject →
+        更新 rev 1→2 与过期 rev/错误 sha 409 → 删除幂等与 404 → clear → 替换上传后旧 sha 隐藏/旧 sha 保存 409/新 sha 可标注 → 401）
+  16. 导出带标注 PDF（阶段 2.1）：
+      - `pdf.export.name`：`exportAnnotatedName` 去 `.pdf`（大小写不敏感）+ ` (annotated).pdf`，无后缀直接追加
+      - `pdf.export.geometry`：纯函数 `normPointToPdfUser` / `normRectToPdfUserSpace`（crop box 偏移 + `/Rotate` 0/90/180/270 反变换）
+      - `pdf.export.basic` / `pdf.export.pixels` / `pdf.export.note` / `pdf.export.outline`：合成含中英文文本的两页 PDF +
+        highlight/underline/strikeout/ink/note/bookmark（每页多个书签加序号）导出后用 PDFBox 重新加载：页数/原文本保留、
+        输入字节未变、渲染像素采样校验各标注颜色落在预期归一化区域（含高亮下文字仍可读）、note 标准 `PDAnnotationText`
+        的 `/Contents` 与 `/T=Note`、大纲条目与目标页索引
+      - `pdf.export.empty` / `pdf.export.failure.cleanup`：无标注导出合法副本；非法输入失败时不残留半成品/临时文件
+      - `pdf.export.rotation.90` / `.180` / `.270`：`/Rotate` 页面在显示坐标放置 ink/highlight，导出渲染校验正确旋转位置像素
+        且未旋转的错误位置保持空白
+      - `pdf.export.annotations.api`：用真实 `LibraryApi` 保存的标注（highlight/ink/note/bookmark）联调导出并校验 note 内容/大纲/原文字
+  17. 标注体验补全 1（阶段 2.2，Undo/Redo + Eraser + Edit Note，当时共 127 项检查）：
+      - `annotation.erase.rect` / `.ink` / `.note` / `.bookmark.excluded` / `.nearest`：橡皮擦命中纯函数测试
+        （highlight/underline/strikeout 在 rect 内/容差内/外，ink 近/端点/远及线宽阈值 `max(0.015,(width/pageWidthPt)*1.5)`，
+        note 距离阈值 0.035 与页面纵横比换算，bookmark 永不命中，多命中时选距离最近者）
+      - `annotation.history.stack`：历史栈纯逻辑（Create/Delete/EditNote 动作；push 清空 redo；连续 undo/redo 指针移动；
+        max 3 与默认上限 50；clear/空栈边界）
+      - `annotation.ux.*`：`PdfReaderController` + 真实私有服务联调：加载后创建 ink → Undo（服务端消失）→ Redo（同 id 复活 rev=3）
+        → 删除 → Undo（同 id 复活）→ 新建 note 清空 redo → EditNote（仅改 note，rev+1，其余字段不变）→ Undo/Redo 文本与 rev 正确
+        → Eraser 未命中不发请求/命中删除 note → Undo 复活（保留编辑后文本）→ 外部修改导致编辑/Undo 409 时本地列表与历史栈不变并提示
+        → Refresh 加载外部状态并清空历史 → 书签创建/关闭删除与连续 Undo → Clear all 清空历史且不入栈 → sha 不一致时禁止所有修改
+  18. Reader 导航与缩放增强（阶段 2.3：缩略图 / 内置大纲 / 缩放平移，当前共 142 项检查，新增 15 项）：
+      - `reader.viewport.fit` / `.zoom.pan` / `.clamp` / `.zoom.limits`：`PageViewport` 纯函数测试——fit 居中与显示页矩形、
+        zoom=1/2/3 + pan 偏移下 `toNorm`/`toViewport`/`viewportToNorm`/`normToViewport` 往返误差 < 1e-3、
+        `clampPan` 边界（zoom=1 强制 0；zoom=2/3 按每轴最大偏移 clamp；NaN/Inf 归零；页面某轴仍小于视口时该轴锁定 0）、
+        zoom 1..4 步进 1.25 与越界 clamp、`readerRenderSpec`（fit 1600/2200/4MP，zoom>1 目标 1600×zoom 上限 3200/8MP）
+      - `pdf.outline.parse` / `.empty` / `.limits.flatten`：PDFBox 生成含 3 层嵌套（Chapter 1 → Section 1.1/1.2 → Sub 1.2.1、Chapter 2）
+        及无目标条目的测试 PDF → `parsePdfOutline` 返回标题/页索引/children 并跳过无效目标；无大纲 PDF 返回空；
+        `parsePdfOutline(doc, maxEntries=3, maxDepth=1)` 数量/深度上限；`flattenPdfOutline` 深度与折叠；
+        无效/缺失/命名目标不存在的大纲条目被跳过、其有效子条目提升到上层且不抛异常
+      - `pdf.thumbnail.render`：`PdfDocument.renderThumbnail` 生成第 1/2 页缩略图（144×96，纵横比 1.500 与原页 300:200 一致），
+        以及 zoom=4 高分辨率渲染尺寸/像素上限（`<= 3200` 边长、`<= 8MP`）且大于 fit 渲染宽度
+      - `reader.nav.initial` / `.zoom.pan` / `.pan.ignores.annotate` / `.page.reset` / `.thumbnail` / `.zoom.rerender` / `.reset.fit`：
+        `PdfReaderController` + 真实私有服务联调：初始 zoom=1/pan=0/空大纲；连续 zoomIn 到 1.5625 与 4.0 上限；
+        `panBy` 在 1000×800 视口按页面 420×297pt clamp 到 `(±1500, ±1014.29)`；zoom=4 重渲染位图宽 3200；
+        `zoomOut` 到底归 1 且 pan 清零；工具 PAN 下调用文本标注创建不产生/不发请求；带 pan 切页后 zoom/pan 重置且新页渲染；
+        `requestThumbnail(0/1)` 惰性生成 144px 宽缩略图（重复请求去重）；zoom=1.5625 重渲染位图宽 2500（> fit 1600）；
+        `resetZoom` 回到 fit 并重渲染为 fit 分辨率
+  19. 统一搜索 + 图书馆 PDF 作为画布笔记打开（阶段 3）：
+      - `search.notes.*`（`UnifiedNoteSearch.kt` 纯函数）：notebook 标题匹配（大小写不敏感/trim/跳过已删除 notebook 与 page）、
+        page 标题匹配与 `path="Notebook / Section"`、中文 notebook/page/TEXT/STICKY 文本、LIST/CHECKLIST 条目、TABLE 单元格文本、
+        未知 payload/坏 JSON/STROKE 安全跳过、snippet（命中前 40 + 后 60 字符，空白折叠，首尾 `…`）、
+        `limit=50` 与自定义 limit/0、page 标题命中排在内容命中前、无命中/空查询返回空
+      - `search.library.indexed` / `search.unified.notes_and_library` / `.folder_and_notes` / `.page_title_clear`：
+        私有服务上传 txt+pdf 到 `Unified Search Docs` 文件夹并等待索引 → `UnifiedSearchController` 同时返回 Notes 命中
+        （本地页面内容/标题与 notebook）和 Cloud Library 命中（`LibraryApi.search` 文件夹 `path`、文件 `excerpt`/`folderPath`）；
+        清空查询重置两个区块
+      - `search.unified.stale.discarded` / `.library_error_isolated` / `.unpaired_hint` / `.retry`：
+        慢的旧 Library 请求在第二次搜索后被丢弃；Library 抛错时 Notes 仍返回且 Library 区块单独显示错误；
+        未配对不请求 Library 并提示配对；失败后非强制重复搜索被跳过，`force=true` 重试成功
+      - `import.pdf.only_pdf` / `.naming` / `.limit_plan` / `.pages_meta`：仅 PDF 判定（previewKind/ext/name）；标题去 `.pdf`
+        （大小写不敏感、trim，空则 `Imported PDF`）；`MAX_PDF_IMPORT_PAGES=100` 计划（101 → 导入前 100 + truncated）；
+        `Page N` 标题、严格递增 `orderKey`、`pixel×0.75` 页面世界尺寸、超限提示文案
+      - `import.pdf.notebook` / `.backgrounds_assets` / `.open_first_page` / `.outbox_sync` / `.library_untouched`：
+        上传 2 页测试 PDF 到 library → `CloudLibraryController.openPdfAsCanvasNote` 下载并导入（重复触发被忽略）→
+        新 notebook “Unified Import Test” + 1 个 “PDF” section + 2 页（`orderKey` 递增、尺寸 420×297、背景非空）；
+        两个不同 PNG 背景资产本地存在且 sha256/尺寸注册一致、原 PDF 资产保留；`onOpenPage(notebookId, firstPageId)` 回调正确且
+        `LocalStore.getPage` 可读；导入后 outbox 有该 notebook 操作，`syncNow()` 后服务端树含 1 section/2 pages 且背景非空；
+        library 文件 sha/name/rev 与 annotations 未改动
+      - `import.pdf.bad_no_notebook`：坏 PDF / 空字节 / 仅 `%PDF-1.4` 头的文件返回失败且不创建 notebook
+  20. PPTX 预览（阶段 4，当前共 177 项检查，新增 9 项）：
+      - `pptx.file.preview_kind`：`.pptx`（按 ext / name / previewKind）`effectivePreviewKind="pptx"` 且 `canPreview=true`，
+        `previewKindLabel` 为 `PPTX preview (.pptx)`；`.ppt` 仍 `download` 且不可预览（`Download only`）；不算 PDF 导入文件
+      - `pptx.parse.slides.dimensions` / `pptx.parse.text.runs` / `pptx.parse.shapes` / `pptx.parse.table` / `pptx.parse.picture` /
+        `pptx.parse.slide2.limits`：POI 内存生成 2 页 960×540pt `.pptx`（标题+正文 run 含粗体/斜体/下划线/字号/颜色/字体/中文、
+        椭圆自选图形含填充/线色/线宽、带文字圆角矩形、连接线、2×3 表格含表头填充与字号、内嵌 PNG 图片、第二页中文文本）→
+        `PptxPreview.parse` 断言页数/尺寸/run 样式/表格单元格/图片字节与 mime/320×200 像素/所有 anchor 在 0..1 且 z 顺序保留；
+        `maxSlides=1` 上限截断；幻灯片上限 200、每页形状 500、预览 50MB 常量
+      - `pptx.parse.empty_presentation` / `pptx.parse.errors`：0 页演示文稿解析为 0 slides 不抛异常（视图显示空提示）；
+        空字节、非 pptx 文本、截断 ZIP、OLE2 魔数（加密/旧 .ppt）、>50MB 字节均抛 `PptxParseException` 且消息可读
 
 ## UI 离屏冒烟（`--smoke-ui`，可选）
 
@@ -82,7 +169,9 @@ cd F:\open-note-workspace\projects\open-note-canvas-desktop
 ```
 
 用 Compose `ImageComposeScene` 在无窗口/无显示器的情况下把三个界面真实渲染成 PNG
-（`build/ui-smoke/01-pair.png`、`02-library.png`、`03-editor.png`），并向编辑器画布发送合成鼠标拖拽事件：
+（`build/ui-smoke/01-pair.png`、`02-library.png`、`03-editor.png`、`04-pptx.png`、`05-pptx-empty.png`，其中 04/05 用离屏
+`PptxView` 渲染含中文/粗斜体下划线/圆角矩形/椭圆/星形/三角形/直线/表格/PNG 图片的幻灯片与空演示文稿，校验 `ui.pptx.render`），
+并向编辑器画布发送合成鼠标拖拽事件：
 验证 Pen 工具产生笔迹对象，再用 Select 工具拖拽预置的表格，确认 rect 平移且 payload 保留；
 预置对象包含带勾选项的 checklist、三角形、箭头与粗体/高亮文本，`editor.content.render` 校验这些内容进入最终画面；
 最终 `03-editor.png` 重新渲染为拖拽后的画面（含表格、列表、checklist、新图形、样式文本与 Inspector）。
@@ -130,6 +219,187 @@ macOS 上可用 `./gradlew packageDmg`（`nativeDistributions` 已配置 `Exe`�
 - Notebook 列表（卡片选中）+ Notebook 详情：Sections 卡片、Pages 列表
 - 新建 / 重命名 / 删除 Notebook、Section、Page（删除为软删除：本地 op 入队 + 服务端 DELETE，随后同步）
 - 打开 Page 进入编辑器；支持整库或单个 Notebook 导出 ZIP、导出 PDF、导入 ZIP
+- 顶栏 `Notes | Cloud Library` 顶层切换；Notes 页原有功能全部保留
+
+### 3b. Cloud Library（云端图书馆，阶段 1 基础阅读器）
+- 共用现有配对配置（`serverUrl` / `token` / `deviceId`），不新增第二套配对；所有请求经 core `LibraryApi`
+  （不另写网络层）；401（`ApiException.code == 10401`）自动 `unpair()` 清配对并回配对页提示，本机 Canvas 数据库保留
+- 视图：**All Files**（文件夹进入/面包屑，含根目录）、**Favorites**、**Recent**、**Trash**、**Search**
+  （450ms 防抖 + 回车/按钮；清空回全部文件；结果含文件夹 + 文件、`folderPath` / `excerpt`）
+- 文件夹：新建（当前目录）、重命名、移动（对话框选择根目录或 active 文件夹，排除自身及子孙，防环由后端兜底）、删除（移入回收站）
+- 文件：多选上传（`JFileChooser` 多选，4MB 分片、进度条、取消/重试/移除，`exists:true` 秒传，`haveBlocks` 续传，
+  完成后刷新队列与列表）、替换上传（确认覆盖 + 同扩展名校验 + `rev` + 服务端 409 msg 展示）、
+  下载（带 token 流式写盘，另存为确认覆盖，不把大文件读入 Compose 状态）、收藏/取消、重命名（保留扩展名）、移动、删除
+- 回收站：恢复、彻底删除（文件夹确认文案：内部文件会保留为未归档文件并放回根目录）、清空
+- 打开/预览/下载前调用 `POST /api/library/files/<id>/open`（失败忽略）记录最近
+- 前端校验：允许扩展名 `.doc .docx .ppt .pptx .pdf .txt .md .markdown`，单文件 ≤500MB，空文件/不支持类型提示
+- 预览（独立基础 Reader）：
+  - **PDF**：点击/预览进入带标注的 PDF Reader（见 3c；原只读 PDFBox 翻页分支保留为后备）；TXT/MD/Word 预览分支不变
+  - **TXT**：UTF-8(BOM 去除) → GB18030 → 容错解码，可滚动/可复制
+  - **Markdown**：只读安全渲染（标题/粗体/斜体/行内代码/代码块/列表/引用/分隔线/段落；链接仅 http/https，不执行原始 HTML、不联网）
+  - **Word `.docx`**：Apache POI 解析（标题/段落格式/表格/图片，50MB 上限，不联网）；`.doc/.ppt` 仅下载
+  - **PowerPoint `.pptx`**：Apache POI XSLF 原生 Compose 预览（见 3g；`.ppt` 仍仅下载）
+  - 预览弹窗均保留下载入口、加载/错误/重试/空状态
+
+### 3c. PDF 标注 Reader（阶段 2，Desktop）
+- 打开 Cloud Library 的 PDF 进入 `PdfAnnotationReaderDialog`（大对话框，全屏式布局；关闭/返回、文件名、下载原文件保留）；
+  预览/下载前仍调用 `/open`，关闭时释放 `PdfDocument` 并删除临时文件
+- 顶栏：**Undo / Redo**、下载、Export PDF；工具行：页码 `n / pageCount`、上一页/下一页、工具（**Highlighter / Underline / Strikeout / Pen / Note / Eraser**）、
+  5 色调色板（黄 `#FFD85A`、绿 `#A8E6A3`、蓝 `#9CCBFF`、粉 `#FFB3C7`、红 `#FF8A80`）、**Bookmark** 当前页开关、
+  **Annotations 面板**开关、**Refresh annotations**
+- 页面：整页 fit 渲染（PDFBox 3.0.3，按 crop box 与 `/Rotate` 处理显示尺寸），标注以归一化坐标 × 当前显示页矩形叠加绘制：
+  highlight 半透明填充（≤0.4）、underline 底边线、strikeout 中线、ink 圆头折线（线宽 = DTO `width` PDF 点 × 显示页宽px / 页宽pt）、
+  note 圆点标记；临时选框与临时墨迹实时绘制
+- 文本层（`data/PdfTextLayer.kt`）：PDFBox `PDFTextStripper` 子类按页收集 `TextPosition`，换算为左上原点 0..1 归一化坐标
+  （PDFBox 3 的 `xDirAdj/yDirAdj` 未应用页面旋转，代码显式按 90/180/270 变换），按行/词间隙聚合为文本片段并惰性缓存；
+  提取失败时降级提示“文本选择不可用”，仍可阅读/墨迹/便签/书签
+- 文本选择高亮：Highlighter/Underline/Strikeout 模式拖拽选框 → 纯函数 `selectTextFragments`（片段中心落入选框、按行聚类、
+  行内按 x 排序合并外接 rect、行间 `\n`、trim）→ 有文本立即 `LibraryApi.saveAnnotation`（kind、`anchor={"rects":[...]}`、quote、
+  当前颜色、highlight opacity=0.4 其它 1.0、width=2.5）；空选择提示不创建；409 提示文件已更新并禁用当前过期视图
+- Pen：按下-拖动-抬起收集归一化点（过滤过密点/过短笔画）保存为单条 `ink` 标注（`anchor={"strokes":[[[x,y],...]]}`）；
+  Note：点击页面 → 多行便签对话框 → 非空保存 `kind=note`（`anchor={"x":..,"y":..}`）；Bookmark：当前页已有则删除第一个，
+  否则创建 `kind=bookmark`（`anchor={}`）；失败不改变本地列表并提示
+- Annotations 面板：按页/created/id 排序列出（kind、页码、quote/note/ink 摘要），点击跳页、单条 note **Edit**（预填编辑）、单项删除、**Clear all**（确认后
+  `clearAnnotations`）、空状态；加载中/失败重试状态
+- 同步：打开 PDF 后调用 `LibraryApi.annotations(fileId)`；返回 `sha256` 与当前 `file.sha256` 不一致时提示内容已更新、不叠加/不允许保存；
+  支持 Refresh annotations；网络/404/409/401 走现有 Cloud Library 错误提示与 401 解除配对逻辑；不做离线 outbox
+- 导出带标注 PDF（阶段 2.1，`data/PdfExport.kt` + 顶栏 **Export PDF**）：
+  - 前置检查 PDF 已加载、`annotationsLoaded` 且无 `annotationsError`、`contentChanged=false`（否则提示并阻止，不静默导出缺标注文件）；
+    点击后经 `FilePick.saveFile("Export annotated PDF", exportAnnotatedName(file.name), listOf("pdf"))` 选择保存位置（默认 Downloads）
+  - 后台 IO 导出（`exporting` 状态置忙、禁用重复点击、顶部进度提示），成功显示保存路径、失败显示错误；原 **Download** 仍只下载原文件，
+    输入 PDF 文件/字节永不修改，失败清理临时文件、原子替换目标文件
+  - PDFBox 3 追加内容流（`AppendMode.APPEND`，保留原页数/内容/文本层）：highlight 用 `PDExtendedGraphicsState` 非/描边 alpha
+    （≤0.4）填充 rect、underline 画 rect 显示底边线、strikeout 画显示垂直中线、ink 按 strokes 折线（线宽=`width` 点、圆头圆角）、
+    note 画可见圆形标记并写入标准 `PDAnnotationText`（`/Contents`=便签、`/T=Note`、颜色/矩形）、bookmark 生成文档大纲
+    `PDDocumentOutline`/`PDOutlineItem`（标题 `Bookmark p.N`，同页多个加 ` (序号)`，目标指向对应页）
+  - 坐标：显示页左上原点 0..1 归一化 → 撤销 `/Rotate` 0/90/180/270 旋转 → 乘 crop box 宽高并加 crop box 左下偏移 → PDF 默认用户空间
+    （左下原点 y 向上）；纯函数 `normPointToPdfUser` / `normRectToPdfUserSpace`，旋转页渲染像素测试覆盖 90/180/270
+
+### 3d. 标注体验补全 1（阶段 2.2，Desktop：Undo/Redo + Eraser + Edit Note）
+- **Undo/Redo**（顶栏 **Undo** / **Redo** 按钮，快捷键 `Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`）：
+  - 作用域为当前 Reader 会话/当前文件/当前 sha，历史栈最多 50 条；动作模型 `AnnotationAction.Create(snapshot)` /
+    `Delete(snapshot)` / `EditNote(id, beforeNote, afterNote)`，纯逻辑 `AnnotationHistory`（`data/PdfAnnotations.kt`）；
+    新操作入栈清空 Redo，Undo/Redo 本身不入栈，仅在服务端成功后移动指针（`peek` → 请求 → `commit`）。
+  - 所有创建（highlight/underline/strikeout/ink/note/bookmark）在服务端成功后入栈 `Create`；面板删除 / Eraser 擦除 /
+    书签关闭删除成功后入栈 `Delete`；便签编辑成功后入栈 `EditNote`。
+  - Undo Create → `deleteAnnotation(id)`；Redo Create → 相同 id/字段 `saveAnnotation(rev=null)` 复活；
+    Undo Delete → 相同 id/字段 `saveAnnotation(rev=null)` 复活；Redo Delete → `deleteAnnotation(id)`（已删幂等）；
+    Undo/Redo EditNote → 相同 id/字段仅改 note，`rev` 使用该标注当前本地 rev。
+  - 操作串行：任意请求进行中（`saving`）禁用工具/书签/删除/编辑/Undo/Redo/Clear all 并在控制器内拒绝新请求；
+    失败不修改本地列表与历史栈，409 提示 `Conflict (409): <服务端 msg>. Refresh annotations and try again.`（不静默清空列表，
+    刷新后重新加载服务端状态）；401 沿用既有解绑逻辑；关闭/刷新/重新加载（含切换文件新建 controller）/Clear all 清空历史，
+    Clear all 不入历史；sha 未加载或不一致（`contentChanged`）时禁止所有操作。
+- **Eraser 橡皮擦**：工具枚举新增 `PdfReaderTool.ERASER`（按钮 **Eraser**）；Eraser 模式下点击当前页标注 →
+  `eraseHitTest(point, pageAnnotations, pageWidthPt, pageHeightPt)` 命中测试：
+  highlight/underline/strikeout 点在 rect 内（含边界，容差 0.004）；ink 点到任一线段距离
+  ≤ `max(0.015, (width / pageWidthPt) * 1.5)`（按页面宽高比换算为物理等比距离）；note 到便签点距离 ≤ 0.035（同样按比例换算）；
+  bookmark 不参与；多个命中选距离最近（并列保持列表顺序）。命中即走统一删除流程（可 Undo），未命中不发请求并轻提示
+  “No annotation at this position.”；不触发框选/墨迹/便签。
+- **便签编辑（Edit Note）**：Annotations 面板 `kind=note` 条目新增 **Edit** 按钮 → 打开预填当前 note 的对话框（标题
+  “Edit note”，非空 trim 校验）→ `updateNoteText(note, newText)`：`saveAnnotation` 相同 id/fileId/sha256/kind/pageIndex/
+  anchor/quote/color/opacity/width，仅 note 改为新文本，`rev = 当前本地 rev` → 成功用返回 DTO 更新本地列表
+  （rev/updatedAt/note）并入栈 `EditNote`；失败保留本地与历史并提示（409 提示刷新）。导出 PDF 逻辑不变，读取当前列表，
+  因此导出使用编辑后的便签文本。
+
+### 3e. Reader 导航与缩放增强（阶段 2.3，Desktop：缩略图 / 内置大纲 / 缩放平移）
+- **PDF 内置大纲（Outline）**：`data/PdfOutline.kt` 的 `parsePdfOutline(doc)` 用 PDFBox 3
+  `document.documentCatalog.documentOutline` 遍历 `PDOutlineItem`（标题 + 用 `findDestinationPage` / `PDPageDestination`
+  解析目标页索引，支持嵌套 children）；无效/缺失/外部目标跳过（其有效子条目提升到上层），带环检测、
+  数量上限 `PDF_OUTLINE_MAX_ENTRIES=500`、深度上限 `PDF_OUTLINE_MAX_DEPTH=12`、标题截断 300 字符；
+  解析失败或无大纲静默降级为空列表。`PdfReaderController` 在文档加载完成后于后台解析一次（`outline` / `outlineLoading`）。
+  `flattenPdfOutline(entries, collapsedKeys)` 将树摊平为带 `depth`/`key`/`hasChildren`/`collapsed` 的行。
+- **页面缩略图（Pages）**：`PdfDocument.renderThumbnail(index)` 用 PDFBox 渲染约 144px 宽的小图
+  （`THUMBNAIL_WIDTH_PX=144`、长边 ≤ 256px、≤ 7 万像素，保持纵横比）。`PdfReaderController.requestThumbnail(index)`
+  按需/惰性生成：LazyColumn 仅对可见行请求（`LaunchedEffect`），去重、最多 3 个并发、经文档 Mutex 串行；
+  成功后缓存到 Compose 状态 Map（最多 160 项，超出时淘汰离当前页最远的旧项），失败页记录占位标记；
+  释放/关闭文档时取消任务并清空缓存/队列。点击缩略图 `goToPage`，当前页高亮边框与底色。
+- **右侧面板 Tabs**：`Annotations | Pages | Outline`（面板宽 300dp，工具行提供同名开关 Chip）；
+  Annotations 保留列表/跳转/删除/Edit Note/Clear all/空状态等全部行为；Pages 为缩略图 + 页码 + 当前页标记；
+  Outline 为嵌套缩进列表（可展开/折叠 ▾/▸，点击跳页，当前页高亮，空状态 “No outline”）。
+- **缩放 / 平移**：`data/PdfViewport.kt` 纯函数：`PageViewport`（视口 w/h、页 w/h pt、zoom、pan → `fitScale`/
+  `displayWidth/Height`/`pageLeft/pageTop`/显示页矩形、`toNorm`/`toViewport`/`contains`）、`clampPan`、`clampReaderZoom`、
+  `zoomInReader`/`zoomOutReader`（步进 1.25×，范围 1.0–4.0）、`viewportToNorm`/`normToViewport`、`readerRenderSpec`。
+  工具行新增 `−` / 百分比 / `+` / `Fit` 与 **Pan** 工具；工具行可横向滚动；`Pan` 工具在 `canAnnotate` 不可用时仍可用，
+  仅 zoom>1 时可拖拽平移（`panBy` 以视口像素增量 + `clampPan` 限制；zoom=1 时 pan 恒为 0），Pan 模式不创建标注/不选文本；
+  舞台支持 `Ctrl+滚轮` 缩放。切页（`goToPage`）与重新加载重置 zoom=1、pan=(0,0)；`Fit`/`resetZoom` 重置并重渲染。
+- **清晰度**：`renderCurrent()` 按 `readerRenderSpec(zoom)` 渲染（fit: 1600px 目标宽 / 长边 2200 / 4MP；
+  zoom>1: 目标宽 1600×zoom、长边 ≤ 3200、≤ 8MP，PDFBox 原生缩放渲染）；缩放改变后 110ms 防抖异步重渲染，
+  期间保留旧位图 + 进度条，沿用渲染序号 `renderGen` 丢弃过期结果；切页先清空位图再渲染。
+- **坐标一致性**：`PdfPageStage` 用 `BoxWithConstraints` 记录视口像素尺寸，页面容器按
+  `fitSize × zoom` 尺寸 + `pan` 偏移（居中于视口，外层 `clipToBounds`）布局，image 与标注 Canvas 均基于该显示页矩形
+  （归一化 × 显示页宽高，所以已有标注绘制逻辑不变）；覆盖整个视口的透明手势层用 `PageViewport.toNorm(ViewportPoint)`
+  将指针位置映射为归一化坐标（`viewportToNorm` 同源），仅当按下点位于显示页矩形内才启动框选/墨迹/Note/Eraser；
+  临时选框与临时墨迹改存归一化坐标并按显示页宽高绘制，缩放/平移后仍对齐；Pan 模式拖拽直接调用 `panBy`。
+  标注几何仍为归一化坐标，导出 PDF 逻辑不变。
+
+### 3f. 统一搜索 + 图书馆 PDF 作为画布笔记打开（阶段 3，Desktop）
+- **统一搜索入口**：Notes 顶栏（`Notes | Cloud Library | Search all`）与 Cloud Library 顶栏均有 **Search all** 按钮，打开独立
+  `UnifiedSearchDialog`（`DialogWindow`，自动聚焦输入框，Esc/Close 关闭后保持首页当前 tab 与状态）。
+  输入 300ms 防抖或回车/Search 按钮触发；空查询不请求并显示提示；`UnifiedSearchController` 用序号 + Job 取消丢弃过期 Library 响应；
+  非强制重复触发（相同 query 已搜索/搜索中）自动跳过，Retry 用 `force=true`。
+- **Notes 区块（纯本地，`data/UnifiedNoteSearch.kt`）**：`searchNotes(notebooks, query, limit=50)` 大小写不敏感、中文可直接匹配：
+  notebook 标题（`kind=notebook`，notebookId/title/path/snippet/matchIn）、page 标题与 path=`Notebook / Section`（`kind=page`）、
+  对象可读文本——TEXT 文本、LIST/CHECKLIST（TEXT kind + `items`，含 checklist）、STICKY `text`、TABLE `cells[].text`、
+  LINK 的 title/label/text（可选）；STROKE/IMAGE/未知 kind/坏 JSON/未知字段安全跳过（不把 JSON key 当文本）。
+  排序：notebook 标题命中 → page 标题命中 → page 内容命中（每页最多一条，不重复）；`snippetForSearchMatch` 折叠空白后取命中前 40 +
+  后 60 字符并加 `…`；已删除 notebook/section/page/object 跳过。点击 page → 关闭搜索进入 `Route.Editor(canvasId, pageId)`；
+  点击 notebook → 打开其第一页（无页面时切回 Notes tab 并在消息条提示）。
+- **Cloud Library 区块**：调用 core `LibraryApi.search(base, token, q, limit=50)`（`CloudLibraryController.searchLibrary`，
+  经 `withApi` 共享 401 → `unpair()` 与错误处理）；未配对不请求并提示。两个区块独立 loading/error/空态，Library 失败只在
+  Library 区块显示错误与 **Retry**，不影响 Notes 结果。结果展示文件夹（名称/路径/数量）与文件（名称/所在文件夹/excerpt/预览类型）：
+  点击文件夹 → 关闭搜索、切到 Cloud Library tab 并进入该文件夹（`openFolder`）；点击文件 → 关闭搜索、切到 Cloud Library tab
+  并按现有逻辑打开（`requestOpenFile` → `CloudLibraryView` 消费后 `previewFile = file`：PDF→Reader、TXT/MD→预览、
+  docx→Word 预览、其它→下载）；当前 tab 由 `LibraryScreen` 的 `homeTab` 协调。
+- **PDF → 画布笔记（仅 PDF）**：Cloud Library 文件行（仅 PDF 显示预览种类判定 `isPdfLibraryFile` 为真）新增 **Open as note**
+  按钮及 More 菜单 **Open as canvas note**（导入中禁用并显示 `Importing…`）；PDF Reader 顶栏也可 **Open as canvas note**。
+  触发 `CloudLibraryController.openPdfAsCanvasNote(file, onOpenPage)`：单飞防重复（`pdfImport != null` 时忽略），顶部
+  `PdfImportBanner` 显示下载/渲染/建页进度；用 `LibraryApi.content`（带 token，流式下载到临时文件，`download=false`，**不**记录打开、
+  不修改 library 文件/标注）→ `AppController.importPdfAsNotebook(bytes, fileName)`（`data/LibraryPdfImport.kt` 纯函数 +
+  `Ctrl importPdfAsNotebook`）：
+  - 标题 = 文件名去 `.pdf`（大小写不敏感、trim，空则 `Imported PDF`；保留同名，不去重）；section 标题 `PDF`；
+    每页标题 `Page N`、`orderKey="p-000001"` 递增；页面 `width/height = 背景像素 × 0.75`（与编辑器背景帧一致）。
+  - 先校验 PDF 可读且页数 > 0（坏/空 PDF 直接失败，不创建 notebook）；`MAX_PDF_IMPORT_PAGES = 100`，超出时只导入前 100 页并提示
+    `Imported first 100 pages of N as notebook ...`。
+  - 资产：`assets.importPdf` 存原 PDF 资产 + 首页 PNG，其余页逐页 `assets.renderPdfPage(imported.pdfSha, i)`（PDFBox 96 DPI PNG），
+    每个 PNG 走 `store.upsertAsset` + `uploadIfPaired` 上传；全部页渲染成功后才创建 notebook/section/pages，逐页
+    `repository.setPageBackground`（本地 store + outbox `set_background` op）并 best-effort `PUT /api/canvas/pages/<id>`
+    设置服务端背景（与既有 Insert PDF 一致），创建过程异常时用 `deleteNotebook` 清理半成品；不注册 `pdf-pages.json` 翻页链接。
+  - 完成后 `reloadFromStore()` 刷新树、设置 `app.message` 成功文案（`Imported N pages as notebook "..."`）、Cloud 设置 `notice`，
+    并回调 `onOpenPage(notebookId, firstPageId)` → `Route.Editor(newNotebookId, firstPageId)`；失败显示错误提示。
+
+### 3g. PPTX 预览（阶段 4，Desktop）
+- **判定与入口**：core 的 `LibraryFile.isPptx` / `effectivePreviewKind`（`.pptx` 按 previewKind/ext/name 归一为 `"pptx"`）/
+  `canPreview` 包含 `"pptx"`；`.ppt` 仍是 `download`/不可预览。Cloud Library 列表、搜索、收藏、最近与统一搜索中 `.pptx`
+  文件名可点击/有 **Preview** 按钮进入 PPTX 预览，行内显示 `PPTX` 徽标（橙色）与 `PPTX preview (.pptx)` 说明；
+  `.ppt` 仍显示 `Download only` 并直接下载。
+- **解析（`data/PptxPreview.kt`，纯模型）**：Apache POI 5.3.0 XSLF `XMLSlideShow(InputStream)` → `PptxDocument(slideWidth,
+  slideHeight, slides)`；`slideWidth/Height` 为 POI 页尺寸（点，默认 720×540），每个形状 `PptxAnchor` 为相对幻灯片的 0..1 比例
+  （x/y/width/height，越界形状渲染时裁剪）。每页 `backgroundColor`（solid fill RGB，否则 null→白底）与按 z 顺序的 `shapes`：
+  - `PptxShape.Text`：`XSLFTextShape`（文本框/占位符/带文字的自选图形）→ 段落（对齐 LEFT/CENTER/RIGHT/JUSTIFY、缩进 level
+    0..8、项目符号近似 `• ` / `1. `）→ run（text、bold、italic、underline、fontSizePt、ARGB color、fontFamily、超链接 URL
+    仅记录不打开）；空文本形状跳过，带文字的自选图形保留填充/线色/线型近似；
+  - `PptxShape.Picture`：`XSLFPictureShape.pictureData.data` 字节、mime、像素宽高（ImageIO 仅读头校验，解码失败/SVG/EMF 跳过）、
+    `srcRect` 裁剪比例近似；
+  - `PptxShape.Table`：`XSLFTable` → 行列 `PptxTableCell`（paragraphs/runs 文本与样式、填充色）、归一化列宽/行高权重；
+  - `PptxShape.Simple`：`XSLFAutoShape`/`XSLFConnectorShape` 等的填充色、线色、线宽与类型近似（RECT/ROUND_RECT/ELLIPSE/LINE/
+    TRIANGLE/DIAMOND/STAR/ARROW，其余按 RECT）；
+  - `XSLFGroupShape`：按组外框/内部坐标做缩放+平移变换递归展开子形状；旋转/翻转忽略；图表/SmartArt/OLE 等其它
+    `XSLFGraphicFrame` 安全忽略；每个形状独立 try/catch，主题色解析失败回退默认（黑字/无填充）。
+  - 保护与错误：空字节、非 zip/损坏、截断 ZIP、OLE2 魔数（加密/密码保护或旧 `.ppt` 二进制）、>50MB → `PptxParseException`
+    可读消息；上限 200 页（`parse(bytes, maxSlides=...)`）、每页 500 形状、整个演示 5000 形状、组合深度 8、表格 100×50、
+    段落 200、每段 run 200、单图 20MB；解析只读本地字节，不联网/不执行宏脚本/不修改文件。
+- **渲染（`ui/PptxView.kt` + `ui/CloudLibraryPreview.kt`）**：`CloudPreviewContent` 的 `kind=="pptx"` 分支——`file.size > 50MB`
+  先提示 TOO_LARGE；记录 `/open` 后 `controller.fetchPreviewBytes(maxBytes=50MB)` 带下载进度 → `Dispatchers.IO` 解析 →
+  Compose 幻灯片舞台。顶栏显示文件名/`PPTX preview (.pptx)`/大小/版本、**Previous** / `Slide n / N` / **Next**、**Download**、
+  **Close**；加载/解析中 loading、错误页（损坏/加密/空/过大可读消息）+ **Retry**/Close；空演示文稿显示 `(Empty presentation)`，
+  全空白页显示 `This slide has no visible content`。
+- **视觉近似**：幻灯片按可用区域 fit 宽高比并居中，浅灰舞台 + 幻灯片背景色（默认白），`clipToBounds` 裁剪超出内容；
+  文本用 `AnnotatedString` 逐 run 设置粗体/斜体/下划线/颜色/字号（按舞台缩放 `ptsToDp`）/字体族（等宽/衬线映射，其余默认
+  `FontFamily.Default` 依赖系统字体回退中文），自动换行、对齐、项目符号缩进；图片 Skia `Image.makeFromEncoded` 解码并
+  `remember` 缓存，按裁剪比例绘制到形状框，解码失败显示占位（不崩溃）；表格按权重绘制行列网格、单元格填充/边框/文本；
+  简单形状绘制矩形/圆角矩形/椭圆/直线/三角形/菱形/星形/箭头；按 z 顺序叠放。
+- **限制**：复杂自选图形按基础形状近似；旋转/翻转/阴影/渐变/纹理填充/动画/切换/备注/图表/SmartArt 不渲染；母版/版式中的
+  非占位符装饰形状不展开；主题色依赖 POI 解析，失败回退默认；超链接只显示样式不可点击；无编辑能力。
 
 ### 4. Editor UI（Compose Canvas / Skiko）
 - 无限画布：滚轮缩放（以光标为锚点，10%–1200%）；右键/中键拖动或 Hand 工具平移；左下角快捷键提示；右下角缩放控件
@@ -151,7 +421,7 @@ macOS 上可用 `./gradlew packageDmg`（`nativeDistributions` 已配置 `Exe`�
     STROKE 同时平移 payload 全部点与 rect）；仅点击不移动只选中、不保存；`Delete`/`Backspace` 或 Erase 工具删除
   - 所有编辑调用 `repository.saveObject` / `deleteObject` → 本地立即生效并入 outbox，离线可用、重启后仍在
 - 页面侧栏：按 Section 列出页面，点击切换；`+ Add` / 顶栏 `+ Add page` 新建并打开；`Rename page` / `Delete page`
-- Inspector：选中对象的属性与删除；未选中时显示页面信息、背景资源与 PDF 页码导航（`< Prev` / `Next >` / Clear background）
+- Inspector：选中对象的属性与删除；未选中时显示页面信息、背景资源与 PDF 页码导航（`< Prev` / `Next >` / Clear background）。顶栏 `Hide Inspector` / `Show Inspector` 按钮或 Inspector 标题栏的 `Hide` 按钮可隐藏/显示右侧面板，隐藏后画布自动铺满
   - 表格：标题显示 `Table`，点击单元格网格选中后编辑文本（450ms 防抖保存），`+ Row` / `- Row` / `+ Column` / `- Column`
     修改维度并重算 rect（`w=sum(columns.width)`、`h=sum(rowHeights)`），均经 `saveObject` 产生新 clock 并同步
   - 列表：标题显示 `List` / `Checklist`（checklist 样式时），多行文本框编辑 items（每行一项）、`Bullet` / `Numbered` / `Checklist` 切换、
@@ -228,6 +498,21 @@ src/main/kotlin/
   Controller.kt      AppController：配对、同步循环、库操作、对象、资源、导入导出、状态
   Selftest.kt        --selftest 端到端自检（自动起停 5056 私有服务器）
   data/
+    CloudLibraryController.kt  Cloud Library 状态/控制器（视图/搜索/操作/下载/预览数据/401 处理，调用 core LibraryApi；统一搜索入口与 PDF→画布笔记导入编排）
+    CloudLibraryUpload.kt      上传队列（4MB 分片、CRC32、秒传、续传、取消/重试/替换校验）
+    UnifiedNoteSearch.kt       本地笔记统一搜索纯函数（notebook/page 标题 + TEXT/STICKY/LIST/CHECKLIST/TABLE 文本、snippet、limit）
+    UnifiedSearchController.kt 统一搜索状态（Notes 本地同步 + Cloud Library 异步独立 loading/error、过期请求丢弃）
+    LibraryPdfImport.kt        PDF→画布笔记纯函数（仅 PDF 判定、标题去 .pdf、100 页计划、Page N/orderKey/世界尺寸、提示文案、搜索结果模型）
+    TextDecode.kt              文本解码（UTF-8→GB18030→容错）
+    PdfPreview.kt              PDFBox 按页渲染 PdfDocument（像素限制、临时文件清理、renderThumbnail 缩略图）
+    PdfAnnotations.kt          PDF 标注纯函数：归一化/文本选择/ink 处理/anchor JSON/调色板与常量/id 生成/橡皮擦命中测试/Undo-Redo 历史栈
+    PdfViewport.kt             Reader 视口/缩放/平移纯函数：PageViewport、viewportToNorm/normToViewport、clampPan、zoom 限制与步进、readerRenderSpec
+    PdfOutline.kt              PDF 内置大纲解析（PDFBox 3、页索引/嵌套/无效目标跳过/深度数量上限/环保护）、flattenPdfOutline
+    PdfTextLayer.kt            PDFBox 3 文本层提取（crop box + rotation 归一化、按页缓存、与渲染页对齐）
+    PdfExport.kt               导出带标注 PDF（PDFBox 3 追加 highlight/underline/strikeout/ink/note/大纲、crop+旋转坐标换算、原子写入）
+    PdfReaderController.kt     PDF Reader 状态与协程（下载/渲染/文本层/标注同步 CRUD/书签/Undo-Redo/Eraser/便签编辑/下载/导出/错误处理/zoom-pan/大纲/缩略图）
+    DocxPreview.kt             POI .docx 解析模型（段落/格式/表格/图片）
+    PptxPreview.kt             POI XSLF .pptx 解析模型（幻灯片尺寸/背景色/文本 runs 样式/图片/表格/自选图形/组合变换/上限与错误保护）
     Models.kt        Stroke/Text/Sticky/Shape/Image/Table/List payload 模型、颜色与包围盒工具、movedObject 拖拽平移
     Assets.kt        AssetManager：本地资源、上传/下载、PDF 导入与翻页渲染、PDF 页码映射
     PdfUtil.kt       PDFBox 渲染与 PDF 导出
@@ -235,7 +520,15 @@ src/main/kotlin/
   ui/
     App.kt           路由（Pair / Library / Editor）
     PairScreen.kt    配对页
-    LibraryScreen.kt 库（Notebook / Section / Page 管理）
+    LibraryScreen.kt 库（Notebook / Section / Page 管理、Notes/Cloud tab 与 Search all 接线）
+    UnifiedSearchDialog.kt     统一搜索独立对话框（Notes / Cloud Library 两区块、防抖/回车、点击打开笔记或图书馆文件夹/文件）
+    CloudLibraryScreen.kt      Cloud Library 首页（Notes 顶栏切换嵌入、Search all、PDF Open as canvas note 按钮/菜单/导入进度）
+    CloudLibraryDialogs.kt     图书馆输入/确认/移动对话框、校验、文件选择器（多选/另存确认覆盖）
+    CloudLibraryPreview.kt     PDF/TXT/MD/Word/PPTX 独立基础预览弹窗 + 下载入口（PPTX：50MB 上限/后台下载进度/IO 解析/翻页/错误重试）
+    PdfAnnotationReader.kt     PDF 标注 Reader（顶栏 Undo/Redo/下载/Export PDF、工具含 Eraser/Pan、−/%/+/Fit 缩放、调色板/书签、缩放平移舞台与手势、便签新建/编辑弹窗、Annotations|Pages|Outline 面板）
+    Markdown.kt                只读安全 Markdown 渲染
+    WordDocxView.kt            Word 预览视图（标题/段落/表格/图片）
+    PptxView.kt                PPTX 幻灯片舞台渲染视图（fit 宽高比/背景色/按 anchor 叠层绘制文本/图片/表格/简单形状/裁剪/中文回退）
     EditorScreen.kt  编辑器（工具栏、页面侧栏、Inspector、文件对话框）
     CanvasView.kt    画布绘制、指针交互、命中测试
     Dialogs.kt       文本输入/确认对话框、按钮/色块/状态条、JFileChooser 封装
@@ -251,4 +544,17 @@ src/main/kotlin/
 - PDF 导出字体使用 PDFBox Standard14（Helvetica），非 Latin-1 字符替换为 `?`；正式排版可换嵌入字体。
 - 页面 PDF 翻页映射（`pdf-pages.json`）为本机文件，不随 ZIP 导出；恢复后的页面仍显示当前背景 PNG。
 - 同步策略为 LWW per object + 元数据（标题/删除）增量对齐；不做服务端逻辑。
+- PDF 标注绑定 `file_id + sha256`（替换上传后旧标注不再显示/保存到新内容，旧行保留在服务端）；带标注 PDF 导出为桌面端本地副本
+  （不写回服务器，输入原 PDF 不变；大纲标题固定为 `Bookmark p.N` 形式，不包含便签正文）；
+  Desktop 文本选择仅依赖 PDFBox 文本层，扫描版 PDF（无文本层）只能使用墨迹/便签/书签。
+- Reader 缩放范围 1.0–4.0（fit 为 1.0）；zoom>1 重渲染受 `renderPage` 的 8× 比例、长边 3200px 与 8MP 上限约束，
+  超大页面在 4× 时可能以略低于 4 倍显示分辨率的位图放大显示；缩略图缓存最多 160 项（约 144px 宽），关闭 Reader 释放。
+- 阶段 3：PDF→画布笔记使用同名 notebook（不自动追加 ` (2)` 去重）；导入页 `width/height = 背景 PNG 像素 × 0.75`，且导入不写入
+  `pdf-pages.json` 翻页映射（每页是独立背景资产，原 PDF 资产仍保存在 assets 中）；超过 100 页只导入前 100 页并提示。
+  服务端树对 `set_background` op 不做物化，导入时沿用既有 `PUT /api/canvas/pages/<id>` 更新服务端页面背景（失败忽略，本地/outbox 不受影响）。
+- 阶段 4 PPTX 预览：仅支持 `.pptx`（`.ppt` 仍仅下载）；原生 Compose 渲染为近似还原——支持文本 run 样式/对齐/项目符号、图片
+  （含 srcRect 裁剪）、表格网格、常见自选图形/连接线、组合形状缩放+平移展开；旋转/翻转/阴影/渐变/动画/图表/SmartArt/
+  母版装饰形状不渲染或按基础图形近似，超链接只显示不可点击；图片解码依赖 ImageIO（SVG/EMF 等跳过）与 Skia；单页逐页浏览
+  （Previous/Next + `Slide n / N`），最大 200 页/每页 500 形状/50MB 预览上限；本机无交互桌面截图能力，PPTX 解析与分类由
+  `--selftest` 覆盖，`PptxView` 渲染路径由编译与逻辑校验覆盖。
 - 本机无交互桌面截图能力：UI 通过 `gradlew run` 启动日志（`Open Note Canvas desktop started`）与 `--selftest` 覆盖验证。

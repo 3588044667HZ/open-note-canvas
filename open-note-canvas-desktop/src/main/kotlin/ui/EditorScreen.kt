@@ -98,6 +98,7 @@ fun EditorScreen(
     var prompt by remember { mutableStateOf<PromptSpec?>(null) }
     var confirm by remember { mutableStateOf<ConfirmSpec?>(null) }
     var viewport by remember { mutableStateOf(IntSize.Zero) }
+    var inspectorVisible by remember { mutableStateOf(true) }
     val imageCache = remember(pageId) { mutableStateMapOf<String, ImageBitmap>() }
     val uiScope = rememberCoroutineScope()
 
@@ -207,6 +208,11 @@ fun EditorScreen(
             ToolbarButton(label = if (controller.status.syncing) "Syncing…" else "Sync", accent = true, enabled = !controller.status.syncing) {
                 controller.scope.launch { controller.syncNow() }
             }
+            ToolbarButton(
+                label = if (inspectorVisible) "Hide Inspector" else "Show Inspector",
+                selected = inspectorVisible,
+                onClick = { inspectorVisible = !inspectorVisible },
+            )
         }
         HorizontalDivider(color = PanelBorder)
 
@@ -316,8 +322,14 @@ fun EditorScreen(
                     color = MutedText,
                 )
             }
-            Box(Modifier.width(1.dp).fillMaxHeight().background(PanelBorder))
-            InspectorPanel(controller, canvasId, pageId, page, objects, vs) { vs.selectedId = null }
+            if (inspectorVisible) {
+                Box(Modifier.width(1.dp).fillMaxHeight().background(PanelBorder))
+                InspectorPanel(
+                    controller, canvasId, pageId, page, objects, vs,
+                    onDeselect = { vs.selectedId = null },
+                    onHide = { inspectorVisible = false },
+                )
+            }
         }
     }
 
@@ -387,12 +399,22 @@ private fun InspectorPanel(
     objects: List<CanvasObject>,
     vs: EditorViewState,
     onDeselect: () -> Unit,
+    onHide: () -> Unit,
 ) {
     val selected = objects.firstOrNull { it.id == vs.selectedId }
     Column(
         Modifier.width(280.dp).fillMaxHeight().background(Color.White).verticalScroll(rememberScrollState()).padding(12.dp),
     ) {
-        Text("Inspector", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = InkSlate)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                "Inspector",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = InkSlate,
+                modifier = Modifier.weight(1f),
+            )
+            ToolbarButton(label = "Hide", onClick = onHide)
+        }
         Spacer(Modifier.height(8.dp))
         if (selected == null) {
             PageInspector(controller, canvasId, pageId, page, objects)

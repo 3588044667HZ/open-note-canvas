@@ -58,6 +58,10 @@ fun PairScreen(controller: AppController) {
                     "Pair this desktop with your private Open Note cloud server.",
                     style = MaterialTheme.typography.bodyMedium, color = MutedText,
                 )
+                controller.message?.takeIf { it.isNotBlank() }?.let { msg ->
+                    Spacer(Modifier.height(12.dp))
+                    Text(msg, color = AmberText, style = MaterialTheme.typography.bodySmall)
+                }
                 Spacer(Modifier.height(20.dp))
 
                 OutlinedTextField(

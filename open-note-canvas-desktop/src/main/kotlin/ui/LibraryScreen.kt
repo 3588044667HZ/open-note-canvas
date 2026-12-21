@@ -42,11 +42,15 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+enum class HomeTab { NOTES, CLOUD }
+
 @Composable
 fun LibraryScreen(controller: AppController, onOpenPage: (String, String) -> Unit) {
     var selectedNotebookId by remember { mutableStateOf<String?>(controller.tree.firstOrNull()?.id) }
     var prompt by remember { mutableStateOf<PromptSpec?>(null) }
     var confirm by remember { mutableStateOf<ConfirmSpec?>(null) }
+    var homeTab by remember { mutableStateOf(HomeTab.NOTES) }
+    var unifiedSearchOpen by remember { mutableStateOf(false) }
 
     // Keep selection valid when notebooks are deleted/imported.
     LaunchedEffect(controller.tree.map { it.id }) {
@@ -65,7 +69,9 @@ fun LibraryScreen(controller: AppController, onOpenPage: (String, String) -> Uni
         ) {
             Text("Open Note Canvas", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold, color = InkSlate)
             Spacer(Modifier.width(14.dp))
-            Text("Library", style = MaterialTheme.typography.titleMedium, color = MutedText)
+            ToolbarButton(label = "Notes", selected = homeTab == HomeTab.NOTES) { homeTab = HomeTab.NOTES }
+            ToolbarButton(label = "Cloud Library", selected = homeTab == HomeTab.CLOUD) { homeTab = HomeTab.CLOUD }
+            ToolbarButton(label = "Search all") { unifiedSearchOpen = true }
             Spacer(Modifier.weight(1f))
             val st = controller.status
             StatusChip(
@@ -113,6 +119,15 @@ fun LibraryScreen(controller: AppController, onOpenPage: (String, String) -> Uni
         }
         HorizontalDivider(color = PanelBorder)
 
+        if (homeTab == HomeTab.CLOUD) {
+            CloudLibraryView(
+                controller = controller.cloudLibrary,
+                appController = controller,
+                modifier = Modifier.weight(1f).fillMaxWidth(),
+                onSearchAll = { unifiedSearchOpen = true },
+                onOpenPage = onOpenPage,
+            )
+        } else {
         // ---------------------------------------------------------- status strip
         val st = controller.status
         Row(
@@ -311,6 +326,7 @@ fun LibraryScreen(controller: AppController, onOpenPage: (String, String) -> Uni
                 }
             }
         }
+        }
     }
 
     prompt?.let { spec ->
@@ -318,6 +334,41 @@ fun LibraryScreen(controller: AppController, onOpenPage: (String, String) -> Uni
     }
     confirm?.let { spec ->
         ConfirmDialog(spec, onDismiss = { confirm = null })
+    }
+    if (unifiedSearchOpen) {
+        UnifiedSearchDialog(
+            controller = controller,
+            onDismiss = { unifiedSearchOpen = false },
+            onOpenNotePage = { notebookId, pageId ->
+                unifiedSearchOpen = false
+                homeTab = HomeTab.NOTES
+                selectedNotebookId = notebookId
+                onOpenPage(notebookId, pageId)
+            },
+            onOpenNotebook = { notebookId ->
+                val nb = controller.findNotebook(notebookId)
+                val firstPage = nb?.sections?.flatMap { it.pages }?.firstOrNull { !it.deleted }
+                unifiedSearchOpen = false
+                homeTab = HomeTab.NOTES
+                selectedNotebookId = notebookId
+                if (firstPage != null) {
+                    onOpenPage(notebookId, firstPage.id)
+                } else {
+                    controller.message =
+                        "\"${nb?.title?.ifBlank { "Untitled notebook" } ?: "Notebook"}\" has no pages yet. Create a page in the notebook list first."
+                }
+            },
+            onOpenLibraryFolder = { folder ->
+                unifiedSearchOpen = false
+                homeTab = HomeTab.CLOUD
+                controller.cloudLibrary.openFolder(folder.id)
+            },
+            onOpenLibraryFile = { file ->
+                unifiedSearchOpen = false
+                homeTab = HomeTab.CLOUD
+                controller.cloudLibrary.requestOpenFile(file)
+            },
+        )
     }
 }
 

@@ -69,6 +69,103 @@ private sealed class LibDialog {
 
 @Composable
 fun LibraryScreen(app: AppState) {
+    var topTab by rememberSaveable { mutableStateOf(0) }
+    var showSearch by rememberSaveable { mutableStateOf(false) }
+    Box(modifier = Modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+            Surface(color = MaterialTheme.colorScheme.surface, shadowElevation = 4.dp) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TopSwitchTab(
+                        label = "Notes",
+                        selected = topTab == 0,
+                        onClick = { topTab = 0 },
+                        modifier = Modifier.weight(1f),
+                    )
+                    TopSwitchTab(
+                        label = "Cloud Library",
+                        selected = topTab == 1,
+                        onClick = { topTab = 1 },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+            Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                if (topTab == 0) {
+                    NotesLibraryScreen(app, onSearchAll = { showSearch = true })
+                } else {
+                    CloudLibraryScreen(
+                        state = app.cloudLibrary,
+                        onSearchAll = { showSearch = true },
+                        onOpenAsCanvasNote = { file -> app.importLibraryPdfAsNotebook(file) },
+                        pdfImporting = app.pdfImporting,
+                        pdfImportFileId = app.pdfImportFileId,
+                        pdfImportProgress = app.pdfImportProgress,
+                    )
+                }
+            }
+        }
+
+        if (showSearch) {
+            UnifiedSearchScreen(
+                app = app,
+                onClose = { showSearch = false },
+                onOpenNotePage = { notebookId, sectionId, pageId ->
+                    showSearch = false
+                    app.openPage(notebookId, sectionId, pageId)
+                },
+                onOpenCloudFolder = { folderId ->
+                    showSearch = false
+                    topTab = 1
+                    app.cloudLibrary.ensureLoaded()
+                    app.cloudLibrary.enterFolder(folderId)
+                },
+                onOpenCloudFile = { file ->
+                    showSearch = false
+                    topTab = 1
+                    app.cloudLibrary.ensureLoaded()
+                    app.cloudLibrary.onFileClick(file)
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun TopSwitchTab(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val background = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
+    val foreground = if (selected) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Box(
+        modifier = modifier
+            .padding(horizontal = 2.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(background)
+            .clickable(onClick = onClick)
+            .padding(vertical = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            color = foreground,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            style = MaterialTheme.typography.titleSmall,
+        )
+    }
+}
+
+@Composable
+private fun NotesLibraryScreen(app: AppState, onSearchAll: () -> Unit = {}) {
     val tree = app.tree
     var selectedNotebookId by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedSectionId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -136,6 +233,8 @@ fun LibraryScreen(app: AppState) {
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    TextButton(onClick = onSearchAll) { Text("Search all") }
+                    Spacer(Modifier.width(2.dp))
                     Button(onClick = { app.syncNow(showMessage = true) }, enabled = !app.syncing) {
                         Text(if (app.syncing) "Syncing..." else "Sync")
                     }

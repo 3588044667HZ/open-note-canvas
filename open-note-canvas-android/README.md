@@ -166,6 +166,183 @@ $adb = "$env:ANDROID_HOME\platform-tools\adb.exe"
 
 - `$env:JAVA_HOME='E:\jdk17\jdk-17'; $env:ANDROID_HOME='...\Android\Sdk'; .\gradlew.bat :app:assembleDebug --no-daemon` → `BUILD SUCCESSFUL`（45s）；APK `app/build/outputs/apk/debug/app-debug.apk`（12,746,902 字节 / 12.16 MiB）。
 
+## 云端图书馆（Cloud Library，2026-12-20 增量）
+
+首页顶层增加 **Notes | Cloud Library** 切换（`ui/LibraryScreen.kt`），原 Notes 三栏/同步/导入导出/Unpair 保持不变。Cloud Library 复用配对会话的 `baseUrl`/`token`（不新增配对界面），所有网络调用直接使用 core 共享 `com.opennote.canvas.core.LibraryApi`（无 Retrofit/Gson/Hilt）；遇到 401（`ApiException.code == 10401`）调用 `app.unpair()` 回到配对页并保留本地 Canvas 数据，同时清空图书馆状态；Unpair 也会清空图书馆状态。
+
+- **状态**：`library/CloudLibraryState.kt`（普通类 + Compose `mutableStateOf` + 协程；被 `AppState.cloudLibrary` 持有），含视图（全部/收藏/最近/回收站/搜索）、面包屑、folders/files/favorites/recent/trash、loading/error、搜索防抖 350ms/回车/清空、移动目标列表、上传队列（进度/取消/重试）、下载进度、预览请求与消息；`library/DownloadHelper.kt` 负责保存到 `Downloads/MyCloudLibrary`（API 29+ MediaStore；API 26-28 公共 Download，失败回退应用外部 Download 目录）。
+- **UI**：`ui/CloudLibraryScreen.kt`（顶栏搜索/刷新、All Files/Favorites/Recent/Trash 标签、面包屑、文件夹/文件行、回收站、下载进度条、上传队列）、`ui/CloudLibraryDialogs.kt`（新建/重命名/移动/确认对话框）、`ui/CloudLibraryPreview.kt`（全屏预览：PDF `PdfRenderer` 翻页、TXT 解码可滚动复制、Markdown、Word；保留下载按钮）、`ui/CloudLibraryMarkdown.kt`（只读安全渲染）、`ui/CloudLibraryWordPreview.kt` + `assets/word-preview/`（离线 WebView + docx-preview，appassets 白名单、禁止跳转、50MB 上限）。
+- **功能**：文件夹新建/重命名/移动/删除；文件点击名称预览（PDF/TXT/MD/docx）、`.doc/.ppt/.pptx` 仅下载并显示 `Download only` 徽标；下载、收藏/取消、重命名（保留/自动补扩展名）、移动、替换上传（确认覆盖 + 同扩展名校验 + rev；409 展示服务端 msg）、删除；回收站恢复/彻底删除（文件夹文案说明内部文件保留为未归档回到根目录）/清空；点击/预览/下载前调用 `/open`（失败忽略）。
+- **上传**：SAF `OpenMultipleDocuments`（`*/*` 后校验 `.doc/.docx/.ppt/.pptx/.pdf/.txt/.md/.markdown`、非空、≤500MB，无需存储权限）；查询 `DISPLAY_NAME`/`SIZE`；从 `ContentResolver` 按分片（默认 4MB）流式读取，每片有界载入后调用 `LibraryApi.uploadChunk`（顺序分片；不整文件入内存）；处理 `exists:true` 秒传与 `haveBlocks` 跳过已传分片；`complete` 后刷新。替换上传用 `OpenDocument` → `uploadInitReplace(fileId, totalSize, rev)` → 分片 → `complete`。
+- **预览**：PDF 带 token 流式下载到 `cacheDir/library-preview/` 后 `PdfRenderer` 渲染当前页（限制像素/最大边），上/下一页/页码，关闭释放并删除临时文件；TXT 读取前 4MB 按 UTF-8(BOM)→GB18030→容错回退解码并提示截断；Markdown 不执行原始 HTML、不联网渲染（仅 http/https 链接）；`.docx` 超 50MB 拒绝预览，离线 WebView 渲染（`AndroidWordPreview` 最小 JS bridge，关闭销毁 WebView 并删临时文件，支持错误/重试）。
+- **说明**：core `LibraryApi.uploadChunk` 参数为 `ByteArray`，因此上传每片为“按偏移从 ContentResolver 流式读取到不超过分片大小的内存缓冲再交给 core”，不整文件读入；本阶段不含 PDF 标注。
+
+## PDF 标注 Reader（阶段 2，2026-12-20 增量）
+
+Cloud Library 中点击/预览 PDF 现在进入带标注的 **PDF Reader**（全屏覆盖层），替代阶段 1 的只读 PDF 预览；TXT/MD/docx 预览与 `.doc/.ppt/.pptx` 仅下载行为不变，Reader 顶栏保留 **Download** 下载原文件入口。
+
+- **依赖**：`app/build.gradle.kts` 新增 `com.tom-roush:pdfbox-android:2.0.27.0`（仅用于文本层坐标提取；页面显示继续用 `android.graphics.pdf.PdfRenderer`）。`PdfBoxResources.ensureInitialized(context)` 在首次打开文档前调用 `PDFBoxResourceLoader.init(appContext)`。
+- **`library/PdfAnnotations.kt`**（纯函数/常量）：`PdfReaderTool`（highlight/underline/strikeout/ink/note）；调色板（黄 `#FFD85A`、绿 `#A8E6A3`、蓝 `#9CCBFF`、粉 `#FFB3C7`、红 `#FF8A80`）；默认 opacity（highlight 0.4 / 其它 1.0）与 width 2.5；id 生成 `"an"+UUID`（匹配 `^[A-Za-z0-9_-]{4,80}$`）；归一化 rect/point；框选→按行聚类 rects + quote（中心点落入选框、y 中心聚类、按 x 排序、行间 `\n`、CJK 不插空格）；ink 点过滤/最短笔画；anchor JSON 编解码（`rects`/`strokes`/`x,y`/`{}`）；`PdfPageGeometry` 旋转/cropbox 归一化换算；标注摘要/排序。
+- **`library/PdfTextLayer.kt`**：`PDFTextStripper` 子类在 `writeString(text, textPositions)` 收集每个词/行片段的 `TextPosition`（`getXDirAdj/getYDirAdj` 为 cropbox 局部、左上原点坐标；用 `heightDir/fontSizeInPt` 还原基线上下字形框），再按页面 `/Rotate` 映射到显示页面归一化 0..1（与 `PdfRenderer` 位图布局一致）；每页懒加载并缓存于 `PDDocument` 会话。PdfBox-Android 打不开/提取失败的 PDF 自动降级：仍可阅读/墨迹/便签/书签，文本工具给出 “Text selection unavailable” 提示且不崩溃。
+- **`library/PdfSession.kt`**：`PdfRenderer` 渲染会话（拥有 `PdfRenderer` + `ParcelFileDescriptor` + 缓存临时 PDF），整页 fit 到可用区域并限制像素（≤4M px、最长边 2400）防 OOM；关闭时释放并删除临时文件。原 `CloudLibraryPreview.kt` 中的只读 PDF 分支已移除。
+- **`library/PdfReaderState.kt`**：Reader 状态（Compose `mutableStateOf` + 自有协程 scope）：下载 PDF（进度/错误重试，调 `/open`）→ 打开 `PdfSession` → 并行初始化 `PdfTextLayer` 与拉取 `LibraryApi.annotations`；`sha256` 与当前 `LibraryFile.sha256` 不一致时显示 “File content has changed. Go back and refresh.”、隐藏并禁止保存标注；一致则载入列表。`saveAnnotation`/`deleteAnnotation`/`clearAnnotations` 均走 `CloudLibraryState` 的 core `LibraryApi` 包装（复用 401 → `AppState.unpair()` 与 Toast 消息通道），成功后更新本地列表，409 内容变更提示并切到冲突态；不做离线 outbox。退出/重试/关闭时取消协程、释放 `PdfRenderer`/PFD/临时文件与 `PDDocument`。
+- **`ui/PdfAnnotationReader.kt`**：全屏 Reader 覆盖层。顶栏：Close、文件名、页码 `n / pageCount`、Prev/Next、☆/★ Bookmark、Annotations(n) 面板开关、Download；工具行 Highlighter/Underline/Strikeout/Pen/Note；5 色圆点调色板与 Saving 状态；底部提示行按当前工具/文本层状态给出操作说明。
+  - 页面：`BoxWithConstraints` 内整页 fit 显示 `PdfRenderer` 位图，`Canvas` 按归一化坐标叠加绘制标注（highlight 半透明填充、underline 底边线、strikeout 中线、ink polyline 线宽 = DTO width(PDF pt) × 显示页宽 px / 页面宽 pt、note 圆点标记），并绘制框选临时矩形与实时笔迹。
+  - 文本选择：Highlighter/Underline/Strikeout 模式下触摸 down/move/up 拖拽框选（`detectDragGestures`），归一化矩形交给 `PdfTextSelection.select`；为空提示不创建，非空以当前颜色/模式对应 kind 立即保存（`anchor={"rects":[...]}`、quote、opacity 0.4/1.0、width 2.5）；文本层加载中自动等待结果。文本层不可用时提示改用 Pen/Note。
+  - Pen：单指拖动收集归一化点（最小点距 0.004、最短路径 0.012，过滤过密/过短笔画）→ 一条 `ink` 标注（`anchor={"strokes":[[[x,y],...]]}`），松手立即保存；Note：点击页面弹多行输入框，非空保存 `kind=note, anchor={x,y}`；Bookmark：按当前页已有 bookmark 切换添加/删除（删除最早一个），失败保持原列表并提示。
+  - Annotations 面板：底部展开面板，按页排序列出 kind/页码/quote 或 note/ink 摘要；点击跳转对应页并收起；每项 Delete、Clear all（确认后清空）、Refresh、空/错误/加载状态。
+- **单测**：新增 `app/src/test/java/com/opennote/canvas/library/PdfAnnotationsTest.kt`（JUnit 4，9 项）覆盖调色板/默认值/id、归一化、文本选择（多行聚类/英文空格/CJK/中心点包含）、ink 过滤、anchor 往返、页面旋转 0/90/180/270 映射、摘要/排序。
+- **校对**：用 `Fancy_Word_MCP_Demo.pdf` 与 PyMuPDF 逐行比对：Apache PDFBox 2.0.27（与 pdfbox-android 2.0.27.0 同 API/算法）按上述公式提取的文本片段与 PyMuPDF 行 bbox 归一化 IoU 多数 0.94–0.99（第 0 页均值 0.983、最小 0.968），全部坐标在 0..1；另用带 cropbox 偏移的合成 PDF 验证 rotation 0/90/180/270 下的归一化坐标与 PyMuPDF `rotation_matrix` 显示坐标一致（误差 <1pt）。
+- **验证**：`:app:assembleDebug --no-daemon` BUILD SUCCESSFUL；`:app:testDebugUnitTest --no-daemon` BUILD SUCCESSFUL（9 tests, 0 failed）。模拟器 EGL/adb 不稳定，未做真机/模拟器交互测试。
+- **已知限制**：阶段 2 当时不导出带标注 PDF（阶段 2.1 已补充，见下节）；文本层依赖 PDF 内嵌文本（扫描件/无 ToUnicode 字体的 PDF 无法框选高亮，仍可墨迹/便签/书签）；仅支持单指框选/绘墨（固定整页 fit + 翻页按钮，不做缩放/滚动）；页内旋转 90° 的非水平文本坐标可能不精确；同一页最多一个 bookmark 由 UI 保证（切换时删除第一个）。
+
+## 导出带标注 PDF（阶段 2.1，2026-12-21 增量）
+
+PDF Reader 顶栏新增 **Export PDF**（在文件名与 Download 之间，导出中显示 `Exporting…` 并禁用），按 `原名去掉 .pdf + " (annotated).pdf"` 保存到 `Downloads/MyCloudLibrary/`；原 **Download** 仍下载无标注原文件，原文件/临时缓存 PDF 只读不修改。
+
+**新增/修改文件**
+
+- `library/PdfExport.kt`（新增）：`PdfAnnotatedExporter`，采用 **PdfBox-Android 2.0.27.0 向量方案**（PDFBox 2.x API，无需回退 `PdfDocument` 栅格化）：`PDDocument.load(临时 PDF)` → 逐页 `PDPageContentStream(doc, page, AppendMode.APPEND, true, true)` 追加 overlay → `PDDocument.save(output)`；无标注时仍输出合法副本。`exportDocument` 为内部入口（不初始化 Android 资源，供 JVM 单测）；`export(context, ...)` 先调用 `PdfBoxResources.ensureInitialized`。
+  - highlight：`PDExtendedGraphicsState` 的 `strokingAlphaConstant/nonStrokingAlphaConstant = opacity`（默认 0.4）+ `addRect/fill`，原文字仍可提取。
+  - underline：每个 rect 显示底边（`y1`）画线；strikeout：垂直中线（`(y0+y1)/2`）画线；线宽 = `max(width, 1.2)pt`（默认 2.5）、round cap。
+  - ink：每 stroke 折线，线宽 = `annotation.width`（默认 2.5pt），round cap/join，颜色 `#RRGGBB`（无效颜色回退调色板默认黄）。
+  - note：内容流绘制可见标记（外圈 30% 透明光晕 + 实心圆 + 白色描边 + 两条白色短线，半径 `min(displayW, displayH) * 0.02` 限制 4–12pt），并追加标准 **`PDAnnotationText`**（`/Contents` = note 文本、`/T = Note`、`/Subtype /Text`、`/Rect` 覆盖标记、颜色、`Print` 标志、`/Name /Note`）；单条注释对象创建失败不影响已绘制的可见标记与整体导出。
+  - bookmark：`PDDocumentOutline` + `PDOutlineItem`，标题 `Bookmark p.N`，同页多个依次 `Bookmark p.N (2)`、`(3)`，目标为对应页（保留原文档已有大纲并追加）；超页码标注忽略。
+- `library/PdfAnnotations.kt`（修改）：新增 `exportAnnotatedName(name)`（`.pdf` 后缀大小写不敏感，无后缀直接追加 ` (annotated).pdf`）、`PdfUserRect`、`PdfExportGeometry`（`rgb01`、`opacity01`、`strokeWidthPt`、`bookmarkTitle`、`displayPointToPdfUserSpace`、`displayRectToPdfUserSpace`）。
+- 坐标/旋转换算：`PdfExportGeometry` 为 `PdfPageGeometry` 的逆变换——把显示页（已应用 `/Rotate`）左上原点归一化坐标还原为 crop 局部点（0/90/180/270），再转为 PDF 用户空间 `x = cropLLx + cx`、`y = cropURy - cy`；完整处理 CropBox 偏移与尺寸（`page.cropBox` 的 lowerLeft/upperRight），MediaBox 作为缺省 crop。下划线/删除线端点与墨迹点逐点映射（90°/270° 页自动变为竖线），note 注释 `/Rect` 用显示方框逆映射得到。
+- `library/PdfSession.kt`（修改）：暴露只读 `sourceFile` 供导出读取。
+- `library/PdfReaderState.kt`（修改）：`PdfReaderUiState` 新增 `exporting` / `exportNotice` / `exportError`；`exportAnnotatedPdf()` 校验 PDF 已加载、`annotationsLoaded && !annotationsLoading`、`annotationsError == null`、`!shaMismatch`（否则提示并中止，不导出缺标注 PDF）；在 `io` 上后台导出，通过 `DownloadHelper.openDownloadStream(context, name, "application/pdf", "MyCloudLibrary")` 写入 `Downloads/MyCloudLibrary`，成功后 `finishMediaStore` 并提示 `已导出到 Downloads/MyCloudLibrary/<name>`；失败 `abortMediaStore`、API 26–28 删除半成品文件并提示 `导出失败：...`；导出中拒绝重复点击；`start()`/`close()` 取消导出任务。
+- `library/DownloadHelper.kt`（修改）：新增 `legacyDownloadFile`、`uniqueLegacyName`（仅 API 26–28：`name (1).ext` 避免覆盖已有文件；API 29+ 由 MediaStore 处理重名）。
+- `ui/PdfAnnotationReader.kt`（修改）：顶栏第一行新增 `Export PDF` 按钮（`11.sp` 紧凑样式，文件名 `weight(1f)` 收缩，窄屏不挤掉按钮），导出中禁用；顶栏下方显示导出进度条、成功/失败横幅，调色板行显示 `Exporting PDF...`。
+- `app/build.gradle.kts`（修改）：新增 `testOptions { unitTests.isReturnDefaultValues = true }` 以便 pdfbox-android 在本地 JVM 单测中运行。
+- 测试：`app/src/test/.../PdfExportTest.kt`（新增 5 项纯函数：导出命名、旋转 0/90/180/270 + CropBox 偏移的 rect/point 正逆映射与精确值、颜色/透明度/线宽/书签标题）；`PdfExportJvmTest.kt`（新增 3 项 JVM PDFBox 测试：无标注导出页数/原内容流文本操作符不变/输入字节不变；含 highlight/underline/strikeout/ink/note/bookmark 导出后重新加载校验原内容流、追加 overlay 操作符、`PDAnnotationText` contents/标题/矩形位置、大纲标题；`/Rotate 90` 页 ink 操作符坐标 `(150,200)->(300,400)` 与 note 注释矩形中心 `(60,80)`）。原 `PdfAnnotationsTest.kt` 9 项保持全过。
+
+**验证（2026-12-21）**
+
+- `JAVA_HOME=E:/jdk17/jdk-17; ANDROID_HOME=...\Android\Sdk; .\gradlew.bat :app:assembleDebug :app:testDebugUnitTest --no-daemon` → `BUILD SUCCESSFUL`（30s）；APK `app/build/outputs/apk/debug/app-debug.apk` 22,731,484 字节（21.68 MiB），2026-12-21 08:20:28。
+- 单测 17 项全部通过（`PdfAnnotationsTest` 9 + `PdfExportTest` 5 + `PdfExportJvmTest` 3，0 failed）。
+- **未做设备实测/像素渲染验证**：本地 JVM 无 Android 资源（`PDFBoxResourceLoader`），`PDFTextStripper` 无法在 JVM 初始化，故文本保留通过解码内容流验证原始 `Tj` 操作符未变；页面渲染像素采样未在 JVM 执行。模拟器 EGL/adb 不稳定，Android 端导出未做真机/模拟器交互测试（首次真机使用时建议核对 highlight 透明度、note 标记与旋转页位置）。
+- 备注：PDFBox 2.x 在 `APPEND + resetContext=true` 时会把原内容流包在 `q`/`Q` 之间（输出为 `q`、原内容、`Q + overlay` 三个内容流），原内容与文字不受影响；note 标准注释在部分阅读器中可能不显示图标，但页面内容流中的可见标记始终存在。
+
+## 标注体验补全 1（Undo/Redo + Eraser + Note 编辑）（2026-12-21 增量）
+
+复用服务端既有 `PUT /api/library/annotations/<id>`（同 id `rev=null` 可复活/恢复）与幂等 `DELETE`，服务端/core 无改动。
+
+**新增/修改文件**
+
+- `library/PdfAnnotations.kt`（修改）：
+  - `PdfReaderTool` 新增 `ERASER("eraser", "Eraser")`（`isTextSelection=false`，不参与 Highlighter/Underline/Strikeout 框选）。
+  - 新增纯函数 `PdfEraser`：`hitTest(point, annotations, pageWidthPt, pageHeightPt, ...)` 与 `inkThreshold(widthPt, pageWidthPt)`。highlight/underline/strikeout 命中任一 rect（含边界，容差 `0.004`）；ink 命中任一线段距离 ≤ `max(0.015, (width / pageWidthPt) * 1.5)`；note 命中 note 点距离 ≤ `0.035`；bookmark 不参与；多命中按“到图形距离 → 到中心距离 → 列表顺序”选最近。输入点先 clamp 归一化。
+  - 新增纯 Kotlin 历史模型：`AnnotationHistoryAction`（`Create(snapshot)` / `Delete(snapshot)` / `EditNote(id, beforeNote, afterNote)`）与 `AnnotationHistory`（undo/redo 双栈，默认上限 50，新 push 清空 redo，`peekUndo/peekRedo`、`completeUndo/completeRedo` 仅在远端成功后移动栈、`clear`）。
+- `library/CloudLibraryState.kt`（修改）：`readerSaveAnnotation` 新增可选 `rev: Int? = null` 并透传 `LibraryApi.saveAnnotation`（供便签编辑带当前本地 rev；创建/复活仍为 null）。
+- `library/PdfReaderState.kt`（修改）：
+  - `PdfReaderUiState` 新增 `annotationOpBusy`、`canUndo`、`canRedo`；`saveAnnotationRemote` 增加 `rev: Int?` 参数。
+  - 所有修改类操作（框选/墨迹/便签新建/书签切换/删除/Clear all/Undo/Redo/编辑便签/橡皮擦）在 `isBusy`（`annotationOpBusy || savingCount>0 || bookmarkBusy || deletingIds 非空 || clearing`）时拒绝；期间本地列表只在服务端成功后更新，失败保持列表与历史栈不变并提示 msg/409（409 提示刷新，内容变更 409 切冲突态并清历史），401 沿用 unpair。
+  - 创建成功 push `Create(返回 DTO)`；删除（面板/Eraser/书签关闭）成功 push `Delete(快照)`；`editNote(annotation, newText)` trim 非空、同 id/字段仅改 `note`、`rev=当前本地 rev`、成功用返回 DTO 更新列表并 push `EditNote(id, before, after)`（文本未变不发请求）。
+  - `undo()/redo()`：`Create` Undo→`deleteAnnotation` / Redo→`saveAnnotation(同 id, rev=null)`；`Delete` Undo→`saveAnnotation(同 id, rev=null)` 复活 / Redo→`deleteAnnotation`；`EditNote` Undo/Redo→`saveAnnotation(同 id, 仅改 before/after note, rev=当前本地 rev)` 并用返回 DTO 更新列表；成功后移动栈指针，不再入栈；失败保留栈。
+  - `eraseAt(x, y)`：仅在标注已加载、sha 一致时对当前页标注调 `PdfEraser.hitTest`，未命中轻提示不删，命中走统一删除流程（可 Undo）。
+  - 历史清空：`start()`/`refreshAnnotations()`/`clearAllAnnotations()` 成功/`close()`；Clear all 不入历史；导出阻塞条件与读取当前列表逻辑不变（导出自然使用编辑后的 note）。
+- `ui/PdfAnnotationReader.kt`（修改）：可横向滚动的工具行最前新增 **Undo / Redo** 按钮（空栈/加载中/忙/冲突/错误时禁用），工具行自动包含 **Eraser**；Eraser 模式点击页面走 `eraseAt`（不触发框选/墨迹/便签），底部提示与颜色行 `Saving...` 适配；Annotations 面板 `note` 条目新增 **Edit** 按钮，复用 `NoteInputDialog`（新增 `initialText`/`title` 参数，预填当前 note，空文本禁用 Save）→ `editNote`；其余导出/下载/翻页/框选/墨迹/新建便签/书签不变。
+- `app/src/test/.../PdfAnnotationsTest.kt`（最小适配）：工具 kind 断言排除新增的 `ERASER`，并断言其 label 与 `isTextSelection=false`；原 9 项其余断言不变。
+- `app/src/test/.../PdfAnnotationUxTest.kt`（新增 9 项）：Eraser 命中测试（rect 内/边界/容差/外、underline/strikeout、ink 近/远及宽度阈值、note 近/远、bookmark 不参与、多命中择近、ink 优先于非零距离 note）；历史栈（push/peek/undo/redo、新操作清 redo、50 条上限丢弃最旧、Create/Delete/EditNote 序列、clear）。
+
+**验证（2026-12-21）**
+
+- `JAVA_HOME=E:/jdk17/jdk-17; ANDROID_HOME=...\Android\Sdk; .\gradlew.bat :app:assembleDebug :app:testDebugUnitTest --no-daemon` → `BUILD SUCCESSFUL`；APK `app/build/outputs/apk/debug/app-debug.apk` 22,736,952 字节（21.68 MiB），2026-12-21 08:58:25。
+- 单测 26 项全部通过（原 17 项：`PdfAnnotationsTest` 9 + `PdfExportTest` 5 + `PdfExportJvmTest` 3；新增 `PdfAnnotationUxTest` 9；0 failed）。
+- 未做模拟器/真机交互验证（模拟器仍不稳定）；Undo/Redo/Eraser/EditNote 的远端调用链通过代码路径与纯逻辑/编译验证，未做真实服务端 E2E。
+
+## Reader 导航与缩放增强（缩略图 / 内置大纲 / 缩放平移，2026-12-21 增量）
+
+**新增/修改文件**
+
+- `library/PdfViewport.kt`（新增，纯函数）：`PdfZoom`（`MIN=1.0`、`MAX=4.0`、`STEP=1.25`、`clamp/zoomIn/zoomOut/percent`）与 `PdfViewport`（`fitScale`、`displayRect`、`clampPan`、`viewportToNorm`、`normToViewport`）。显示页矩形 = fitSize × zoom，居中于视口并偏移 pan；`clampPan` 在 zoom≤1 时强制 (0,0)，否则每轴限制为缩放页溢出视口的一半；`viewportToNorm` 输出 0..1 归一化坐标（clamp），与现有标注坐标系一致。
+- `library/PdfOutline.kt`（新增）：`PdfOutlineEntry(title, pageIndex, children)`、`PdfOutlineRow`；`PdfOutline.load(context, file)` 在 IO 上用 PdfBox-Android `PDDocument.load` → `documentCatalog.documentOutline` 遍历 `PDOutlineItem`（`firstChild/nextSibling`），经 `findDestinationPage` + `pages.indexOf`（回退 `retrievePageNumber`）解析页索引，跳过无效/缺失目标，限制总数 500 / 深度 8，解析后关闭文档；打不开/无大纲/异常均静默降级为空列表。`PdfOutline.flatten(entries, collapsed)` 为纯函数（缩进 depth、可折叠 key、无大纲空列表），供 JVM 单测。
+- `library/PdfSession.kt`（修改）：抽出内部 `renderLocked`（串行锁不变）；保留 `renderPageFit`（4MP / 2400 上限）行为；新增 `renderPageForZoom(index, availW, availH, zoom)`（按 fit 视口 × zoom 渲染当前页，上限 8MP / 最长边 3200，zoom clamp 1..4）与 `renderThumbnail(index, 132, 180)`（上限 0.3MP / 512）；`THUMB_WIDTH_PX=132`、`THUMB_HEIGHT_PX=180`。`close()` 仍释放 PdfRenderer/PFD 并删除临时文件。
+- `library/PdfAnnotations.kt`（修改）：`PdfReaderTool` 新增 `PAN("pan", "Pan")`（`isTextSelection=false`，不触发框选/墨迹/Note/Eraser）。
+- `library/PdfReaderState.kt`（修改）：`PdfReaderUiState` 新增 `zoom/panX/panY`、`outline/outlineLoading`、`thumbnails/thumbnailFailed`、`panelTab`（`PdfPanelTab`：Annotations/Pages/Outline）；新增 `zoomIn/zoomOut/resetZoom`（Fit：zoom=1、pan=0）、`panBy`（调用 `PdfViewport.clampPan`）、`setPanelTab`、`requestThumbnail`（惰性按需渲染、上限缓存 48 项、失败记录占位、`start()/close()` 取消任务并清理）；`setViewport` 重新 clamp pan 并按当前 zoom 重渲染；`renderCurrent` 在 zoom>1 时调用 `renderPageForZoom`，取消旧 renderJob + `renderSeq` 丢弃旧结果（渲染中保留旧位图）；`goToPage` 切页重置 zoom=1/pan=0；`start()` 下载打开后后台 `startOutlineLoad` 解析大纲（不阻塞页面显示，`loadSeq` 防止旧会话结果覆盖）；Undo/Redo/Eraser/Edit Note/导出逻辑与读取标注列表不变。
+- `ui/PdfAnnotationReader.kt`（修改）：顶栏第二行（横向滚动）新增 `−` / 百分比 / `+` / `Fit`，工具行自动包含 **Pan**；底部面板改为带 Tabs 的 `ReaderPanel`（`Annotations (n) | Pages | Outline`，保留 Refresh/Clear all/条目点击跳页/Delete/Edit/Clear all 确认；`Pages` 为 2 列 `LazyVerticalGrid` 缩略图，组合时 `LaunchedEffect` 触发懒加载，占位 “Loading...”/“No preview”，当前页高亮边框 + 页码，点击 `goToPage`；`Outline` 按层级缩进/▸▾ 折叠、当前页高亮、点击跳页、空状态 “No outline in this PDF”、加载中占位）。`PdfPageArea`：外层 `BoxWithConstraints` + `clipToBounds` 记录视口，页面图像与 `PageAnnotationCanvas` 放在 `displayRect` 定位/缩放后的白底 Box 中（`offset` + `size`，归一化绘制随显示页矩形缩放）；全视口手势层用 `viewportToNorm`（读取当前 zoom/pan）换算触摸点；Pan 模式 `detectDragGestures` 调 `reader.panBy`，Highlighter/Underline/Strikeout/Pen/Note/Eraser 手势逻辑保持并适配缩放平移；底部提示新增 Pan 文案。未实现双指 pinch（采用按钮缩放 + Pan 工具方案）。
+- 测试：`app/src/test/.../PdfNavigationTest.kt`（新增 12 项）：fit/displayRect 居中与 zoom=2 pan 矩形；zoom=1 归一化映射与 clamp；zoom=2 + pan 映射与反算；zoom=1/1.25/2/3/4 + 多 pan 的 norm↔viewport round-trip；`clampPan`（zoom 1/2/4、宽页竖向无溢出）；`PdfZoom` 上下限/步进/百分比；缩略图尺寸常量范围；`PdfOutline.flatten` 缩进/折叠/空；JVM 用 PdfBox-Android 生成含 2 层大纲的测试 PDF → `PdfOutline.parse` 校验标题/页索引/children；无大纲/垃圾/缺失/空文件返回空；无目标条目跳过。`PdfAnnotationsTest` 最小适配（工具 kind 断言排除新增的 PAN 并断言其 label 与非文本选择）。
+
+**验证（2026-12-21）**
+
+- `JAVA_HOME=E:/jdk17/jdk-17; ANDROID_HOME=...\Android\Sdk; .\gradlew.bat :app:assembleDebug :app:testDebugUnitTest --no-daemon` → `BUILD SUCCESSFUL`；APK `app/build/outputs/apk/debug/app-debug.apk` 22,760,018 字节（约 21.71 MiB），2026-12-21 11:27:11。
+- 单测 38 项全部通过（原 26 项：`PdfAnnotationsTest` 9 + `PdfAnnotationUxTest` 9 + `PdfExportJvmTest` 3 + `PdfExportTest` 5；新增 `PdfNavigationTest` 12；0 failed）。
+- 未做模拟器/真机交互验证（模拟器仍不稳定）；缩略图/PdfRenderer 高分辨率渲染为 Android 运行时路径，未在 JVM/设备上做像素验证；未实现双指 pinch 手势。
+
+## 统一搜索 + 图书馆 PDF 作为画布笔记打开（阶段 3，2026-12-21 增量）
+
+**统一搜索（Search all）**
+
+- 入口：Notes 顶栏（`ui/LibraryScreen.kt` 的 `NotesLibraryScreen`）与 Cloud Library 顶栏（`ui/CloudLibraryScreen.kt` 的 `CloudHeader`）均新增 **Search all** 按钮，打开全屏搜索覆层 `ui/UnifiedSearchScreen.kt`（自动聚焦输入框，返回键/Close 关闭；关闭后恢复原首页状态）。
+- `library/UnifiedNoteSearch.kt`（新增，纯函数 + 单测）：
+  - `searchNotes(notebooks, query, limit=50)`：`query.trim()`、大小写不敏感 substring（中文可直接匹配）；先搜 notebook 标题与 page 标题（`matchIn="title"`，可排在内容匹配前），再搜对象文本（`matchIn="content"`）；最多 50 条。
+  - 对象文本仅按已知 payload 结构提取：`TEXT` 的 `text` 与列表 `items`（含 LIST/CHECKLIST）、`STICKY.text`、`TABLE.cells[].text`、`LINK.text/title`；`STROKE/IMAGE/SHAPE` 及非法/未知 JSON 安全跳过（不把无关 key/id 当文本）。使用 core `CanvasJson` 解析，正确解码转义与 `\uXXXX`。
+  - 结果 `NoteSearchResult`：`kind="notebook"|"page"`、`notebookId/sectionId/pageId`、`notebookTitle/sectionTitle/pageTitle`、`title`、`path="Notebook / Section"`、`snippet`（命中位置前 ~40 + 后 ~60 字符，空白折叠为单空格、首尾省略号 `…`；标题命中为空）、`matchIn="title"|"content"`。notebook 结果 `path=""`。
+  - `snippetFor(text, query, before=40, after=60)` 与 `firstPageOf(notebooks, notebookId)`（notebook 无页面时返回 null）。section 标题不单独出结果，仅作为 page 结果 `path` 的一部分。
+- `library/UnifiedSearchState.kt`（新增，Compose `mutableStateOf` + 协程，无 Hilt/Retrofit）：
+  - `UnifiedSearchUiState(query, notesLoading/notesSearched/notesError/notesResults, libraryLoading/librarySearched/libraryError/libraryFolders/libraryFiles)`，派生 `libraryResultCount`、`bothSettledEmpty`。
+  - `onQueryChange` 防抖 300ms 后搜索；`submitSearch`（回车/搜索按钮）立即搜索；空查询不请求并清空结果；每次查询递增 generation 并取消旧 Job（防抖/Notes/Library 各自 Job），过期结果丢弃。
+  - Notes 本地搜索在 IO 上执行纯函数（快照 `app.tree`）；Cloud Library 用当前 `session.baseUrl/token` 调 core `LibraryApi.search(base, token, q, 50)`；未配对时只在 Library 区块提示；Library 失败只在 Library 区块显示错误与 **Retry**（`retryLibrary()` 仅重试 Library、保留 Notes 结果）；`ApiException` code 10401 / HTTP 401 时调用 `onUnauthorized`（`app.unpair()`）并提示，沿用现有 401 逻辑。
+- `ui/UnifiedSearchScreen.kt`（新增）：Notes / Cloud Library 两个区块分别显示标题+数量、loading、空态、错误+重试；两区块都结束且无结果显示整体空态 `No results for "..."`。点击行为：
+  - Notes page → 关闭搜索并 `app.openPage(notebookId, sectionId, pageId)` 进入编辑器；
+  - Notes notebook → 打开其第一页（`UnifiedNoteSearch.firstPageOf`），无页面时提示 `Notebook "..." has no pages yet`；
+  - Library 文件夹 → 关闭搜索、切到 Cloud Library 顶层 tab、`ensureLoaded()` 后 `enterFolder(folderId)`；
+  - Library 文件 → 关闭搜索、切到 Cloud Library tab 并走现有 `onFileClick(file)`（PDF→Reader、TXT/MD→文本/Markdown 预览、docx→Word 预览、其余→下载）。
+- `ui/LibraryScreen.kt`（修改）：首页 `topTab` 与 `showSearch` 状态保留在 `LibraryScreen`，搜索覆层叠放其上；Notes 顶栏新增 **Search all**；`NotesLibraryScreen` 增加 `onSearchAll` 回调。
+
+**图书馆 PDF → 画布笔记（Open as canvas note）**
+
+- `library/PdfNotebookImport.kt`（新增，纯规则 + 单测）：`MAX_IMPORT_PAGES=100`、`SECTION_TITLE="PDF"`、`FALLBACK_TITLE="Imported PDF"`、`RENDER_TARGET_WIDTH=1190`；`isPdfFile(name, ext, previewKind)`（`effectivePreviewKind=="pdf"` / ext=`pdf` / `.pdf` 后缀）；`baseTitleFromPdfName`（去 `.pdf` 大小写不敏感、trim、空→`Imported PDF`）；`notebookTitle(fileName, existingTitles)`（同名去重追加 ` (2)`、` (3)`…）；`importPageCount`（0 页→0，>100 截为 100）、`isTruncated`；`pageTitle(n)="Page n"`；`orderKeyFor(nowMillis, sequence, pageIndex)`（`13位时间戳-4位批次-4位页序号`，批内严格递增）；`renderDimensions(srcW, srcH)`（按 1190 宽等比，长边 ≤6000、总像素 ≤8,000,000，非法尺寸回退 1190×1684）；`resultMessage`（`Imported N pages as notebook` / 截断时 `Imported first 100 of N pages as notebook`）。
+- `AppState.kt`（修改）：
+  - 新增 `pdfImporting/pdfImportFileId/pdfImportProgress` 状态；`importLibraryPdfAsNotebook(file: LibraryFile)`：仅 PDF；已导入中拒绝重复触发；未配对/repo 为空时提示。
+  - 下载：复用 `cloudLibrary.preparePdfPreview(file)`（core `LibraryApi.content` 带 token 流式下载到 `cacheDir/library-preview/`，带进度回调，401 走既有 unpair；**不调用** `/open`、不修改 library 文件/标注）。完成后删除临时 PDF。
+  - 渲染：IO 上 `PdfRenderer` **只打开一次**，逐页渲染为 1190px 宽（受 `renderDimensions` 像素/长边限制）白底 PNG，写入临时目录文件（一次只持有一页 Bitmap，逐页 `recycle`，避免 100 页同时占内存）；0 页/损坏/加密/打开失败直接报错，不创建 notebook。
+  - 创建：全部页渲染成功后 `repo.createNotebook(title)`（去 `.pdf`，空则 `Imported PDF`，同名 ` (2)` 去重）→ `repo.createSection(nb, "PDF", orderKey=nextOrderKey())` → 逐页读取临时 PNG → `sha256Hex` + `assets.saveBytes` + `store.upsertAsset(AssetRef(png))` → `repo.createPage(sectionId, "Page N", orderKey=orderKeyFor(...), canvasId=nb, width/height=PNG 尺寸)` → `repo.setPageBackground(nb, pageId, sha)`；页面宽高与背景一致，均通过 `CanvasRepository` 本地先写入并入 outbox。超过 100 页只导入前 100 页并提示。
+  - 同步/打开：`refreshLocal()` 后 `openPage(nb.id, sec.id, 第一页)` 自动进入 Editor；`message` 显示成功提示；若未在同步中则调用 `syncNow()`（复用 `uploadPendingAssets` 按序上传背景 PNG 并推送 outbox，失败由现有 10 秒轮询重试）。失败时通过 `deleteNotebook` 尽量清理已创建 notebook（`NonCancellable`）并清除临时文件；内容寻址 PNG 资产可能保留供复用。
+  - 未保存原 PDF 为 Canvas 资产（契约可选项）：避免大 PDF 再读入内存/重复上传；导入后的笔记是独立副本，可继续用笔/文本/标注编辑并走 Canvas 同步。
+- `ui/CloudLibraryScreen.kt`（修改）：签名增加 `onSearchAll`、`onOpenAsCanvasNote`、`pdfImporting/pdfImportFileId/pdfImportProgress`（均有默认值）；PDF 文件行操作新增 **Open as canvas note**（仅 `isPdfFile` 为真时显示；导入中全部禁用，当前文件显示 `Importing…`）；顶栏新增 **Search all**；Cloud Library 页面顶部显示导入进度条（`pdfImportProgress`）。
+- `ui/CloudLibraryPreview.kt` / `ui/PdfAnnotationReader.kt`（修改）：Reader 顶栏可选新增 **Open as note**（`pdfImporting` 时禁用并显示 `Importing…`），复用同一个导入回调；原有 Close/Export PDF/Download、标注/Undo/缩放/大纲/缩略图/预览/下载行为不变。
+- 测试（新增 32 项）：`app/src/test/.../UnifiedNoteSearchTest.kt`（20 项：空查询/limit、notebook 标题大小写、page 标题与 path、TEXT/STICKY/LIST/CHECKLIST/TABLE、中文与大小写、`\uXXXX`/换行转义、未知/非法 payload 跳过、标题优先排序、snippet 窗口/空白折叠/省略号、limit 5/默认 50、无命中、已删除忽略、`firstPageOf`、payload 字段提取）；`PdfNotebookImportTest.kt`（12 项：标题去 `.pdf`/trim/回退、同名去重、页数上限 0/1/100/101/5000、截断、页面标题、orderKey 递增/补零、1190 宽 A4 尺寸、长页/多像素限制、非法尺寸回退、结果文案、PDF 判定）。原有 38 项（`PdfAnnotationsTest` 9 + `PdfAnnotationUxTest` 9 + `PdfExportTest` 5 + `PdfExportJvmTest` 3 + `PdfNavigationTest` 12）保持全过。
+
+**验证（2026-12-21）**
+
+- `JAVA_HOME=E:/jdk17/jdk-17; ANDROID_HOME=...\Android\Sdk; .\gradlew.bat :app:assembleDebug :app:testDebugUnitTest --no-daemon` → `BUILD SUCCESSFUL`（38s）；APK `app/build/outputs/apk/debug/app-debug.apk` 22,809,351 字节（21.75 MiB），2026-12-21 12:48:33。
+- 单测 70 项全部通过（原 38 项 + 新增 `UnifiedNoteSearchTest` 20 + `PdfNotebookImportTest` 12；0 failed / 0 skipped）。
+- 未做模拟器/真机交互验证（模拟器仍不稳定）：统一搜索 UI 跳转、PDF 下载/`PdfRenderer` 渲染/资产上传与新建 notebook 打开编辑器的运行时链路由编译与纯逻辑单测覆盖，首次真机使用建议核对多页导入进度、101+ 页截断提示与 401 时搜索覆层自动退出到配对页。
+
+## PPTX 预览（阶段 4，2026-12-21 增量）
+
+Cloud Library 的 `.pptx` 现在可点击名称 / **Preview** 进入离线 PPTX 预览（不再显示 `Download only`，改为 `PPTX` 徽标）；旧 `.ppt` 与 `.doc` 仍“仅下载”；TXT/MD/docx/PDF Reader、`assets/word-preview` 均保持不变。仅改 Android 客户端，不改服务端/core/Desktop。
+
+**新增/修改文件**
+
+- `app/src/main/assets/office/`（新增，57 文件 / 16,062,550 字节 ≈ 15.32 MiB）：整体复制自 Folio 已构建 office renderer 资源（`H:/yunji-rev/_analysis/folio/apps/mobile/androidApp/src/main/assets/office/` 的 56 个文件：`assets/index-BFU27dVK.js`、`editor-*.js`、`browser-*.js`、`dist-*.js`、`docx-preview-*.js`、`harfbuzz-*.wasm`、Caladea/Carlito/Liberation/Noto/Selawik/Twemoji/TeXGyre 字体与 `sources-*.json`、`licenses/` 16 份许可文本），另加/替换宿主页 `index.html` 与 `pptx_host.js`。不引用 `H:/` 运行时路径、不改 Folio 原目录。
+  - **来源与许可**：office renderer 基于 Folio 的 `@pptx-editor.dev/core`（Apache-2.0，见 `licenses/pptx-editor-core-LICENSE.txt`、`THIRD_PARTY_NOTICES.md`）与 `docx-preview`（`licenses/docx-preview-LICENSE.txt`）、`jszip`、字体（Liberation/GUST LPPL、Caladea/Carlito/Selawik/Noto OFL、Twemoji、NotoSansMath 等，分别见 `licenses/fonts-*`、`licenses/docx-editor-fonts-LICENSE.txt`、`licenses/TwemojiMozilla-LICENSE.md`）。所有许可文件随 APK 打包保留。
+  - `index.html`：CSP 保持 `default-src 'self' blob: data:; style-src 'self' 'unsafe-inline' blob: data:; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' blob: data:`；viewport 允许双指缩放；先加载 `./pptx_host.js`，再以 module 加载 `./assets/index-BFU27dVK.js`（页面 URL 带 `?kind=pptx`，renderer 据此走 PPTX 分支并相对请求 `./input/document`）。不联网；`./fonts/index.json` 不存在时 renderer 已 `catch` 忽略。
+  - `pptx_host.js`：同步定义 `window.FolioOffice = { done(json), face(){} }`；`done` 解析 `{ok, sections/error}`：`ok` 且 `sections>0` 时对所有 `#pages > .page` 加 `pptx-page` 类、按可用宽度（`clientWidth - 12`）计算 `zoom = min(1, avail / pageWidth)` 逐页 fit 缩放并居中，插入 `Slide i / N` 页码标签，写 `body.dataset.fit`/`dataset.result`，回调 `window.AndroidPptxPreview.onReady(JSON)`；失败/空页/资源加载失败/`error`/`unhandledrejection` 显示可读错误并回调 `onError`（`open:zip` → `Could not read presentation (zip)`、`empty` → `Presentation has no slides`、加密/密码保护、`input:HTTP` 等映射）；禁止 `<a>` 点击/表单提交；窗口尺寸变化 120ms 防抖重算 fit；页面加载中显示 `Loading presentation…`。
+- `ui/CloudPptxPreview.kt`（新增）：`CloudPptxPreviewContent(file, state, modifier)` + `PptxWebView` + `AndroidPptxPreview`（public JS Bridge，仅 `onReady(json)`/`onError(message)`，解析 `sections` 或纯整数，经 `Handler(Looper.getMainLooper())` post 回主线程）+ `PptxAssetWebViewClient`。
+  - 流程：`Downloading`（`state.preparePptxPreview(file)`）→ `Rendering`（WebView 加载 `https://appassets.androidplatform.net/office/index.html?kind=pptx`）→ `Ready` / `Error(message)+Retry`；120s 未就绪超时 → 删除临时文件并显示 `Rendering timed out...`；离开/切换/重试/超时销毁 WebView（`stopLoading`、`removeJavascriptInterface`、`loadUrl("about:blank")`、`destroy`）并删除临时 `.pptx`（`PptxTempFile` + `DisposableEffect`）。
+  - WebView 设置：`javaScriptEnabled=true`、`domStorageEnabled=false`、`allowFileAccess/allowContentAccess=false`、`builtInZoomControls=true/displayZoomControls=false/supportZoom=true`、`useWideViewPort/loadWithOverviewMode=true`、`mixedContentMode=NEVER_ALLOW`、`LOAD_NO_CACHE`、禁止新窗口；`shouldOverrideUrlLoading` 恒 `true`；`onRenderProcessGone` 处理为错误提示不崩溃。
+  - 白名单 `shouldInterceptRequest`（纯函数 `pptxAssetSpec(rel)`）：仅 `https://appassets.androidplatform.net/office/` 下 GET/HEAD 的 `index.html`、`pptx_host.js`、`input/document`、`assets/<文件名>`、`licenses/<文件名>`、`fonts/<文件名>`（拒绝 `..`、子目录、未知文件）；MIME 按扩展名（html/js/css/json/svg/txt 为 UTF-8，wasm=`application/wasm`、ttf/otf 字体、其它二进制 encoding=null）；`/office/input/document` 从已下载临时 `.pptx` 文件流返回（`application/vnd.openxmlformats-officedocument.presentationml.presentation`，encoding=null）；其余 URL 一律 404（阻止外部网络/外部图片）。
+- `library/CloudLibraryState.kt`（修改）：新增 `preparePptxPreview(file): File` —— 预检 `file.size > 50MB` 直接报 `Presentation is larger than 50MB; download it to view.`；清理旧缓存与同 `safeId` 的旧 `.pptx`；用 `pptxPreviewTargetFile(dir, fileId, ts)` 生成 `cacheDir/library-preview/<safeId>_<ts>.pptx`；复用 `downloadToFile`/`downloadToStream`（新增可选 `maxBytes`/`tooLargeMessage` 流式上限，超限即中止并删除，空文件报 `Presentation is empty`，取消/异常删除半成品）；不在该方法内调用 `/open`（外层 `openPreview` 已记录，避免重复）。新增纯函数 `safePreviewFileId`、`pptxPreviewTargetFile`。
+- `ui/CloudLibraryPreview.kt`（修改）：`effectivePreviewKind` 增加 `"pptx" -> CloudPptxPreviewContent(...)` 分支；外层顶栏 Close/文件名/Download 原文件入口不变；TXT/MD/word/PDF 分支不变。
+- `ui/CloudLibraryScreen.kt`（修改）：文件行徽标新增 `isPptx` 分支显示 `PPTX` 徽标（`.ppt` 仍由 `canPreview=false` 显示 `Download only` 且无 Preview 按钮）；列表/搜索/收藏/最近共用 `canPreview`/`onFileClick`/`openPreview`，`.pptx` 自动可预览。
+- `app/src/test/.../ui/CloudPptxPreviewTest.kt`（新增 8 项）：白名单/MIME/编码（host/document/assets 的 js/wasm/ttf/otf/json/css、licenses/fonts）、拒绝越界/遍历/嵌套/隐藏文件、`parsePptxSections`（JSON/纯数字/空/非法）、临时文件命名与 id 清洗、core `.pptx` 可预览 & `.ppt` 仍仅下载 & `.docx` 不回归、打包的 `assets/office` 与白名单/许可一致性（含 index/editor/browser/wasm 与 licenses 数量）。
+
+**JS 独立验证（2026-12-21，Edge headless + CDP + 本地静态服务）**
+
+- 用 python-pptx 生成 2 页 `test.pptx`（第 1 页：中英标题、bold/italic/彩色 runs、圆角矩形、PNG 图片、2×2 表格；第 2 页：标题+多行正文+中文），`server.py` 仅在本机 `127.0.0.1` 提供 `/office/` 静态资源与 `/office/input/document`，Edge headless（`390×844`，mobile 2x）经 CDP 注入 `window.AndroidPptxPreview` 桩并记录请求/异常/截图。
+- 结果：`result.ok=true, kind=pptx, sections=2, widthPt=960, heightPt=540`；`#pages > .page` 2 个（SVG 内 text/image/rect/path 均渲染，内嵌图片成功）；页码标签 `Slide 1 / 2`、`Slide 2 / 2`；`fit={"scale":0.2953125,"pages":2,"avail":378}`，两页实际宽度 378px 居中（left=6、right=384，视口 390），`scrollWidth=390` 无横向溢出；bridge 仅 1 次 `onReady({"ok":true,"sections":2,"pages":2,"scale":0.2953125})`；无 JS 异常/console 错误/加载失败；所有网络请求均为 `http://127.0.0.1:<port>/office/*`（含 `/office/fonts/index.json` 404 被 renderer 忽略），另有 `data:` 内嵌图片/字体，无任何外部请求；截图确认 2 页幻灯片（含中文、样式、表格、图片、形状）清晰可读。
+- 错误态：同一页面改用损坏的 `corrupt.pptx` → renderer 返回 `{ok:false, error:"open:zip"}`，页面显示 `Could not read presentation (zip)`（`pptx-status error`），bridge 仅 1 次 `onError("Could not read presentation (zip)")`，无未捕获异常、无外部请求。（验证脚本/测试文件在系统临时目录，不随仓库提交。）
+
+**验证（2026-12-21）**
+
+- `JAVA_HOME=E:/jdk17/jdk-17; ANDROID_HOME=...\Android\Sdk; .\gradlew.bat :app:assembleDebug :app:testDebugUnitTest --no-daemon` → `BUILD SUCCESSFUL`（38s）。
+- APK `app/build/outputs/apk/debug/app-debug.apk`：31,370,048 字节（29.92 MiB），2026-12-21 13:18:56（原 22,809,351 字节 / 21.75 MiB；+8,560,697 字节，压缩后增量主要来自 15.32 MiB 的 `assets/office/`）；APK 内确认含 `assets/office/` 57 项（含 `index.html`、`pptx_host.js`、licenses 16 份）与旧 `assets/word-preview/` 7 项。
+- 单测 78 项全部通过（原 70 项：`PdfAnnotationsTest` 9 + `PdfAnnotationUxTest` 9 + `PdfExportJvmTest` 3 + `PdfExportTest` 5 + `PdfNavigationTest` 12 + `PdfNotebookImportTest` 12 + `UnifiedNoteSearchTest` 20，无需改动断言；新增 `CloudPptxPreviewTest` 8；0 failed / 0 skipped）。
+- 未做模拟器/真机交互验证（模拟器仍不稳定）：Android WebView 的 `shouldInterceptRequest` 拦截、JS Bridge、双指缩放（由 `supportZoom`/viewport 提供）、超时与 WebView/临时文件清理由编译与代码路径覆盖；首次真机建议核对 Android WebView 加载 15MB 资源耗时、pinch 缩放体验与 50MB 文件渲染耗时（超时阈值 120s）。
+
 ## 已知限制 / 说明
 
 - 手写使用 Compose `pointerInput` + `Canvas`（未引入 `androidx.ink` / pdfiumandroid）；PDF 用平台 `PdfRenderer` 渲染为位图作为页面背景，未做按需分页缓存/文本目录。

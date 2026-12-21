@@ -35,6 +35,10 @@ android {
         compose = true
     }
 
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+
     packaging {
         resources {
             excludes += setOf(
@@ -69,5 +73,9 @@ dependencies {
     implementation("app.cash.sqldelight:android-driver:2.1.0")
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
 
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+
     implementation("com.opennote.canvas:open-note-canvas-core:0.1.0")
+
+    testImplementation("junit:junit:4.13.2")
 }

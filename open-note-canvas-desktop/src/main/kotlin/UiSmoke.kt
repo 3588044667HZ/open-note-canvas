@@ -21,6 +21,16 @@ import data.StickyPayload
 import data.StrokePayload
 import data.StrokePoint
 import data.ListPayload
+import data.PptxAlignment
+import data.PptxAnchor
+import data.PptxDocument
+import data.PptxParagraph
+import data.PptxRun
+import data.PptxShape
+import data.PptxSimpleType
+import data.PptxSlide
+import data.PptxTableCell
+import data.PptxTableRow
 import data.PayloadCodec
 import data.TableCell
 import data.TextPayload
@@ -35,6 +45,7 @@ import ui.EditorTool
 import ui.OpenNoteApp
 import ui.OpenNoteTheme
 import ui.PairScreen
+import ui.PptxView
 import java.io.File
 import java.nio.file.Files
 import java.util.concurrent.TimeUnit
@@ -382,6 +393,95 @@ fun runUiSmoke(args: Array<String>): Int {
             pass("editor.table.drag", "synthetic SELECT drag moved table by ($movedDx,$movedDy): ${tableStartRect.x},${tableStartRect.y} -> ${tableAfter?.rect?.x},${tableAfter?.rect?.y}; payload preserved; outbox=${ctl.outboxPending}")
         } else {
             fail("editor.table.drag", "expected table move (+50,+40), got ($movedDx,$movedDy); rect=${tableAfter?.rect}; payloadRows=${tableAfterPayload?.rows}")
+        }
+
+        // 4) PptxView offscreen render (PPTX preview, stage 4)
+        run {
+            val pngOut = java.io.ByteArrayOutputStream()
+            val img = java.awt.image.BufferedImage(64, 48, java.awt.image.BufferedImage.TYPE_INT_RGB)
+            val g = img.createGraphics()
+            g.color = java.awt.Color(0x25, 0x63, 0xEB)
+            g.fillRect(0, 0, 64, 48)
+            g.dispose()
+            javax.imageio.ImageIO.write(img, "png", pngOut)
+            val pptxDoc = PptxDocument(
+                960f,
+                540f,
+                listOf(
+                    PptxSlide(
+                        backgroundColor = 0xFFF8FAFC.toInt(),
+                        shapes = listOf(
+                            PptxShape.Text(
+                                PptxAnchor(0.06f, 0.07f, 0.88f, 0.14f),
+                                listOf(
+                                    PptxParagraph(
+                                        listOf(
+                                            PptxRun("PPTX 预览 Smoke", bold = true, fontSizePt = 36f, color = 0xFF1F3A5F.toInt()),
+                                            PptxRun(" — italic", italic = true, underline = true, fontSizePt = 20f, color = 0xFFB91C1C.toInt(), fontFamily = "Arial"),
+                                        ),
+                                        PptxAlignment.LEFT,
+                                    ),
+                                ),
+                            ),
+                            PptxShape.Text(
+                                PptxAnchor(0.06f, 0.24f, 0.40f, 0.12f),
+                                listOf(PptxParagraph(listOf(PptxRun("Badge", bold = true, fontSizePt = 16f)))),
+                                fillColor = 0xFFDBEAFE.toInt(),
+                                lineColor = 0xFF2563EB.toInt(),
+                                lineWidthPt = 2f,
+                                simpleType = PptxSimpleType.ROUND_RECT,
+                            ),
+                            PptxShape.Simple(PptxAnchor(0.52f, 0.24f, 0.14f, 0.12f), PptxSimpleType.ELLIPSE, fillColor = 0xFFFDE68A.toInt(), lineColor = 0xFFEA580C.toInt(), lineWidthPt = 2f),
+                            PptxShape.Simple(PptxAnchor(0.70f, 0.24f, 0.10f, 0.12f), PptxSimpleType.STAR, fillColor = 0xFF0D9488.toInt()),
+                            PptxShape.Simple(PptxAnchor(0.82f, 0.24f, 0.10f, 0.12f), PptxSimpleType.TRIANGLE, fillColor = 0xFF7C3AED.toInt()),
+                            PptxShape.Simple(PptxAnchor(0.06f, 0.40f, 0.40f, 0.0f), PptxSimpleType.LINE, lineColor = 0xFF475569.toInt(), lineWidthPt = 3f),
+                            PptxShape.Table(
+                                PptxAnchor(0.06f, 0.48f, 0.44f, 0.22f),
+                                listOf(
+                                    PptxTableRow(
+                                        listOf(
+                                            PptxTableCell(listOf(PptxParagraph(listOf(PptxRun("Item", bold = true, fontSizePt = 16f)))), fillColor = 0xFFF1F5F9.toInt()),
+                                            PptxTableCell(listOf(PptxParagraph(listOf(PptxRun("Qty", bold = true, fontSizePt = 16f)))), fillColor = 0xFFF1F5F9.toInt()),
+                                        ),
+                                    ),
+                                    PptxTableRow(
+                                        listOf(
+                                            PptxTableCell(listOf(PptxParagraph(listOf(PptxRun("Notebook", fontSizePt = 14f))))),
+                                            PptxTableCell(listOf(PptxParagraph(listOf(PptxRun("12", fontSizePt = 14f))))),
+                                        ),
+                                    ),
+                                ),
+                                columnWidths = listOf(0.6f, 0.4f),
+                                rowHeights = listOf(0.4f, 0.6f),
+                            ),
+                            PptxShape.Picture(PptxAnchor(0.56f, 0.48f, 0.30f, 0.25f), pngOut.toByteArray(), "image/png", 64, 48),
+                        ),
+                    ),
+                    PptxSlide(
+                        shapes = listOf(
+                            PptxShape.Text(
+                                PptxAnchor(0.1f, 0.4f, 0.8f, 0.2f),
+                                listOf(
+                                    PptxParagraph(
+                                        listOf(PptxRun("Second slide", bold = true, fontSizePt = 28f)),
+                                        PptxAlignment.CENTER,
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            val (pptxSize, pptxScene) = renderScene("04-pptx", 1040, 760, outDir) { PptxView(pptxDoc, 0, Modifier.fillMaxSize()) }
+            pptxScene.close()
+            val emptyDoc = PptxDocument(720f, 540f, emptyList())
+            val (emptySize, emptyScene) = renderScene("05-pptx-empty", 640, 420, outDir) { PptxView(emptyDoc, 0, Modifier.fillMaxSize()) }
+            emptyScene.close()
+            if (pptxSize > 8000 && emptySize > 2000) {
+                pass("pptx.render", "04-pptx.png (${pptxSize} bytes) + 05-pptx-empty.png (${emptySize} bytes) rendered -> ${File(outDir, "04-pptx.png").absolutePath}")
+            } else {
+                fail("pptx.render", "PNG too small (pptx=$pptxSize, empty=$emptySize)")
+            }
         }
 
         runBlocking { ctl.syncNow() }

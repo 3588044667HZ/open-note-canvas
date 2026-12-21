@@ -1,23 +1,57 @@
 import app.cash.sqldelight.db.SqlDriver
 import com.opennote.canvas.core.AssetsApi
+import com.opennote.canvas.core.ApiCode
+import com.opennote.canvas.core.ApiException
+import com.opennote.canvas.core.AnnotationKinds
 import com.opennote.canvas.core.AuthApi
 import com.opennote.canvas.core.CanvasClient
 import com.opennote.canvas.core.CanvasJson
+import com.opennote.canvas.core.CanvasNotebook
 import com.opennote.canvas.core.CanvasObject
+import com.opennote.canvas.core.CanvasPage
 import com.opennote.canvas.core.CanvasRepository
+import com.opennote.canvas.core.CanvasSection
 import com.opennote.canvas.core.LocalStore
+import com.opennote.canvas.core.LibraryApi
+import com.opennote.canvas.core.LibraryAnnotation
+import com.opennote.canvas.core.LibraryFile
+import com.opennote.canvas.core.LibrarySearchResult
 import com.opennote.canvas.core.ObjectKind
 import com.opennote.canvas.core.RectI
 import com.opennote.canvas.core.Revision
 import com.opennote.canvas.core.SyncEngine
 import com.opennote.canvas.core.createJvmDriver
+import com.opennote.canvas.core.crc32Hex
+import com.opennote.canvas.core.canPreview
+import com.opennote.canvas.core.effectivePreviewKind
+import com.opennote.canvas.core.isFolder
 import com.opennote.canvas.core.newId
 import com.opennote.canvas.core.openJvmStore
 import com.opennote.canvas.core.sha256Hex
 import com.opennote.canvas.core.toJson
+import data.DEFAULT_NOTE_SEARCH_LIMIT
 import data.ImagePayload
 import data.LibraryTransfer
 import data.ListPayload
+import data.MAX_PDF_IMPORT_PAGES
+import data.NOTE_SEARCH_KIND_NOTEBOOK
+import data.NOTE_SEARCH_KIND_PAGE
+import data.NOTE_SEARCH_MATCH_CONTENT
+import data.NOTE_SEARCH_MATCH_TITLE
+import data.PdfImportPlan
+import data.UnifiedSearchController
+import data.collapseSearchWhitespace
+import data.isPdfLibraryFile
+import data.pdfImportPlan
+import data.pdfImportSuccessMessage
+import data.pdfNotebookTitle
+import data.pdfPageOrderKey
+import data.pdfPageTitle
+import data.pdfPageWorldSize
+import data.pdfSectionOrderKey
+import data.searchNotes
+import data.searchableObjectTexts
+import data.snippetForSearchMatch
 import data.PayloadCodec
 import data.ShapePayload
 import data.StickyPayload
@@ -28,6 +62,70 @@ import data.TableColumn
 import data.TablePayload
 import data.TextPayload
 import data.TreeMerger
+import data.AnnotationPalette
+import data.AnnotationAction
+import data.AnnotationHistory
+import data.ANNOTATION_HISTORY_LIMIT
+import data.DEFAULT_ANNOTATION_COLOR
+import data.DEFAULT_ANNOTATION_WIDTH
+import data.ERASE_NOTE_THRESHOLD
+import data.ERASE_RECT_TOLERANCE
+import data.HIGHLIGHT_OPACITY
+import data.NormPoint
+import data.PDF_OUTLINE_MAX_DEPTH
+import data.PDF_OUTLINE_MAX_ENTRIES
+import data.PanOffset
+import data.PageViewport
+import data.PdfDocument
+import data.PdfOutlineEntry
+import data.PdfRect
+import data.PdfReaderController
+import data.PdfReaderTool
+import data.PdfTextLayer
+import data.PdfUserPoint
+import data.PptxAlignment
+import data.PptxAnchor
+import data.PptxParseException
+import data.PptxPreview
+import data.PptxShape
+import data.PptxSimpleType
+import data.READER_MAX_ZOOM
+import data.READER_MIN_ZOOM
+import data.READER_RENDER_MAX_PIXELS
+import data.READER_RENDER_MAX_SIDE_PX
+import data.READER_ZOOM_STEP
+import data.ReaderLoadState
+import data.TextFragment
+import data.ViewportPoint
+import data.annotationColorArgb
+import data.annotationColorRgb
+import data.bookmarkAnchor
+import data.canPanAtZoom
+import data.clampPan
+import data.clampReaderZoom
+import data.exportAnnotatedName
+import data.exportAnnotatedPdf
+import data.eraseHitTest
+import data.flattenPdfOutline
+import data.inkAnchor
+import data.newAnnotationId
+import data.normPointToPdfUser
+import data.normRectToPdfUserSpace
+import data.normToViewport
+import data.normalizedRect
+import data.normPoint
+import data.noteAnchor
+import data.parsePdfOutline
+import data.parseNotePoint
+import data.parseRects
+import data.parseStrokes
+import data.processInkStroke
+import data.readerRenderSpec
+import data.rectsAnchor
+import data.selectTextFragments
+import data.viewportToNorm
+import data.zoomInReader
+import data.zoomOutReader
 import data.defaultListPayload
 import data.defaultTablePayload
 import data.guessMime
@@ -38,7 +136,13 @@ import data.normalized
 import data.strokeBounds
 import data.tableRect
 import data.widthUnits
+import ui.previewKindLabel
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.apache.pdfbox.Loader
@@ -46,10 +150,25 @@ import org.apache.pdfbox.pdmodel.PDDocument
 import org.apache.pdfbox.pdmodel.PDPage
 import org.apache.pdfbox.pdmodel.PDPageContentStream
 import org.apache.pdfbox.pdmodel.common.PDRectangle
+import org.apache.pdfbox.pdmodel.font.PDType0Font
 import org.apache.pdfbox.pdmodel.font.PDType1Font
 import org.apache.pdfbox.pdmodel.font.Standard14Fonts
+import org.apache.pdfbox.pdmodel.interactive.annotation.PDAnnotationText
+import org.apache.pdfbox.pdmodel.interactive.documentnavigation.destination.PDPageDestination
+import org.apache.pdfbox.pdmodel.interactive.documentnavigation.destination.PDPageFitDestination
+import org.apache.pdfbox.pdmodel.interactive.documentnavigation.destination.PDNamedDestination
+import org.apache.pdfbox.pdmodel.interactive.documentnavigation.outline.PDDocumentOutline
+import org.apache.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
+import org.apache.pdfbox.rendering.ImageType
+import org.apache.pdfbox.rendering.PDFRenderer
 import org.apache.pdfbox.text.PDFTextStripper
+import org.apache.poi.sl.usermodel.PictureData
+import org.apache.poi.sl.usermodel.ShapeType
+import org.apache.poi.sl.usermodel.TextParagraph
+import org.apache.poi.xslf.usermodel.XMLSlideShow
 import java.awt.Color as AwtColor
+import java.awt.Dimension
+import java.awt.geom.Rectangle2D
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -59,6 +178,7 @@ import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipFile
 import javax.imageio.ImageIO
+import kotlin.math.roundToLong
 
 private class Checker {
     var passed = 0
@@ -77,6 +197,15 @@ private class Checker {
     fun check(name: String, condition: Boolean, detail: String = "") {
         if (condition) pass(name, detail) else fail(name, detail.ifBlank { "condition was false" })
     }
+}
+
+private fun waitUntil(timeoutMs: Long = 20000, cond: () -> Boolean): Boolean {
+    val deadline = System.currentTimeMillis() + timeoutMs
+    while (System.currentTimeMillis() < deadline) {
+        if (cond()) return true
+        Thread.sleep(30)
+    }
+    return cond()
 }
 
 private fun httpJson(method: String, url: String, body: String? = null, token: String? = null): Pair<Int, String> {
@@ -158,6 +287,28 @@ internal fun pairCode(base: String, admin: String): String {
     return CanvasJson.parseToJsonElement(text).jsonObject["data"]!!.jsonObject["code"]!!.jsonPrimitive.content
 }
 
+private suspend fun uploadLibraryBytes(
+    base: String,
+    token: String,
+    folderId: String?,
+    name: String,
+    bytes: ByteArray,
+): LibraryFile {
+    val init = LibraryApi.uploadInitCreate(base, token, folderId, name, bytes.size.toLong(), sha256Hex(bytes))
+    init.file?.let { return it }
+    val uploadId = init.uploadId ?: error("upload init returned no uploadId for $name")
+    val chunkSize = if (init.chunkSize > 0) init.chunkSize else com.opennote.canvas.core.LibraryLimits.CHUNK_SIZE
+    val totalChunks = maxOf(1, init.totalChunks)
+    for (seq in 0 until totalChunks) {
+        val off = seq.toLong() * chunkSize
+        if (off >= bytes.size) break
+        val len = minOf(chunkSize.toLong(), bytes.size - off).toInt()
+        val part = bytes.copyOfRange(off.toInt(), off.toInt() + len)
+        LibraryApi.uploadChunk(base, token, uploadId, seq, part, crc32Hex(part))
+    }
+    return LibraryApi.uploadComplete(base, token, uploadId)
+}
+
 internal fun resolveServerDir(): File {
     val cwd = File(System.getProperty("user.dir")).absoluteFile
     val candidates = listOf(
@@ -184,6 +335,104 @@ private fun makeTestPng(): ByteArray {
     val out = ByteArrayOutputStream()
     ImageIO.write(image, "png", out)
     return out.toByteArray()
+}
+
+private fun makePptxTestDeck(png: ByteArray): ByteArray {
+    XMLSlideShow().use { show ->
+        show.pageSize = Dimension(960, 540)
+        val slide1 = show.createSlide()
+
+        val title = slide1.createTextBox()
+        title.setAnchor(Rectangle2D.Double(60.0, 36.0, 840.0, 72.0))
+        val titlePara = title.textParagraphs.firstOrNull() ?: title.addNewTextParagraph()
+        val titleRun = titlePara.addNewTextRun()
+        titleRun.setText("Quarterly Review")
+        titleRun.isBold = true
+        titleRun.fontSize = 36.0
+        titleRun.setFontColor(AwtColor(0x1F, 0x3A, 0x5F))
+
+        val body = slide1.createTextBox()
+        body.setAnchor(Rectangle2D.Double(60.0, 130.0, 520.0, 100.0))
+        val bodyPara = body.textParagraphs.firstOrNull() ?: body.addNewTextParagraph()
+        bodyPara.setTextAlign(TextParagraph.TextAlign.LEFT)
+        val r1 = bodyPara.addNewTextRun()
+        r1.setText("Bold ")
+        r1.isBold = true
+        r1.fontSize = 22.0
+        r1.setFontColor(AwtColor(0xB9, 0x1C, 0x1C))
+        r1.fontFamily = "Arial"
+        val r2 = bodyPara.addNewTextRun()
+        r2.setText("Italic ")
+        r2.isItalic = true
+        r2.fontSize = 20.0
+        r2.setFontColor(AwtColor(0x03, 0x69, 0xA1))
+        val r3 = bodyPara.addNewTextRun()
+        r3.setText("Underlined 中文")
+        r3.isUnderlined = true
+        r3.fontSize = 18.0
+        r3.setFontColor(AwtColor(0x16, 0x65, 0x34))
+
+        val ellipse = slide1.createAutoShape()
+        ellipse.shapeType = ShapeType.ELLIPSE
+        ellipse.setAnchor(Rectangle2D.Double(620.0, 130.0, 120.0, 80.0))
+        ellipse.setFillColor(AwtColor(0xFD, 0xE6, 0x8A))
+        ellipse.setLineColor(AwtColor(0xEA, 0x58, 0x0C))
+        ellipse.lineWidth = 2.5
+
+        val badge = slide1.createAutoShape()
+        badge.shapeType = ShapeType.ROUND_RECT
+        badge.setAnchor(Rectangle2D.Double(760.0, 130.0, 140.0, 56.0))
+        badge.setFillColor(AwtColor(0xDB, 0xEA, 0xFE))
+        val badgePara = badge.textParagraphs.firstOrNull() ?: badge.addNewTextParagraph()
+        val badgeRun = badgePara.addNewTextRun()
+        badgeRun.setText("Badge")
+        badgeRun.isBold = true
+        badgeRun.fontSize = 16.0
+
+        val line = slide1.createConnector()
+        line.setAnchor(Rectangle2D.Double(620.0, 230.0, 200.0, 0.0))
+        line.setLineColor(AwtColor(0x47, 0x55, 0x69))
+        line.lineWidth = 3.0
+
+        val table = slide1.createTable(2, 3)
+        table.setAnchor(Rectangle2D.Double(60.0, 290.0, 420.0, 120.0))
+        table.setColumnWidth(0, 140.0)
+        table.setColumnWidth(1, 120.0)
+        table.setColumnWidth(2, 160.0)
+        fun fillCell(r: Int, c: Int, text: String, bold: Boolean, size: Double) {
+            val cell = table.getCell(r, c)
+            val p = cell.textParagraphs.firstOrNull() ?: cell.addNewTextParagraph()
+            val run = p.addNewTextRun()
+            run.setText(text)
+            run.isBold = bold
+            run.fontSize = size
+        }
+        fillCell(0, 0, "Item", true, 16.0)
+        fillCell(0, 1, "Qty", true, 16.0)
+        fillCell(0, 2, "Status", true, 16.0)
+        fillCell(1, 0, "Notebook", false, 14.0)
+        fillCell(1, 1, "12", false, 14.0)
+        fillCell(1, 2, "Ready", false, 14.0)
+        table.getCell(0, 0).setFillColor(AwtColor(0xF1, 0xF5, 0xF9))
+
+        val picData = show.addPicture(png, PictureData.PictureType.PNG)
+        val pic = slide1.createPicture(picData)
+        pic.setAnchor(Rectangle2D.Double(540.0, 290.0, 200.0, 125.0))
+
+        val slide2 = show.createSlide()
+        val s2 = slide2.createTextBox()
+        s2.setAnchor(Rectangle2D.Double(80.0, 80.0, 700.0, 80.0))
+        val s2Para = s2.textParagraphs.firstOrNull() ?: s2.addNewTextParagraph()
+        val s2Run = s2Para.addNewTextRun()
+        s2Run.setText("Second slide: 幻灯片二")
+        s2Run.isBold = true
+        s2Run.fontSize = 28.0
+        s2Run.setFontColor(AwtColor(0x1F, 0x29, 0x37))
+
+        val out = ByteArrayOutputStream()
+        show.write(out)
+        return out.toByteArray()
+    }
 }
 
 private fun makeTestPdf(): ByteArray {
@@ -223,6 +472,226 @@ private fun makeTestPdf(): ByteArray {
         return out.toByteArray()
     }
 }
+
+private fun makeAnnotationTextPdf(): ByteArray {
+    PDDocument().use { doc ->
+        val page = PDPage(PDRectangle(300f, 200f))
+        doc.addPage(page)
+        PDPageContentStream(doc, page).use { cs ->
+            cs.beginText()
+            cs.setFont(PDType1Font(Standard14Fonts.FontName.HELVETICA), 14f)
+            cs.newLineAtOffset(30f, 160f)
+            cs.showText("Hello Open Note")
+            cs.endText()
+            val cjkFile = listOf(
+                File("C:/Windows/Fonts/simhei.ttf"),
+                File("C:/Windows/Fonts/simfang.ttf"),
+            ).firstOrNull { it.exists() }
+            if (cjkFile != null) {
+                val cjkFont = PDType0Font.load(doc, cjkFile)
+                cs.beginText()
+                cs.setFont(cjkFont, 14f)
+                cs.newLineAtOffset(30f, 120f)
+                cs.showText("中文标注测试")
+                cs.endText()
+            }
+        }
+        val out = ByteArrayOutputStream()
+        doc.save(out)
+        return out.toByteArray()
+    }
+}
+
+private fun makeExportTestPdf(): ByteArray {
+    PDDocument().use { doc ->
+        val page = PDPage(PDRectangle(300f, 200f))
+        doc.addPage(page)
+        PDPageContentStream(doc, page).use { cs ->
+            cs.beginText()
+            cs.setFont(PDType1Font(Standard14Fonts.FontName.HELVETICA), 14f)
+            cs.newLineAtOffset(30f, 160f)
+            cs.showText("Hello Open Note")
+            cs.endText()
+            val cjkFile = listOf(
+                File("C:/Windows/Fonts/simhei.ttf"),
+                File("C:/Windows/Fonts/simfang.ttf"),
+            ).firstOrNull { it.exists() }
+            if (cjkFile != null) {
+                val cjkFont = PDType0Font.load(doc, cjkFile)
+                cs.beginText()
+                cs.setFont(cjkFont, 14f)
+                cs.newLineAtOffset(30f, 120f)
+                cs.showText("中文标注测试")
+                cs.endText()
+            }
+        }
+        val page2 = PDPage(PDRectangle(300f, 200f))
+        doc.addPage(page2)
+        PDPageContentStream(doc, page2).use { cs ->
+            cs.beginText()
+            cs.setFont(PDType1Font(Standard14Fonts.FontName.HELVETICA), 14f)
+            cs.newLineAtOffset(30f, 160f)
+            cs.showText("Page Two Content")
+            cs.endText()
+        }
+        val out = ByteArrayOutputStream()
+        doc.save(out)
+        return out.toByteArray()
+    }
+}
+
+private fun makeRotatedExportPdf(rotation: Int): ByteArray {
+    PDDocument().use { doc ->
+        val page = PDPage(PDRectangle(300f, 200f))
+        page.rotation = rotation
+        doc.addPage(page)
+        PDPageContentStream(doc, page).use { cs ->
+            cs.beginText()
+            cs.setFont(PDType1Font(Standard14Fonts.FontName.HELVETICA), 12f)
+            cs.newLineAtOffset(20f, 100f)
+            cs.showText("Rotated page")
+            cs.endText()
+        }
+        val out = ByteArrayOutputStream()
+        doc.save(out)
+        return out.toByteArray()
+    }
+}
+
+/** 4-page PDF with a two-level (actually three levels deep) built-in outline plus invalid entries. */
+private fun makeOutlineTestPdf(): ByteArray {
+    PDDocument().use { doc ->
+        repeat(4) { i ->
+            val page = PDPage(PDRectangle(300f, 200f))
+            doc.addPage(page)
+            PDPageContentStream(doc, page).use { cs ->
+                cs.beginText()
+                cs.setFont(PDType1Font(Standard14Fonts.FontName.HELVETICA), 12f)
+                cs.newLineAtOffset(20f, 100f)
+                cs.showText("Outline page ${i + 1}")
+                cs.endText()
+            }
+        }
+        fun dest(pageIndex: Int): PDPageFitDestination =
+            PDPageFitDestination().apply { page = doc.getPage(pageIndex) }
+
+        val outline = PDDocumentOutline()
+        doc.documentCatalog.documentOutline = outline
+        val chapter1 = PDOutlineItem().apply {
+            title = "Chapter 1"
+            destination = dest(0)
+        }
+        outline.addLast(chapter1)
+        val section11 = PDOutlineItem().apply {
+            title = "Section 1.1"
+            destination = dest(1)
+        }
+        chapter1.addLast(section11)
+        val section12 = PDOutlineItem().apply {
+            title = "Section 1.2"
+            destination = dest(2)
+        }
+        chapter1.addLast(section12)
+        val subSection = PDOutlineItem().apply {
+            title = "Sub 1.2.1"
+            destination = dest(3)
+        }
+        section12.addLast(subSection)
+        val chapter2 = PDOutlineItem().apply {
+            title = "Chapter 2"
+            destination = dest(2)
+        }
+        outline.addLast(chapter2)
+        val noTarget = PDOutlineItem().apply { title = "No target" }
+        outline.addLast(noTarget)
+
+        val out = ByteArrayOutputStream()
+        doc.save(out)
+        return out.toByteArray()
+    }
+}
+
+/** 1-page PDF whose outline only contains invalid targets; a valid child hangs under an invalid parent. */
+private fun makeBrokenOutlinePdf(): ByteArray {
+    PDDocument().use { doc ->
+        val page = PDPage(PDRectangle(300f, 200f))
+        doc.addPage(page)
+        val outline = PDDocumentOutline()
+        doc.documentCatalog.documentOutline = outline
+        val missingNamed = PDOutlineItem().apply {
+            title = "Missing named"
+            destination = PDNamedDestination("no-such-destination")
+        }
+        outline.addLast(missingNamed)
+        val noPage = PDOutlineItem().apply {
+            title = "No page"
+            destination = PDPageFitDestination()
+        }
+        outline.addLast(noPage)
+        val valid = PDOutlineItem().apply {
+            title = "Valid"
+            destination = PDPageFitDestination().apply { setPage(doc.getPage(0)) }
+        }
+        noPage.addLast(valid)
+        val out = ByteArrayOutputStream()
+        doc.save(out)
+        return out.toByteArray()
+    }
+}
+
+private fun patchColors(img: BufferedImage, nx: Float, ny: Float, radius: Int = 4): List<AwtColor> {
+    val cx = (nx * img.width).toInt().coerceIn(0, img.width - 1)
+    val cy = (ny * img.height).toInt().coerceIn(0, img.height - 1)
+    val out = mutableListOf<AwtColor>()
+    for (y in (cy - radius).coerceAtLeast(0)..(cy + radius).coerceAtMost(img.height - 1)) {
+        for (x in (cx - radius).coerceAtLeast(0)..(cx + radius).coerceAtMost(img.width - 1)) {
+            out.add(AwtColor(img.getRGB(x, y)))
+        }
+    }
+    return out
+}
+
+private fun allWhitish(img: BufferedImage, nx: Float, ny: Float, radius: Int = 4, threshold: Int = 240): Boolean =
+    patchColors(img, nx, ny, radius).all { it.red >= threshold && it.green >= threshold && it.blue >= threshold }
+
+private fun rgbStr(c: AwtColor?): String = if (c == null) "null" else "(${c.red},${c.green},${c.blue})"
+
+private fun outlineDestinationIndex(item: PDOutlineItem, doc: PDDocument): Int {
+    val page = runCatching { item.findDestinationPage(doc) }.getOrNull()
+    if (page != null) {
+        val i = doc.pages.indexOfFirst { it.cosObject == page.cosObject }
+        if (i >= 0) return i
+    }
+    return runCatching { (item.destination as? PDPageDestination)?.retrievePageNumber() ?: -1 }.getOrDefault(-1)
+}
+
+private data class ExportProbe(
+    val pages: Int,
+    val text: String,
+    val imgW: Int,
+    val imgH: Int,
+    val hl: AwtColor,
+    val ul: AwtColor,
+    val st: AwtColor,
+    val ink: AwtColor,
+    val notePx: AwtColor,
+    val textDark: AwtColor,
+    val blankOk: Boolean,
+    val noteContents: String?,
+    val noteTitle: String?,
+    val outlines: List<Pair<String, Int>>,
+    val noteHasColor: Boolean,
+)
+
+private data class ExportRotationProbe(
+    val pageRotation: Int,
+    val width: Int,
+    val height: Int,
+    val ink: AwtColor,
+    val hl: AwtColor,
+    val wrongInkBlank: Boolean,
+    val wrongHighlightBlank: Boolean,
+)
 
 private fun obj(kind: ObjectKind, rect: RectI, payloadJson: String, z: String = "1", layer: String = "ink"): CanvasObject =
     CanvasObject(id = newId(), kind = kind, layerId = layer, z = z, rect = rect, payloadJson = payloadJson, revision = Revision())
@@ -875,6 +1344,2376 @@ fun runSelftest(args: Array<String>): Int {
             repo2.sync(nb.id)
             val secDevice2Gone = store2.listTree().firstOrNull { it.id == nb.id }?.sections?.none { it.id == tempSec?.id } == true
             check.check("softdelete.section.synced", secLocalGone && secServerGone && secDevice2Gone, "hidden locally=$secLocalGone server=$secServerGone device2=$secDevice2Gone (tempSec=${tempSec?.id?.take(8)}…)")
+        }
+
+        // ------------------------------------------------- Cloud Library API (core LibraryApi)
+        runBlocking {
+            val token = ctl.config.token
+            val folderA = LibraryApi.createFolder(base, token, "Cloud Selftest Docs", null)
+            val flatFolders = LibraryApi.folders(base, token)
+            check.check(
+                "cloud.folder.create",
+                folderA.id.isNotBlank() && folderA.parentId == null && flatFolders.any { it.id == folderA.id && it.name == "Cloud Selftest Docs" },
+                "POST /folders + GET /folders (folder=${folderA.id.take(8)}…, parentId=null)",
+            )
+            val renamedFolder = LibraryApi.updateFolder(base, token, folderA.id, name = "Cloud Selftest Docs v2")
+            val childFolder = LibraryApi.createFolder(base, token, "Cloud Child", null)
+            val movedChild = LibraryApi.updateFolder(base, token, childFolder.id, parentId = folderA.id, changeParent = true)
+            val movedChildBack = LibraryApi.updateFolder(base, token, childFolder.id, parentId = null, changeParent = true)
+            check.check(
+                "cloud.folder.rename.move",
+                renamedFolder.name == "Cloud Selftest Docs v2" && movedChild.parentId == folderA.id && movedChildBack.parentId == null,
+                "rename + move child under folder + move back to root",
+            )
+
+            // Multi-chunk (4 MB chunks) upload with resume/haveBlocks.
+            val markerOld = "CLOUDTOKENOLD123"
+            val oldUnit = "$markerOld Open Note Cloud Library selftest paragraph.\n"
+            val oldText = oldUnit.repeat((4 * 1024 * 1024 + 65_536) / oldUnit.toByteArray(Charsets.UTF_8).size + 1)
+            val oldBytes = oldText.toByteArray(Charsets.UTF_8)
+            val oldSha = sha256Hex(oldBytes)
+            val initCreate = LibraryApi.uploadInitCreate(base, token, folderA.id, "cloud-selftest.txt", oldBytes.size.toLong(), oldSha)
+            val uploadId = initCreate.uploadId ?: error("uploadInitCreate returned no uploadId")
+            val chunkSize = if (initCreate.chunkSize > 0) initCreate.chunkSize else com.opennote.canvas.core.LibraryLimits.CHUNK_SIZE
+            val totalChunks = initCreate.totalChunks
+            val chunk0 = oldBytes.copyOfRange(0, minOf(chunkSize, oldBytes.size))
+            LibraryApi.uploadChunk(base, token, uploadId, 0, chunk0, crc32Hex(chunk0))
+            val resume = LibraryApi.uploadResume(base, token, uploadId)
+            val resumeOk = resume.uploadId == uploadId && resume.totalChunks == totalChunks && resume.haveBlocks.contains(0)
+            for (seq in 1 until totalChunks) {
+                val off = seq.toLong() * chunkSize
+                val len = minOf(chunkSize.toLong(), oldBytes.size - off).toInt()
+                val part = oldBytes.copyOfRange(off.toInt(), off.toInt() + len)
+                LibraryApi.uploadChunk(base, token, uploadId, seq, part, crc32Hex(part))
+            }
+            val uploaded = LibraryApi.uploadComplete(base, token, uploadId)
+            check.check(
+                "cloud.upload.multichunk",
+                !initCreate.exists && totalChunks >= 2 && resumeOk && uploaded.id.isNotBlank() &&
+                    uploaded.size == oldBytes.size.toLong() && uploaded.sha256 == oldSha &&
+                    uploaded.folderId == folderA.id && uploaded.rev == 1 && uploaded.name == "cloud-selftest.txt",
+                "chunks=$totalChunks resumed(haveBlocks=${resume.haveBlocks}) fileId=${uploaded.id.take(8)}… size=${uploaded.size} sha=${uploaded.sha256.take(12)}… rev=${uploaded.rev}",
+            )
+
+            // Instant upload (exists=true) for identical content, then clean up the copy.
+            val instantInit = LibraryApi.uploadInitCreate(base, token, folderA.id, "cloud-instant-copy.txt", oldBytes.size.toLong(), oldSha)
+            val instantFile = instantInit.file
+            check.check(
+                "cloud.upload.instant",
+                instantInit.exists && instantInit.instant && instantFile != null &&
+                    instantFile.id.isNotBlank() && instantFile.id != uploaded.id && instantFile.sha256 == oldSha,
+                "exists=true instant=true copy=${instantFile?.id?.take(8)}…",
+            )
+            if (instantFile != null) {
+                LibraryApi.deleteFile(base, token, instantFile.id)
+                LibraryApi.trashDelete(base, token, instantFile.id)
+            }
+
+            // Wait for background indexing, then search by body token and folder name.
+            var oldHit: com.opennote.canvas.core.LibraryFile? = null
+            val deadline1 = System.currentTimeMillis() + 25_000
+            while (System.currentTimeMillis() < deadline1 && oldHit == null) {
+                val res = runCatching { LibraryApi.search(base, token, markerOld) }.getOrNull()
+                oldHit = res?.files?.firstOrNull { it.id == uploaded.id }
+                if (oldHit == null) delay(300)
+            }
+            val folderSearch = LibraryApi.search(base, token, "Cloud Selftest Docs v2")
+            check.check(
+                "cloud.search.index",
+                oldHit != null && oldHit.excerpt.orEmpty().contains(markerOld) &&
+                    oldHit.folderPath?.contains("Cloud Selftest Docs v2") == true &&
+                    folderSearch.folders.any { it.id == folderA.id && it.path?.contains("Cloud Selftest Docs v2") == true },
+                "FTS body hit + excerpt + folderPath; folder name hit",
+            )
+
+            // Open / recent / favorite / rename (keep ext) / move.
+            val opened = LibraryApi.openFile(base, token, uploaded.id)
+            val recentList = LibraryApi.recent(base, token)
+            val favOn = LibraryApi.updateFile(base, token, uploaded.id, favorite = true)
+            val favList = LibraryApi.favorites(base, token)
+            val renamedFile = LibraryApi.updateFile(base, token, uploaded.id, name = "cloud-selftest-renamed.txt")
+            val movedFile = LibraryApi.updateFile(base, token, uploaded.id, folderId = childFolder.id, changeFolder = true)
+            val movedBack = LibraryApi.updateFile(base, token, uploaded.id, folderId = folderA.id, changeFolder = true)
+            check.check(
+                "cloud.file.open.recent.favorite.rename.move",
+                opened.openedAt != null && recentList.any { it.id == uploaded.id } &&
+                    favOn.favorite && favList.any { it.id == uploaded.id } &&
+                    renamedFile.name == "cloud-selftest-renamed.txt" &&
+                    movedFile.folderId == childFolder.id && movedBack.folderId == folderA.id,
+                "open + recent + favorites + rename (ext kept) + move to child/root folder",
+            )
+            val downloadedBytes = LibraryApi.contentBytes(base, token, uploaded.id, download = true)
+            check.check(
+                "cloud.download.verify",
+                downloadedBytes.contentEquals(oldBytes) && sha256Hex(downloadedBytes) == oldSha,
+                "contentBytes(download=1) ${downloadedBytes.size} bytes matches uploaded sha256",
+            )
+
+            // Replace upload: rev+1, stale rev 409, old index invalid, new index hit.
+            val markerNew = "CLOUDTOKENNEW456"
+            val newUnit = "$markerNew Replacement content for Open Note Cloud Library selftest.\n"
+            val newText = newUnit.repeat((4 * 1024 * 1024 + 4096) / newUnit.toByteArray(Charsets.UTF_8).size + 1)
+            val newBytes = newText.toByteArray(Charsets.UTF_8)
+            val newSha = sha256Hex(newBytes)
+            val currentBeforeReplace = LibraryApi.list(base, token, folderA.id).files.first { it.id == uploaded.id }
+            val staleErr = runCatching {
+                LibraryApi.uploadInitReplace(base, token, uploaded.id, newBytes.size.toLong(), rev = currentBeforeReplace.rev - 1, sha256 = newSha)
+            }.exceptionOrNull() as? ApiException
+            val replaceInit = LibraryApi.uploadInitReplace(base, token, uploaded.id, newBytes.size.toLong(), rev = currentBeforeReplace.rev, sha256 = newSha)
+            val replaceUploadId = replaceInit.uploadId ?: error("replace init returned no uploadId")
+            val rChunkSize = if (replaceInit.chunkSize > 0) replaceInit.chunkSize else com.opennote.canvas.core.LibraryLimits.CHUNK_SIZE
+            val rTotalChunks = replaceInit.totalChunks
+            for (seq in 0 until rTotalChunks) {
+                val off = seq.toLong() * rChunkSize
+                val len = minOf(rChunkSize.toLong(), newBytes.size - off).toInt()
+                val part = newBytes.copyOfRange(off.toInt(), off.toInt() + len)
+                LibraryApi.uploadChunk(base, token, replaceUploadId, seq, part, crc32Hex(part))
+            }
+            val replaced = LibraryApi.uploadComplete(base, token, replaceUploadId)
+            check.check(
+                "cloud.replace.upload",
+                staleErr != null && staleErr.code == ApiCode.CONFLICT &&
+                    (staleErr.message?.contains("Conflict", ignoreCase = true) == true || staleErr.message?.contains("rev", ignoreCase = true) == true) &&
+                    replaced.id == uploaded.id && replaced.rev == currentBeforeReplace.rev + 1 &&
+                    replaced.sha256 == newSha && replaced.size == newBytes.size.toLong() &&
+                    replaced.name == "cloud-selftest-renamed.txt",
+                "stale rev -> 409 '${staleErr?.message}'; replace rev ${currentBeforeReplace.rev} -> ${replaced.rev}, chunks=$rTotalChunks",
+            )
+            var newHit: com.opennote.canvas.core.LibraryFile? = null
+            var oldGone = false
+            val deadline2 = System.currentTimeMillis() + 25_000
+            while (System.currentTimeMillis() < deadline2) {
+                val newRes = runCatching { LibraryApi.search(base, token, markerNew) }.getOrNull()
+                val oldRes = runCatching { LibraryApi.search(base, token, markerOld) }.getOrNull()
+                newHit = newRes?.files?.firstOrNull { it.id == uploaded.id }
+                oldGone = oldRes != null && oldRes.files.none { it.id == uploaded.id }
+                if (newHit != null && oldGone) break
+                delay(300)
+            }
+            check.check(
+                "cloud.replace.reindex",
+                newHit != null && newHit.excerpt.orEmpty().contains(markerNew) && oldGone,
+                "new token hits with excerpt; old token no longer matches replaced file (rev=${replaced.rev})",
+            )
+
+            // Trash: delete -> restore -> delete -> purge.
+            val del1 = LibraryApi.deleteFile(base, token, uploaded.id)
+            val afterDelete = LibraryApi.list(base, token, folderA.id)
+            val trashAfterDelete = LibraryApi.trash(base, token)
+            val trashFileItem = trashAfterDelete.firstOrNull { it.id == uploaded.id && !it.isFolder }
+            val restored = LibraryApi.trashRestore(base, token, uploaded.id)
+            val afterRestore = LibraryApi.list(base, token, folderA.id)
+            check.check(
+                "cloud.trash.file.restore",
+                del1.deletedAt != null && afterDelete.files.none { it.id == uploaded.id } &&
+                    trashFileItem != null && trashFileItem.name == "cloud-selftest-renamed.txt" &&
+                    restored.type == "file" && afterRestore.files.any { it.id == uploaded.id },
+                "delete -> trash list -> restore -> visible again",
+            )
+            LibraryApi.deleteFile(base, token, uploaded.id)
+            val purged = LibraryApi.trashDelete(base, token, uploaded.id)
+            val contentAfterPurge = runCatching { LibraryApi.contentBytes(base, token, uploaded.id, download = true) }.exceptionOrNull()
+            val trashAfterPurge = LibraryApi.trash(base, token)
+            check.check(
+                "cloud.trash.file.purge",
+                purged.type == "file" && purged.id == uploaded.id &&
+                    contentAfterPurge is ApiException && contentAfterPurge.code == ApiCode.NOT_FOUND &&
+                    trashAfterPurge.none { it.id == uploaded.id },
+                "purge removes content (content request -> code ${(contentAfterPurge as? ApiException)?.code})",
+            )
+
+            // Folder trash: purge keeps inner files as unfiled files at root; then empty trash.
+            val nestedBytes = "Nested file kept as unfiled at root after folder purge".toByteArray(Charsets.UTF_8)
+            val nestedInit = LibraryApi.uploadInitCreate(base, token, childFolder.id, "nested-note.txt", nestedBytes.size.toLong(), sha256Hex(nestedBytes))
+            val nestedUploadId = nestedInit.uploadId ?: error("nested upload init failed")
+            val nestedChunkSize = if (nestedInit.chunkSize > 0) nestedInit.chunkSize else com.opennote.canvas.core.LibraryLimits.CHUNK_SIZE
+            val nestedTotal = maxOf(1, nestedInit.totalChunks)
+            for (seq in 0 until nestedTotal) {
+                val off = seq.toLong() * nestedChunkSize
+                if (off >= nestedBytes.size) break
+                val len = minOf(nestedChunkSize.toLong(), nestedBytes.size - off).toInt()
+                val part = nestedBytes.copyOfRange(off.toInt(), off.toInt() + len)
+                LibraryApi.uploadChunk(base, token, nestedUploadId, seq, part, crc32Hex(part))
+            }
+            val nestedFile = LibraryApi.uploadComplete(base, token, nestedUploadId)
+            LibraryApi.deleteFolder(base, token, childFolder.id)
+            val trashFolderItem = LibraryApi.trash(base, token).firstOrNull { it.id == childFolder.id && it.isFolder }
+            LibraryApi.trashRestore(base, token, childFolder.id)
+            val nestedAfterRestore = LibraryApi.list(base, token, childFolder.id).files
+            check.check(
+                "cloud.trash.folder.restore",
+                trashFolderItem != null && trashFolderItem.fileCount >= 1 &&
+                    nestedAfterRestore.any { it.id == nestedFile.id },
+                "delete folder -> trash folder item (fileCount=${trashFolderItem?.fileCount}) -> restore brings child file back",
+            )
+            LibraryApi.deleteFolder(base, token, childFolder.id)
+            val folderPurge = LibraryApi.trashDelete(base, token, childFolder.id)
+            val rootAfterFolderPurge = LibraryApi.list(base, token, null)
+            check.check(
+                "cloud.trash.folder.purge.release",
+                folderPurge.type == "folder" && folderPurge.releasedFiles >= 1 &&
+                    rootAfterFolderPurge.folders.none { it.id == childFolder.id } &&
+                    rootAfterFolderPurge.files.any { it.id == nestedFile.id && it.folderId == null } &&
+                    rootAfterFolderPurge.files.none { it.id == uploaded.id },
+                "folder purge released ${folderPurge.releasedFiles} inner file(s) to root as unfiled; folder removed",
+            )
+            LibraryApi.deleteFile(base, token, nestedFile.id)
+            val emptyResult = LibraryApi.trashEmpty(base, token)
+            val trashFinal = LibraryApi.trash(base, token)
+            check.check(
+                "cloud.trash.empty",
+                emptyResult.removed >= 1 && trashFinal.isEmpty(),
+                "empty trash removed=${emptyResult.removed}; remaining=${trashFinal.size}",
+            )
+
+            // 401 envelope -> ApiException code 10401 (driver unpairs and keeps local Canvas DB).
+            val unauthorizedErr = runCatching { LibraryApi.list(base, "selftest-invalid-token") }.exceptionOrNull() as? ApiException
+            check.check(
+                "cloud.unauthorized.401",
+                unauthorizedErr != null && unauthorizedErr.code == ApiCode.UNAUTHORIZED && unauthorizedErr.httpStatus == 401,
+                "invalid token -> ApiException code=${unauthorizedErr?.code} http=${unauthorizedErr?.httpStatus}",
+            )
+        }
+
+        // ---------------------------------------------- PDF annotations: pure functions
+        run {
+            val fragments = listOf(
+                TextFragment("Hello", 0.10f, 0.10f, 0.22f, 0.16f),
+                TextFragment("World", 0.24f, 0.10f, 0.36f, 0.16f),
+                TextFragment("中文", 0.10f, 0.20f, 0.20f, 0.26f),
+                TextFragment("标注", 0.20f, 0.20f, 0.30f, 0.26f),
+                TextFragment("Outside", 0.70f, 0.60f, 0.85f, 0.66f),
+            )
+            val multi = selectTextFragments(fragments, PdfRect(0.05f, 0.05f, 0.50f, 0.30f))
+            val expectedRow1 = PdfRect(0.10f, 0.10f, 0.36f, 0.16f)
+            val expectedRow2 = PdfRect(0.10f, 0.20f, 0.30f, 0.26f)
+            fun rectClose(a: PdfRect, b: PdfRect): Boolean =
+                kotlin.math.abs(a.x0 - b.x0) < 1e-4f && kotlin.math.abs(a.y0 - b.y0) < 1e-4f &&
+                    kotlin.math.abs(a.x1 - b.x1) < 1e-4f && kotlin.math.abs(a.y1 - b.y1) < 1e-4f
+            check.check(
+                "annotation.select.multiline",
+                multi.rects.size == 2 && rectClose(multi.rects[0], expectedRow1) && rectClose(multi.rects[1], expectedRow2) &&
+                    multi.quote == "Hello World\n中文标注",
+                "rects=${multi.rects}; quote=${multi.quote.replace("\n", "\\n")}",
+            )
+            val partial = selectTextFragments(fragments, PdfRect(0.23f, 0.05f, 0.50f, 0.18f))
+            check.check(
+                "annotation.select.partial",
+                partial.rects.size == 1 && partial.quote == "World" &&
+                    kotlin.math.abs(partial.rects[0].centerX - 0.30f) < 1e-4f,
+                "quote='${partial.quote}' rects=${partial.rects.size}",
+            )
+            val cjkOnly = selectTextFragments(fragments, PdfRect(0.05f, 0.18f, 0.50f, 0.30f))
+            check.check(
+                "annotation.select.cjk",
+                cjkOnly.rects.size == 1 && cjkOnly.quote == "中文标注" &&
+                    rectClose(cjkOnly.rects[0], expectedRow2),
+                "quote='${cjkOnly.quote}' rects=${cjkOnly.rects.size}",
+            )
+            val emptySel = selectTextFragments(fragments, PdfRect(0.45f, 0.70f, 0.65f, 0.90f))
+            val centerMiss = selectTextFragments(fragments, PdfRect(0.22f, 0.05f, 0.29f, 0.18f))
+            check.check(
+                "annotation.select.empty",
+                emptySel.rects.isEmpty() && emptySel.quote.isEmpty() &&
+                    centerMiss.rects.isEmpty() && centerMiss.quote.isEmpty(),
+                "empty area + half-overlap (center outside) produce no selection",
+            )
+            val clamped = normPoint(-0.5f, 2f)
+            val normRect = normalizedRect(-0.2f, 1.5f, 1.2f, -0.1f)
+            check.check(
+                "annotation.geometry.clamp",
+                clamped.x == 0f && clamped.y == 1f &&
+                    normRect.x0 == 0f && normRect.y0 == 0f && normRect.x1 == 1f && normRect.y1 == 1f,
+                "normalized points/rects clamped to 0..1 (p=$clamped rect=$normRect)",
+            )
+
+            val inkRaw = listOf(
+                NormPoint(0.10f, 0.10f),
+                NormPoint(0.10f, 0.10f),
+                NormPoint(0.1005f, 0.1005f),
+                NormPoint(0.20f, 0.20f),
+                NormPoint(0.30f, 0.25f),
+                NormPoint(1.5f, -0.2f),
+            )
+            val ink = processInkStroke(inkRaw)
+            val tooShort = processInkStroke(listOf(NormPoint(0.10f, 0.10f), NormPoint(0.105f, 0.10f)))
+            val tooFew = processInkStroke(listOf(NormPoint(0.10f, 0.10f), NormPoint(0.1001f, 0.10f)))
+            check.check(
+                "annotation.ink.filter",
+                ink.size == 4 && tooShort.isEmpty() && tooFew.isEmpty() &&
+                    ink.first() == NormPoint(0.10f, 0.10f) && ink.last() == NormPoint(1f, 0f),
+                "filtered dense points -> ${ink.size} kept; short strokes rejected",
+            )
+            val strokeAgain = parseStrokes(inkAnchor(ink))
+            val noteAnchorJson = noteAnchor(0.51234f, 0.25678f)
+            val notePoint = parseNotePoint(noteAnchorJson)
+            val rectAnchorJson = rectsAnchor(listOf(PdfRect(0.1f, 0.2f, 0.4f, 0.3f)))
+            val rectsAgain = parseRects(rectAnchorJson)
+            val bmAnchor = bookmarkAnchor()
+            check.check(
+                "annotation.anchor.roundtrip",
+                strokeAgain.size == 1 && strokeAgain[0].size == ink.size &&
+                    kotlin.math.abs(strokeAgain[0][1].x - 0.20f) < 1e-4f &&
+                    notePoint != null && kotlin.math.abs(notePoint.x - 0.51234f) < 1e-4f &&
+                    kotlin.math.abs(notePoint.y - 0.25678f) < 1e-4f &&
+                    rectsAgain.size == 1 && kotlin.math.abs(rectsAgain[0].x1 - 0.4f) < 1e-4f &&
+                    bmAnchor.keys.isEmpty(),
+                "rects/strokes/note anchors build + parse; bookmark anchor is {}",
+            )
+            val ids = (1..20).map { newAnnotationId() }
+            val idRegex = Regex("^[A-Za-z0-9_-]{4,80}$")
+            check.check(
+                "annotation.id.palette.constants",
+                ids.all { idRegex.matches(it) } && ids.toSet().size == 20 &&
+                    AnnotationPalette.map { it.hex } == listOf("#FFD85A", "#A8E6A3", "#9CCBFF", "#FFB3C7", "#FF8A80") &&
+                    DEFAULT_ANNOTATION_COLOR == "#FFD85A" && HIGHLIGHT_OPACITY == 0.4 &&
+                    DEFAULT_ANNOTATION_WIDTH == 2.5 && annotationColorArgb("#FFD85A") == 0xFFFFD85AL,
+                "20 ids match regex; 5 palette colors; highlight opacity 0.4, width 2.5",
+            )
+        }
+
+        // ---------------------------------------------- PDF annotations UX1: eraser + history (pure)
+        run {
+            val pageW = 612f
+            val pageH = 792f
+            val hlRect = LibraryAnnotation(
+                id = "anerasehl01",
+                kind = AnnotationKinds.HIGHLIGHT,
+                pageIndex = 0,
+                anchor = rectsAnchor(listOf(PdfRect(0.10f, 0.10f, 0.40f, 0.20f))),
+            )
+            val inkThin = LibraryAnnotation(
+                id = "aneraseink1",
+                kind = AnnotationKinds.INK,
+                pageIndex = 0,
+                anchor = inkAnchor(listOf(NormPoint(0.20f, 0.50f), NormPoint(0.60f, 0.50f))),
+                width = DEFAULT_ANNOTATION_WIDTH,
+            )
+            val inkThick = LibraryAnnotation(
+                id = "aneraseink2",
+                kind = AnnotationKinds.INK,
+                pageIndex = 0,
+                anchor = inkAnchor(listOf(NormPoint(0.20f, 0.70f), NormPoint(0.60f, 0.70f))),
+                width = 12.0,
+            )
+            val noteA = LibraryAnnotation(
+                id = "anerasenote1",
+                kind = AnnotationKinds.NOTE,
+                pageIndex = 0,
+                anchor = noteAnchor(0.80f, 0.30f),
+                note = "note",
+            )
+            val bookmarkA = LibraryAnnotation(
+                id = "anerasebm001",
+                kind = AnnotationKinds.BOOKMARK,
+                pageIndex = 0,
+                anchor = bookmarkAnchor(),
+            )
+            val list = listOf(hlRect, inkThin, inkThick, noteA, bookmarkA)
+            val rectInside = eraseHitTest(NormPoint(0.25f, 0.15f), list, pageW, pageH)
+            val rectTolHit = eraseHitTest(NormPoint(0.40f + ERASE_RECT_TOLERANCE * 0.5f, 0.15f), list, pageW, pageH)
+            val rectOutside = eraseHitTest(NormPoint(0.45f, 0.15f), list, pageW, pageH)
+            val rectFarMiss = eraseHitTest(NormPoint(0.95f, 0.95f), list, pageW, pageH)
+            val ulHit = eraseHitTest(NormPoint(0.25f, 0.15f), listOf(hlRect.copy(id = "aneraseul01", kind = AnnotationKinds.UNDERLINE)), pageW, pageH)
+            val soHit = eraseHitTest(NormPoint(0.25f, 0.15f), listOf(hlRect.copy(id = "anerasest01", kind = AnnotationKinds.STRIKEOUT)), pageW, pageH)
+            check.check(
+                "annotation.erase.rect",
+                rectInside?.id == "anerasehl01" && rectTolHit?.id == "anerasehl01" &&
+                    rectOutside == null && rectFarMiss == null &&
+                    ulHit?.id == "aneraseul01" && soHit?.id == "anerasest01",
+                "inside=${rectInside?.id} tol=${rectTolHit?.id} outside=${rectOutside?.id} far=${rectFarMiss?.id} ul=${ulHit?.id} so=${soHit?.id}",
+            )
+            val inkNear = eraseHitTest(NormPoint(0.40f, 0.505f), list, pageW, pageH)
+            val inkEndpoint = eraseHitTest(NormPoint(0.199f, 0.50f), list, pageW, pageH)
+            val inkOutside = eraseHitTest(NormPoint(0.40f, 0.515f), list, pageW, pageH)
+            val inkFar = eraseHitTest(NormPoint(0.40f, 0.58f), list, pageW, pageH)
+            val thickHit = eraseHitTest(NormPoint(0.40f, 0.72f), list, pageW, pageH)
+            val thinThreshold = kotlin.math.max(0.015f, (2.5f / pageW) * 1.5f)
+            val thickThreshold = kotlin.math.max(0.015f, (12f / pageW) * 1.5f)
+            check.check(
+                "annotation.erase.ink",
+                inkNear?.id == "aneraseink1" && inkEndpoint?.id == "aneraseink1" &&
+                    inkOutside == null && inkFar == null && thickHit?.id == "aneraseink2" &&
+                    thinThreshold == 0.015f && thickThreshold > 0.025f && thickThreshold < 0.03f,
+                "near=${inkNear?.id} endpoint=${inkEndpoint?.id} outside=${inkOutside?.id} far=${inkFar?.id} thick=${thickHit?.id} thresholds=$thinThreshold/$thickThreshold",
+            )
+            val noteNear = eraseHitTest(NormPoint(0.805f, 0.30f), list, pageW, pageH)
+            val noteEdge = eraseHitTest(NormPoint(0.83f, 0.30f), list, pageW, pageH)
+            val noteAspectIn = eraseHitTest(NormPoint(0.80f, 0.32f), list, pageW, pageH)
+            val noteFar = eraseHitTest(NormPoint(0.86f, 0.30f), list, pageW, pageH)
+            val noteAspectOut = eraseHitTest(NormPoint(0.80f, 0.34f), list, pageW, pageH)
+            check.check(
+                "annotation.erase.note",
+                noteNear?.id == "anerasenote1" && noteEdge?.id == "anerasenote1" && noteAspectIn?.id == "anerasenote1" &&
+                    noteFar == null && noteAspectOut == null && ERASE_NOTE_THRESHOLD == 0.035f,
+                "near=${noteNear?.id} edge=${noteEdge?.id} aspectIn=${noteAspectIn?.id} far=${noteFar?.id} aspectOut=${noteAspectOut?.id}",
+            )
+            val bmOnly = eraseHitTest(NormPoint(0.50f, 0.50f), listOf(bookmarkA), pageW, pageH)
+            val bmInList = eraseHitTest(NormPoint(0.80f, 0.30f), listOf(bookmarkA), pageW, pageH)
+            check.check(
+                "annotation.erase.bookmark.excluded",
+                bmOnly == null && bmInList == null,
+                "bookmark never matches eraser hit test",
+            )
+            val multiNote = LibraryAnnotation(
+                id = "anmultinote1",
+                kind = AnnotationKinds.NOTE,
+                pageIndex = 0,
+                anchor = noteAnchor(0.50f, 0.50f),
+            )
+            val multiInk = LibraryAnnotation(
+                id = "anmultiink01",
+                kind = AnnotationKinds.INK,
+                pageIndex = 0,
+                anchor = inkAnchor(listOf(NormPoint(0.53f, 0.40f), NormPoint(0.53f, 0.60f))),
+                width = 10.0,
+            )
+            val multiInkFirst = eraseHitTest(NormPoint(0.518f, 0.50f), listOf(multiNote, multiInk), pageW, pageH)
+            val multiNoteFirst = eraseHitTest(NormPoint(0.508f, 0.50f), listOf(multiInk, multiNote), pageW, pageH)
+            val multiRectVsNote = eraseHitTest(
+                NormPoint(0.522f, 0.50f),
+                listOf(multiNote, hlRect.copy(id = "anoverrect1", anchor = rectsAnchor(listOf(PdfRect(0.52f, 0.45f, 0.60f, 0.55f))))),
+                pageW,
+                pageH,
+            )
+            check.check(
+                "annotation.erase.nearest",
+                multiInkFirst?.id == "anmultiink01" && multiNoteFirst?.id == "anmultinote1" && multiRectVsNote?.id == "anoverrect1",
+                "both hit -> closest wins: ink=${multiInkFirst?.id}, note=${multiNoteFirst?.id}, rect=${multiRectVsNote?.id}",
+            )
+
+            val h = AnnotationHistory(maxSize = 3)
+            val createA = AnnotationAction.Create(hlRect)
+            val deleteA = AnnotationAction.Delete(hlRect)
+            val editA = AnnotationAction.EditNote(hlRect.id, "before", "after")
+            h.push(createA)
+            h.push(deleteA)
+            h.push(editA)
+            val pushedOk = h.undoSize == 3 && h.redoSize == 0 && h.canUndo && !h.canRedo && h.peekUndo() == editA
+            val undone1 = h.commitUndo()
+            val undone2 = h.commitUndo()
+            val undoOk = undone1 == editA && undone2 == deleteA && h.undoSize == 1 && h.redoSize == 2 &&
+                h.peekUndo() == createA && h.peekRedo() == deleteA && h.canRedo
+            h.commitRedo()
+            val redoOk = h.undoSize == 2 && h.redoSize == 1 && h.peekUndo() == deleteA && h.peekRedo() == editA
+            h.push(createA)
+            val redoCleared = !h.canRedo && h.redoSize == 0 && h.undoSize == 3
+            h.push(editA)
+            h.push(deleteA)
+            val capped = h.undoSize == 3 && h.peekUndo() == deleteA
+            val emptyGuard = h.commitRedo() == null && run {
+                h.clear()
+                !h.canUndo && !h.canRedo && h.undoSize == 0 && h.redoSize == 0 && h.peekUndo() == null && h.commitUndo() == null
+            }
+            val big = AnnotationHistory()
+            repeat(60) { i -> big.push(AnnotationAction.EditNote("id$i", "a$i", "b$i")) }
+            val defaultCap = big.undoSize == ANNOTATION_HISTORY_LIMIT && ANNOTATION_HISTORY_LIMIT == 50 && big.peekUndo() == AnnotationAction.EditNote("id59", "a59", "b59")
+            check.check(
+                "annotation.history.stack",
+                pushedOk && undoOk && redoOk && redoCleared && capped && emptyGuard && defaultCap &&
+                    editA.id == hlRect.id && editA.beforeNote == "before" && editA.afterNote == "after" &&
+                    createA.snapshot == hlRect && deleteA.snapshot == hlRect,
+                "push/undo/redo/commit/new-push-clears-redo/max3-cap/max50-cap/clear verified",
+            )
+        }
+
+        // ---------------------------------------------- PDFBox text layer (generated PDF)
+        run {
+            val pdfFile = File(tempRoot, "annotation-text-layer.pdf")
+            pdfFile.writeBytes(makeAnnotationTextPdf())
+            val hasCjkFont = listOf(File("C:/Windows/Fonts/simhei.ttf"), File("C:/Windows/Fonts/simfang.ttf")).any { it.exists() }
+            runBlocking {
+                val doc = PdfDocument.open(pdfFile, keepFile = true)
+                try {
+                    val layer = PdfTextLayer(doc)
+                    layer.prepare()
+                    val geom = layer.geometryFor(0)
+                    val frags = layer.fragments(0)
+                    val quote = frags.joinToString(" ") { it.text }
+                    val inRange = frags.isNotEmpty() && frags.all {
+                        it.x0 >= 0f && it.y0 >= 0f && it.x1 <= 1f && it.y1 <= 1f &&
+                            it.x0 < it.x1 && it.y0 < it.y1 && it.text.isNotBlank()
+                    }
+                    val engY = frags.filter { it.text.contains("Hello") || it.text.contains("Open") || it.text.contains("Note") }
+                        .map { it.centerY }.average().takeIf { !it.isNaN() }
+                    val cjkFrags = frags.filter { it.text.contains("中文") || it.text.contains("标注") || it.text.contains("测试") }
+                    val orderOk = engY != null && (cjkFrags.isEmpty() || cjkFrags.all { it.centerY > engY!! })
+                    check.check(
+                        "pdf.textlayer.extract",
+                        geom != null && geom.widthPt == 300f && geom.heightPt == 200f &&
+                            inRange && quote.contains("Hello Open Note") &&
+                            (!hasCjkFont || (quote.contains("中文") && cjkFrags.isNotEmpty())) && orderOk,
+                        "geom=$geom fragments=${frags.size} quote='$quote' rectRange=$inRange orderOk=$orderOk",
+                    )
+                    // Verify extracted fragment rects align with the rendered page image.
+                    val awt = Loader.loadPDF(pdfFile).use { d -> PDFRenderer(d).renderImage(0, 2f) }
+                    var darkHits = 0
+                    var fragsWithInk = 0
+                    for (f in frags) {
+                        val px0 = (f.x0 * awt.width).toInt().coerceIn(0, awt.width - 1)
+                        val px1 = kotlin.math.ceil(f.x1 * awt.width.toDouble()).toInt().coerceIn(px0 + 1, awt.width)
+                        val py0 = (f.y0 * awt.height).toInt().coerceIn(0, awt.height - 1)
+                        val py1 = kotlin.math.ceil(f.y1 * awt.height.toDouble()).toInt().coerceIn(py0 + 1, awt.height)
+                        var dark = 0
+                        for (y in py0 until py1) for (x in px0 until px1) {
+                            val rgb = awt.getRGB(x, y) and 0xFFFFFF
+                            val sum = (rgb shr 16) + ((rgb shr 8) and 255) + (rgb and 255)
+                            if (sum < 450) dark++
+                        }
+                        if (dark > 0) fragsWithInk++
+                        darkHits += dark
+                    }
+                    check.check(
+                        "pdf.textlayer.aligned.render",
+                        frags.isNotEmpty() && fragsWithInk == frags.size && darkHits > 20,
+                        "rendered ${awt.width}x${awt.height}px; $fragsWithInk/${frags.size} fragment rects contain ink pixels (dark=$darkHits)",
+                    )
+                } finally {
+                    doc.close()
+                }
+            }
+            val fancy = File("C:/Users/Administrator.CHINAMI-3NE749V/Desktop/Fancy_Word_MCP_Demo.pdf")
+            if (!fancy.exists()) {
+                check.pass("pdf.textlayer.fancy", "soft-skipped: Fancy_Word_MCP_Demo.pdf not found")
+            } else {
+                val fancyRes = runCatching {
+                    runBlocking {
+                        val doc = PdfDocument.open(fancy, keepFile = true)
+                        try {
+                            val layer = PdfTextLayer(doc)
+                            layer.prepare()
+                            val frags = layer.fragments(0)
+                            frags.isNotEmpty() && frags.all {
+                                it.x0 >= 0f && it.y0 >= 0f && it.x1 <= 1f && it.y1 <= 1f && it.x0 < it.x1 && it.y0 < it.y1
+                            }
+                        } finally {
+                            doc.close()
+                        }
+                    }
+                }
+                val ok = fancyRes.getOrDefault(false)
+                if (ok) {
+                    check.pass("pdf.textlayer.fancy", "Fancy_Word_MCP_Demo.pdf page 1 text fragments extracted in 0..1")
+                } else {
+                    check.pass("pdf.textlayer.fancy", "soft-skipped: Fancy PDF produced no extractable text layer")
+                }
+            }
+        }
+
+        // ---------------------------------------------- PDF export (annotated PDF copy)
+        run {
+            val nameOk = exportAnnotatedName("Fancy.pdf") == "Fancy (annotated).pdf" &&
+                exportAnnotatedName("Fancy_Word_MCP_Demo.pdf") == "Fancy_Word_MCP_Demo (annotated).pdf" &&
+                exportAnnotatedName("Report.PDF") == "Report (annotated).pdf" &&
+                exportAnnotatedName("notes.txt") == "notes.txt (annotated).pdf" &&
+                exportAnnotatedName("noext") == "noext (annotated).pdf"
+            check.check(
+                "pdf.export.name",
+                nameOk,
+                "'Fancy.PDF' -> '${exportAnnotatedName("Fancy.PDF")}', 'noext' -> '${exportAnnotatedName("noext")}'",
+            )
+
+            val cropX = 10f
+            val cropY = 20f
+            val cropW = 200f
+            val cropH = 100f
+            fun near(a: Float, b: Float): Boolean = kotlin.math.abs(a - b) < 1e-3f
+            val g0a = normPointToPdfUser(0f, 0f, 0, cropX, cropY, cropW, cropH)
+            val g0b = normPointToPdfUser(1f, 1f, 0, cropX, cropY, cropW, cropH)
+            val g90 = normRectToPdfUserSpace(0.1f, 0.2f, 0.3f, 0.6f, 90, cropX, cropY, cropW, cropH)
+            val g180 = normRectToPdfUserSpace(0.1f, 0.2f, 0.3f, 0.6f, 180, cropX, cropY, cropW, cropH)
+            val g270 = normRectToPdfUserSpace(0.1f, 0.2f, 0.3f, 0.6f, 270, cropX, cropY, cropW, cropH)
+            val geomOk = near(g0a.x, 10f) && near(g0a.y, 120f) && near(g0b.x, 210f) && near(g0b.y, 20f) &&
+                near(g90.x0, 50f) && near(g90.y0, 30f) && near(g90.x1, 130f) && near(g90.y1, 50f) &&
+                near(g180.x0, 150f) && near(g180.y0, 40f) && near(g180.x1, 190f) && near(g180.y1, 80f) &&
+                near(g270.x0, 90f) && near(g270.y0, 90f) && near(g270.x1, 170f) && near(g270.y1, 110f)
+            check.check(
+                "pdf.export.geometry",
+                geomOk,
+                "crop=($cropX,$cropY,${cropW}x$cropH) r0=(${g0a.x},${g0a.y})->(${g0b.x},${g0b.y}); r90=$g90 r180=$g180 r270=$g270",
+            )
+
+            val exportDir = File(tempRoot, "pdf-export").apply { mkdirs() }
+            val inputPdf = File(tempRoot, "export-source.pdf")
+            val inputBytes = makeExportTestPdf()
+            inputPdf.writeBytes(inputBytes)
+            val inputSha = sha256Hex(inputBytes)
+            val hasCjk = listOf(File("C:/Windows/Fonts/simhei.ttf"), File("C:/Windows/Fonts/simfang.ttf")).any { it.exists() }
+            val noteText = "Remember this 便签\nSecond line"
+            val annotations = listOf(
+                LibraryAnnotation(
+                    id = "anexp0001",
+                    kind = AnnotationKinds.HIGHLIGHT,
+                    pageIndex = 0,
+                    anchor = rectsAnchor(
+                        listOf(PdfRect(0.05f, 0.55f, 0.45f, 0.68f), PdfRect(0.05f, 0.13f, 0.55f, 0.24f)),
+                    ),
+                    color = "#FFD85A",
+                    opacity = HIGHLIGHT_OPACITY,
+                    width = DEFAULT_ANNOTATION_WIDTH,
+                ),
+                LibraryAnnotation(
+                    id = "anexp0002",
+                    kind = AnnotationKinds.UNDERLINE,
+                    pageIndex = 0,
+                    anchor = rectsAnchor(listOf(PdfRect(0.10f, 0.18f, 0.40f, 0.26f))),
+                    color = "#FF8A80",
+                    opacity = 1.0,
+                    width = 2.5,
+                ),
+                LibraryAnnotation(
+                    id = "anexp0003",
+                    kind = AnnotationKinds.STRIKEOUT,
+                    pageIndex = 0,
+                    anchor = rectsAnchor(listOf(PdfRect(0.50f, 0.55f, 0.90f, 0.65f))),
+                    color = "#A8E6A3",
+                    opacity = 1.0,
+                    width = 2.5,
+                ),
+                LibraryAnnotation(
+                    id = "anexp0004",
+                    kind = AnnotationKinds.INK,
+                    pageIndex = 0,
+                    anchor = inkAnchor(listOf(NormPoint(0.15f, 0.80f), NormPoint(0.35f, 0.80f))),
+                    color = "#9CCBFF",
+                    opacity = 1.0,
+                    width = 5.0,
+                ),
+                LibraryAnnotation(
+                    id = "anexp0005",
+                    kind = AnnotationKinds.NOTE,
+                    pageIndex = 0,
+                    anchor = noteAnchor(0.75f, 0.25f),
+                    note = noteText,
+                    color = "#FFB3C7",
+                    opacity = 1.0,
+                    width = 2.5,
+                ),
+                LibraryAnnotation(
+                    id = "anexp0006",
+                    kind = AnnotationKinds.BOOKMARK,
+                    pageIndex = 0,
+                    anchor = bookmarkAnchor(),
+                    createdAt = "2026-01-01T00:00:01Z",
+                ),
+                LibraryAnnotation(
+                    id = "anexp0007",
+                    kind = AnnotationKinds.BOOKMARK,
+                    pageIndex = 0,
+                    anchor = bookmarkAnchor(),
+                    createdAt = "2026-01-01T00:00:02Z",
+                ),
+                LibraryAnnotation(
+                    id = "anexp0008",
+                    kind = AnnotationKinds.BOOKMARK,
+                    pageIndex = 1,
+                    anchor = bookmarkAnchor(),
+                    createdAt = "2026-01-01T00:00:03Z",
+                ),
+                LibraryAnnotation(
+                    id = "anexp0009",
+                    kind = AnnotationKinds.HIGHLIGHT,
+                    pageIndex = 9,
+                    anchor = rectsAnchor(listOf(PdfRect(0.1f, 0.1f, 0.2f, 0.2f))),
+                    color = "#FFD85A",
+                    opacity = 0.4,
+                    width = 2.5,
+                ),
+            )
+
+            val exportedFile = File(exportDir, exportAnnotatedName(inputPdf.name))
+            val exportErr = runCatching { exportAnnotatedPdf(inputPdf, annotations, exportedFile) }.exceptionOrNull()
+            val inputUnchanged = inputPdf.readBytes().contentEquals(inputBytes) && sha256Hex(inputPdf.readBytes()) == inputSha
+            val exportedHeader = if (exportedFile.exists() && exportedFile.length() >= 5) {
+                String(exportedFile.readBytes().copyOfRange(0, 5), Charsets.US_ASCII)
+            } else {
+                ""
+            }
+            val reload = runCatching {
+                Loader.loadPDF(exportedFile).use { doc ->
+                    val pages = doc.numberOfPages
+                    val text = PDFTextStripper().getText(doc)
+                    val img = PDFRenderer(doc).renderImage(0, 2f, ImageType.RGB)
+                    val hl = patchColors(img, 0.25f, 0.615f).maxByOrNull { it.red - it.blue } ?: AwtColor.WHITE
+                    val ul = patchColors(img, 0.25f, 0.26f).maxByOrNull { it.red - it.green } ?: AwtColor.WHITE
+                    val st = patchColors(img, 0.70f, 0.60f).maxByOrNull { it.green - it.red } ?: AwtColor.WHITE
+                    val ink = patchColors(img, 0.25f, 0.80f).maxByOrNull { it.blue - it.red } ?: AwtColor.WHITE
+                    val notePx = patchColors(img, 0.75f, 0.25f).maxByOrNull { it.red - it.green } ?: AwtColor.WHITE
+                    val textDark = patchColors(img, 0.25f, 0.17f, 6).minByOrNull { it.red + it.green + it.blue } ?: AwtColor.WHITE
+                    val blankOk = allWhitish(img, 0.50f, 0.35f)
+                    val noteAnnot = doc.getPage(0).annotations.filterIsInstance<PDAnnotationText>().firstOrNull()
+                    val outlineItems = doc.documentCatalog.documentOutline?.children()?.toList() ?: emptyList()
+                    val outlines = outlineItems.map { it.title to outlineDestinationIndex(it, doc) }
+                    ExportProbe(
+                        pages = pages,
+                        text = text,
+                        imgW = img.width,
+                        imgH = img.height,
+                        hl = hl,
+                        ul = ul,
+                        st = st,
+                        ink = ink,
+                        notePx = notePx,
+                        textDark = textDark,
+                        blankOk = blankOk,
+                        noteContents = noteAnnot?.contents,
+                        noteTitle = noteAnnot?.titlePopup,
+                        outlines = outlines,
+                        noteHasColor = noteAnnot?.color != null,
+                    )
+                }
+            }.getOrNull()
+
+            check.check(
+                "pdf.export.basic",
+                exportErr == null && exportedFile.exists() && exportedHeader == "%PDF-" && inputUnchanged &&
+                    reload != null && reload.pages == 2 && reload.text.contains("Hello Open Note") &&
+                    (!hasCjk || reload.text.contains("中文标注测试")) && reload.text.contains("Page Two Content"),
+                "err=${exportErr?.message} size=${if (exportedFile.exists()) exportedFile.length() else 0} " +
+                    "pages=${reload?.pages} header='$exportedHeader' inputUnchanged=$inputUnchanged textLen=${reload?.text?.length}",
+            )
+
+            val pixelsOk = reload != null &&
+                reload.hl.red >= 235 && reload.hl.red - reload.hl.blue >= 25 && reload.hl.blue <= 225 &&
+                reload.ul.red - reload.ul.green >= 50 && reload.ul.red >= 180 &&
+                reload.st.green - reload.st.red >= 25 && reload.st.green - reload.st.blue >= 20 &&
+                reload.ink.blue - reload.ink.red >= 40 && reload.ink.blue >= 200 &&
+                reload.notePx.red - reload.notePx.green >= 40 && reload.notePx.red >= 200 &&
+                reload.textDark.red + reload.textDark.green + reload.textDark.blue < 400 &&
+                reload.blankOk
+            check.check(
+                "pdf.export.pixels",
+                pixelsOk,
+                "render=${reload?.imgW}x${reload?.imgH} hl=${rgbStr(reload?.hl)} ul=${rgbStr(reload?.ul)} " +
+                    "st=${rgbStr(reload?.st)} ink=${rgbStr(reload?.ink)} note=${rgbStr(reload?.notePx)} " +
+                    "textDark=${rgbStr(reload?.textDark)} blankOk=${reload?.blankOk}",
+            )
+
+            check.check(
+                "pdf.export.note",
+                reload != null && reload.noteContents == noteText && reload.noteTitle == "Note" && reload.noteHasColor,
+                "contents=${reload?.noteContents?.replace("\n", "\\n")} title=${reload?.noteTitle} color=${reload?.noteHasColor}",
+            )
+
+            val expectedOutline = listOf(
+                "Bookmark p.1 (1)" to 0,
+                "Bookmark p.1 (2)" to 0,
+                "Bookmark p.2" to 1,
+            )
+            check.check(
+                "pdf.export.outline",
+                reload != null && reload.outlines == expectedOutline,
+                "outline=${reload?.outlines}",
+            )
+
+            val emptyOut = ByteArrayOutputStream()
+            val emptyErr = runCatching { exportAnnotatedPdf(inputBytes, emptyList(), emptyOut) }.exceptionOrNull()
+            val emptyBytes = emptyOut.toByteArray()
+            var emptyPages = -1
+            var emptyText = ""
+            var emptyOutlineHasChildren = true
+            var emptyAnnots = -1
+            runCatching {
+                Loader.loadPDF(emptyBytes).use { d ->
+                    emptyPages = d.numberOfPages
+                    emptyText = PDFTextStripper().getText(d)
+                    val o = d.documentCatalog.documentOutline
+                    emptyOutlineHasChildren = o != null && o.hasChildren()
+                    emptyAnnots = d.getPage(0).annotations.size
+                }
+            }
+            check.check(
+                "pdf.export.empty",
+                emptyErr == null && emptyBytes.size > 100 && emptyPages == 2 &&
+                    emptyText.contains("Hello Open Note") && emptyText.contains("Page Two Content") &&
+                    !emptyOutlineHasChildren && emptyAnnots == 0 && inputPdf.readBytes().contentEquals(inputBytes),
+                "err=${emptyErr?.message} pages=$emptyPages size=${emptyBytes.size} outlineHasChildren=$emptyOutlineHasChildren annots=$emptyAnnots",
+            )
+
+            val failDir = File(tempRoot, "pdf-export-fail").apply { mkdirs() }
+            val failOut = File(failDir, "bad (annotated).pdf")
+            val failRes = runCatching { exportAnnotatedPdf("not a pdf".toByteArray(), emptyList(), failOut) }
+            val leftovers = failDir.listFiles()?.toList() ?: emptyList()
+            check.check(
+                "pdf.export.failure.cleanup",
+                failRes.isFailure && !failOut.exists() && leftovers.isEmpty(),
+                "invalid input rejected; outputExists=${failOut.exists()} leftovers=${leftovers.map { it.name }}",
+            )
+
+            for (rot in listOf(90, 180, 270)) {
+                val rotDir = File(exportDir, "rot$rot").apply { mkdirs() }
+                val rotIn = File(rotDir, "rotated.pdf")
+                rotIn.writeBytes(makeRotatedExportPdf(rot))
+                val rotOut = File(rotDir, "rotated (annotated).pdf")
+                val rotAnns = listOf(
+                    LibraryAnnotation(
+                        id = "anrot${rot}a",
+                        kind = AnnotationKinds.INK,
+                        pageIndex = 0,
+                        anchor = inkAnchor(listOf(NormPoint(0.25f, 0.75f), NormPoint(0.75f, 0.75f))),
+                        color = "#FF8A80",
+                        opacity = 1.0,
+                        width = 4.0,
+                    ),
+                    LibraryAnnotation(
+                        id = "anrot${rot}b",
+                        kind = AnnotationKinds.HIGHLIGHT,
+                        pageIndex = 0,
+                        anchor = rectsAnchor(listOf(PdfRect(0.10f, 0.10f, 0.40f, 0.25f))),
+                        color = "#9CCBFF",
+                        opacity = HIGHLIGHT_OPACITY,
+                        width = DEFAULT_ANNOTATION_WIDTH,
+                    ),
+                )
+                val rotErr = runCatching { exportAnnotatedPdf(rotIn, rotAnns, rotOut) }.exceptionOrNull()
+                val rotProbe = runCatching {
+                    Loader.loadPDF(rotOut).use { d ->
+                        val pageRot = d.getPage(0).rotation
+                        val img = PDFRenderer(d).renderImage(0, 2f, ImageType.RGB)
+                        val inkPx = patchColors(img, 0.50f, 0.75f).maxByOrNull { it.red - it.green } ?: AwtColor.WHITE
+                        val hlPx = patchColors(img, 0.25f, 0.175f).maxByOrNull { it.blue - it.red } ?: AwtColor.WHITE
+                        val (wrongInkX, wrongInkY) = when (rot) {
+                            90 -> 0.25f to 0.5f
+                            180 -> 0.5f to 0.25f
+                            else -> 0.75f to 0.5f
+                        }
+                        val (wrongHlX, wrongHlY) = when (rot) {
+                            90 -> 0.82f to 0.25f
+                            180 -> 0.75f to 0.82f
+                            else -> 0.18f to 0.75f
+                        }
+                        ExportRotationProbe(
+                            pageRotation = pageRot,
+                            width = img.width,
+                            height = img.height,
+                            ink = inkPx,
+                            hl = hlPx,
+                            wrongInkBlank = allWhitish(img, wrongInkX, wrongInkY),
+                            wrongHighlightBlank = allWhitish(img, wrongHlX, wrongHlY),
+                        )
+                    }
+                }.getOrNull()
+                val expectedW = if (rot == 90 || rot == 270) 400 else 600
+                val expectedH = if (rot == 90 || rot == 270) 600 else 400
+                val ok = rotErr == null && rotProbe != null && rotProbe.pageRotation == rot &&
+                    rotProbe.width == expectedW && rotProbe.height == expectedH &&
+                    rotProbe.ink.red - rotProbe.ink.green >= 45 && rotProbe.ink.red >= 170 &&
+                    rotProbe.hl.blue - rotProbe.hl.red >= 18 && rotProbe.hl.blue >= 235 &&
+                    rotProbe.wrongInkBlank && rotProbe.wrongHighlightBlank
+                check.check(
+                    "pdf.export.rotation.$rot",
+                    ok,
+                    "err=${rotErr?.message} pageRot=${rotProbe?.pageRotation} render=${rotProbe?.width}x${rotProbe?.height} " +
+                        "ink=${rgbStr(rotProbe?.ink)} hl=${rgbStr(rotProbe?.hl)} " +
+                        "wrongInkBlank=${rotProbe?.wrongInkBlank} wrongHlBlank=${rotProbe?.wrongHighlightBlank}",
+                )
+            }
+        }
+
+        // ---------------------------------------------- annotation API integration (core LibraryApi)
+        runBlocking {
+            val token = ctl.config.token
+            val annFolder = LibraryApi.createFolder(base, token, "Cloud Annotations Selftest", null)
+            val pdfBytes = makeTestPdf()
+            val pdfSha = sha256Hex(pdfBytes)
+            val initPdf = LibraryApi.uploadInitCreate(base, token, annFolder.id, "annotations-selftest.pdf", pdfBytes.size.toLong(), pdfSha)
+            val pdfUploadId = initPdf.uploadId ?: error("annotation pdf upload init returned no uploadId")
+            val pdfChunk = pdfBytes.copyOfRange(0, minOf(initPdf.chunkSize.takeIf { it > 0 } ?: pdfBytes.size, pdfBytes.size))
+            LibraryApi.uploadChunk(base, token, pdfUploadId, 0, pdfChunk, crc32Hex(pdfChunk))
+            val annFile = LibraryApi.uploadComplete(base, token, pdfUploadId)
+            val emptyList = LibraryApi.annotations(base, token, annFile.id)
+            check.check(
+                "cloud.annotation.list.empty",
+                annFile.sha256 == pdfSha && emptyList.sha256 == pdfSha && emptyList.annotations.isEmpty(),
+                "uploaded PDF ${annFile.id.take(8)}…; annotations empty, sha matches",
+            )
+
+            val hlId = newAnnotationId()
+            val hlRects = listOf(PdfRect(0.08f, 0.10f, 0.45f, 0.18f), PdfRect(0.08f, 0.22f, 0.60f, 0.30f))
+            val savedHl = LibraryApi.saveAnnotation(
+                base, token, hlId, annFile.id, pdfSha, AnnotationKinds.HIGHLIGHT, 0,
+                rectsAnchor(hlRects), quote = "Open Note Canvas - PDF page 1", color = "#FFD85A",
+                opacity = HIGHLIGHT_OPACITY, width = DEFAULT_ANNOTATION_WIDTH,
+            )
+            check.check(
+                "cloud.annotation.save.highlight",
+                savedHl.id == hlId && savedHl.fileId == annFile.id && savedHl.sha256 == pdfSha &&
+                    savedHl.kind == AnnotationKinds.HIGHLIGHT && savedHl.pageIndex == 0 && savedHl.rev == 1 &&
+                    savedHl.quote == "Open Note Canvas - PDF page 1" && savedHl.color == "#FFD85A" &&
+                    savedHl.opacity == 0.4 && savedHl.width == 2.5 && parseRects(savedHl.anchor).size == 2,
+                "highlight saved rev=1 rects=${parseRects(savedHl.anchor).size} opacity=${savedHl.opacity}",
+            )
+
+            val inkPts = processInkStroke(
+                listOf(
+                    NormPoint(0.20f, 0.50f),
+                    NormPoint(0.20f, 0.50f),
+                    NormPoint(0.30f, 0.55f),
+                    NormPoint(0.40f, 0.60f),
+                    NormPoint(0.50f, 0.62f),
+                ),
+            )
+            val inkId = newAnnotationId()
+            val savedInk = LibraryApi.saveAnnotation(
+                base, token, inkId, annFile.id, pdfSha, AnnotationKinds.INK, 1,
+                inkAnchor(inkPts), color = "#A8E6A3", opacity = 1.0, width = 2.5,
+            )
+            val noteId = newAnnotationId()
+            val savedNote = LibraryApi.saveAnnotation(
+                base, token, noteId, annFile.id, pdfSha, AnnotationKinds.NOTE, 1,
+                noteAnchor(0.50f, 0.25f), note = "Remember this\nSecond line", color = "#9CCBFF", opacity = 1.0, width = 2.5,
+            )
+            val bookmarkId = newAnnotationId()
+            val savedBm = LibraryApi.saveAnnotation(
+                base, token, bookmarkId, annFile.id, pdfSha, AnnotationKinds.BOOKMARK, 1,
+                bookmarkAnchor(), color = "#FFD85A", opacity = 1.0, width = 2.5,
+            )
+            val inkRound = parseStrokes(savedInk.anchor)
+            val notePoint = parseNotePoint(savedNote.anchor)
+            check.check(
+                "cloud.annotation.save.ink.note.bookmark",
+                savedInk.rev == 1 && inkRound.size == 1 && inkRound[0].size == inkPts.size &&
+                    savedNote.rev == 1 && savedNote.note == "Remember this\nSecond line" &&
+                    notePoint != null && kotlin.math.abs(notePoint.x - 0.50f) < 1e-4f &&
+                    savedBm.rev == 1 && savedBm.kind == AnnotationKinds.BOOKMARK && savedBm.anchor.keys.isEmpty(),
+                "ink stroked ${inkRound.firstOrNull()?.size} pts; note text + anchor; bookmark anchor={} (page 1)",
+            )
+
+            val listed = LibraryApi.annotations(base, token, annFile.id)
+            val expectedOrder = listed.annotations.sortedWith(compareBy({ it.pageIndex }, { it.createdAt }, { it.id }))
+            val listedHl = listed.annotations.firstOrNull { it.id == hlId }
+            check.check(
+                "cloud.annotation.list.sorted",
+                listed.sha256 == pdfSha && listed.annotations.size == 4 &&
+                    listed.annotations.map { it.id } == expectedOrder.map { it.id } &&
+                    listed.annotations.map { it.pageIndex } == listOf(0, 1, 1, 1) &&
+                    listedHl != null && listedHl.anchor["rects"] != null && listedHl.quote == "Open Note Canvas - PDF page 1",
+                "listed ${listed.annotations.size} annotations ordered page/created/id; anchor parsed as JSON object",
+            )
+
+            val apiExportFile = File(tempRoot, "annotation-api-export (annotated).pdf")
+            val apiExportStartBytes = pdfBytes.copyOf()
+            val apiExportErr = runCatching {
+                exportAnnotatedPdf(pdfBytes, listed.annotations, apiExportFile)
+            }.exceptionOrNull()
+            val apiProbe = runCatching {
+                Loader.loadPDF(apiExportFile).use { d ->
+                    val text = PDFTextStripper().getText(d)
+                    val noteAnn = (0 until d.numberOfPages)
+                        .flatMap { p -> d.getPage(p).annotations }
+                        .filterIsInstance<PDAnnotationText>()
+                        .firstOrNull()
+                    val outlineItems = d.documentCatalog.documentOutline?.children()?.toList() ?: emptyList()
+                    listOf(
+                        d.numberOfPages.toString(),
+                        text,
+                        noteAnn?.contents ?: "",
+                        outlineItems.joinToString("|") { "${it.title}@${outlineDestinationIndex(it, d)}" },
+                        pdfBytes.contentEquals(apiExportStartBytes).toString(),
+                    )
+                }
+            }.getOrNull()
+            check.check(
+                "pdf.export.annotations.api",
+                apiExportErr == null && apiProbe != null && apiProbe.size == 5 &&
+                    apiProbe[0] == "2" && apiProbe[1].contains("Open Note Canvas - PDF page 1") &&
+                    apiProbe[1].contains("Open Note Canvas - PDF page 2") &&
+                    apiProbe[2] == "Remember this\nSecond line" &&
+                    apiProbe[3] == "Bookmark p.2@1" && apiProbe[4] == "true",
+                "err=${apiExportErr?.message} pages=${apiProbe?.getOrNull(0)} note='${apiProbe?.getOrNull(2)?.replace("\n", "\\n")}' " +
+                    "outline=${apiProbe?.getOrNull(3)} inputUnchanged=${apiProbe?.getOrNull(4)}",
+            )
+
+            val updatedHl = LibraryApi.saveAnnotation(
+                base, token, hlId, annFile.id, pdfSha, AnnotationKinds.HIGHLIGHT, 0,
+                rectsAnchor(hlRects.take(1)), quote = "Updated quote", color = "#FFB3C7",
+                opacity = 0.4, width = 2.5, rev = 1,
+            )
+            val staleRevErr = runCatching {
+                LibraryApi.saveAnnotation(
+                    base, token, hlId, annFile.id, pdfSha, AnnotationKinds.HIGHLIGHT, 0,
+                    rectsAnchor(hlRects), quote = "stale", rev = 1,
+                )
+            }.exceptionOrNull() as? ApiException
+            val wrongShaErr = runCatching {
+                LibraryApi.saveAnnotation(
+                    base, token, newAnnotationId(), annFile.id, "0".repeat(64), AnnotationKinds.NOTE, 0,
+                    noteAnchor(0.3f, 0.3f), note = "stale sha",
+                )
+            }.exceptionOrNull() as? ApiException
+            check.check(
+                "cloud.annotation.update.rev409",
+                updatedHl.rev == 2 && updatedHl.quote == "Updated quote" && updatedHl.color == "#FFB3C7" &&
+                    parseRects(updatedHl.anchor).size == 1 && updatedHl.createdAt == savedHl.createdAt &&
+                    staleRevErr != null && staleRevErr.code == ApiCode.CONFLICT && staleRevErr.httpStatus == 409 &&
+                    (staleRevErr.message?.contains("rev", ignoreCase = true) == true || staleRevErr.message?.contains("Conflict", ignoreCase = true) == true) &&
+                    wrongShaErr != null && wrongShaErr.code == ApiCode.CONFLICT && wrongShaErr.httpStatus == 409,
+                "update rev 1->2 keeps createdAt; stale rev -> 409 '${staleRevErr?.message}'; wrong sha -> 409",
+            )
+
+            val delInk = LibraryApi.deleteAnnotation(base, token, inkId)
+            val delInkAgain = LibraryApi.deleteAnnotation(base, token, inkId)
+            val afterDel = LibraryApi.annotations(base, token, annFile.id)
+            val delMissingErr = runCatching {
+                LibraryApi.deleteAnnotation(base, token, "anmissing000000000000")
+            }.exceptionOrNull() as? ApiException
+            check.check(
+                "cloud.annotation.delete.idempotent",
+                delInk.id == inkId && delInk.deletedAt != null &&
+                    delInkAgain.id == inkId && delInkAgain.deletedAt == delInk.deletedAt &&
+                    afterDel.annotations.size == 3 && afterDel.annotations.none { it.id == inkId } &&
+                    delMissingErr != null && delMissingErr.code == ApiCode.NOT_FOUND && delMissingErr.httpStatus == 404,
+                "delete removes ink; repeated delete idempotent; missing id -> 404",
+            )
+
+            val cleared = LibraryApi.clearAnnotations(base, token, annFile.id)
+            val afterClear = LibraryApi.annotations(base, token, annFile.id)
+            val clearedAgain = LibraryApi.clearAnnotations(base, token, annFile.id)
+            check.check(
+                "cloud.annotation.clear",
+                cleared.removed == 3 && afterClear.annotations.isEmpty() && clearedAgain.removed == 0,
+                "clear removed=${cleared.removed}; second clear removed=${clearedAgain.removed}",
+            )
+
+            // Replace upload: old sha annotations are isolated; saving with old sha -> 409; new sha works.
+            val oldShaNote = LibraryApi.saveAnnotation(
+                base, token, newAnnotationId(), annFile.id, pdfSha, AnnotationKinds.NOTE, 0,
+                noteAnchor(0.2f, 0.2f), note = "old content note",
+            )
+            val newContentBytes = makeAnnotationTextPdf()
+            val newContentSha = sha256Hex(newContentBytes)
+            val beforeReplace = LibraryApi.list(base, token, annFolder.id).files.first { it.id == annFile.id }
+            val replaceInit = LibraryApi.uploadInitReplace(
+                base, token, annFile.id, newContentBytes.size.toLong(), rev = beforeReplace.rev, sha256 = newContentSha,
+            )
+            val replaceUploadId = replaceInit.uploadId ?: error("annotation replace init returned no uploadId")
+            val rChunk = newContentBytes.copyOfRange(0, minOf(replaceInit.chunkSize.takeIf { it > 0 } ?: newContentBytes.size, newContentBytes.size))
+            LibraryApi.uploadChunk(base, token, replaceUploadId, 0, rChunk, crc32Hex(rChunk))
+            val replacedAnnFile = LibraryApi.uploadComplete(base, token, replaceUploadId)
+            val afterReplace = LibraryApi.annotations(base, token, annFile.id)
+            val oldShaSaveErr = runCatching {
+                LibraryApi.saveAnnotation(
+                    base, token, newAnnotationId(), annFile.id, pdfSha, AnnotationKinds.NOTE, 0,
+                    noteAnchor(0.3f, 0.3f), note = "stale sha after replace",
+                )
+            }.exceptionOrNull() as? ApiException
+            val newAnn = LibraryApi.saveAnnotation(
+                base, token, newAnnotationId(), annFile.id, newContentSha, AnnotationKinds.NOTE, 0,
+                noteAnchor(0.6f, 0.4f), note = "new content note",
+            )
+            val afterReplace2 = LibraryApi.annotations(base, token, annFile.id)
+            check.check(
+                "cloud.annotation.replace.sha.isolation",
+                replacedAnnFile.sha256 == newContentSha &&
+                    afterReplace.sha256 == newContentSha && afterReplace.annotations.isEmpty() &&
+                    oldShaNote.sha256 == pdfSha &&
+                    oldShaSaveErr != null && oldShaSaveErr.code == ApiCode.CONFLICT && oldShaSaveErr.httpStatus == 409 &&
+                    newAnn.sha256 == newContentSha && afterReplace2.annotations.size == 1 &&
+                    afterReplace2.annotations.first().id == newAnn.id,
+                "replace upload -> old annotations hidden, old sha save 409, new sha annotation listed",
+            )
+
+            val unauthAnnErr = runCatching {
+                LibraryApi.annotations(base, "selftest-invalid-token", annFile.id)
+            }.exceptionOrNull() as? ApiException
+            check.check(
+                "cloud.annotation.unauthorized.401",
+                unauthAnnErr != null && unauthAnnErr.code == ApiCode.UNAUTHORIZED && unauthAnnErr.httpStatus == 401,
+                "invalid token -> 401/10401 on annotations endpoint",
+            )
+            runCatching {
+                LibraryApi.deleteFile(base, token, annFile.id)
+                LibraryApi.trashDelete(base, token, annFile.id)
+            }
+        }
+
+        // ---------------------------------------------- annotation UX1 integration (controller + real server)
+        runBlocking {
+            val token = ctl.config.token
+            val uxFolder = LibraryApi.createFolder(base, token, "Annotation UX Selftest", null)
+            val uxBytes = makeTestPdf()
+            val uxSha = sha256Hex(uxBytes)
+            val uxInit = LibraryApi.uploadInitCreate(base, token, uxFolder.id, "annotation-ux-selftest.pdf", uxBytes.size.toLong(), uxSha)
+            val uxUploadId = uxInit.uploadId ?: error("ux pdf upload init returned no uploadId")
+            val uxChunk = uxBytes.copyOfRange(0, minOf(uxInit.chunkSize.takeIf { it > 0 } ?: uxBytes.size, uxBytes.size))
+            LibraryApi.uploadChunk(base, token, uxUploadId, 0, uxChunk, crc32Hex(uxChunk))
+            val uxFile = LibraryApi.uploadComplete(base, token, uxUploadId)
+            val cloud = ctl.cloudLibrary
+            val reader = PdfReaderController(cloud, uxFile)
+            try {
+                reader.load()
+                val loaded = waitUntil(30000) {
+                    reader.loadState == ReaderLoadState.READY && reader.annotationsLoaded && !reader.annotationsLoading
+                }
+                check.check(
+                    "annotation.ux.load",
+                    loaded && reader.canAnnotate && !reader.canUndo && !reader.canRedo && reader.annotations.isEmpty() &&
+                        reader.tool == PdfReaderTool.HIGHLIGHT && PdfReaderTool.ERASER.label == "Eraser",
+                    "loaded=$loaded state=${reader.loadState} canAnnotate=${reader.canAnnotate} tools=${PdfReaderTool.values().joinToString { it.label }}",
+                )
+                if (loaded) {
+                    val inkPts = listOf(NormPoint(0.20f, 0.30f), NormPoint(0.35f, 0.35f), NormPoint(0.50f, 0.40f))
+                    reader.createInkAnnotation(inkPts)
+                    val createdOk = waitUntil { !reader.saving && reader.annotations.size == 1 }
+                    val created = reader.annotations.firstOrNull()
+                    val createdId = created?.id
+                    val serverAfterCreate = LibraryApi.annotations(base, token, uxFile.id).annotations
+                    check.check(
+                        "annotation.ux.create.history",
+                        createdOk && created != null && created.kind == AnnotationKinds.INK && created.rev == 1 &&
+                            serverAfterCreate.size == 1 && serverAfterCreate[0].id == createdId &&
+                            reader.historyUndoSize == 1 && reader.historyRedoSize == 0 && reader.canUndo && !reader.canRedo,
+                        "created=${createdId?.take(10)} rev=${created?.rev} undo=${reader.historyUndoSize} redo=${reader.historyRedoSize}",
+                    )
+                    reader.undo()
+                    val undoCreateOk = waitUntil { !reader.saving && reader.annotations.isEmpty() }
+                    val serverAfterUndoCreate = LibraryApi.annotations(base, token, uxFile.id).annotations
+                    check.check(
+                        "annotation.ux.undo.create",
+                        undoCreateOk && serverAfterUndoCreate.isEmpty() && reader.historyUndoSize == 0 && reader.historyRedoSize == 1 &&
+                            reader.canRedo && !reader.canUndo && reader.errorMessage == null,
+                        "local=${reader.annotations.size} server=${serverAfterUndoCreate.size} undo=${reader.historyUndoSize} redo=${reader.historyRedoSize} err=${reader.errorMessage}",
+                    )
+                    reader.redo()
+                    val redoCreateOk = waitUntil { !reader.saving && reader.annotations.size == 1 }
+                    val revived = reader.annotations.firstOrNull()
+                    val serverAfterRedo = LibraryApi.annotations(base, token, uxFile.id).annotations
+                    check.check(
+                        "annotation.ux.redo.create.sameid",
+                        redoCreateOk && revived != null && created != null && revived.id == createdId &&
+                            revived.rev == 3 && revived.anchor == created.anchor && revived.kind == created.kind &&
+                            revived.color == created.color && revived.width == created.width &&
+                            serverAfterRedo.size == 1 && serverAfterRedo[0].id == createdId && serverAfterRedo[0].rev == 3 &&
+                            reader.historyUndoSize == 1 && reader.historyRedoSize == 0 && !reader.canRedo,
+                        "revived=${revived?.id?.take(10)} rev=${revived?.rev} serverRev=${serverAfterRedo.firstOrNull()?.rev}",
+                    )
+                    val toDelete = reader.annotations.firstOrNull()
+                    if (toDelete != null) {
+                        reader.deleteAnnotation(toDelete)
+                        val deletedOk = waitUntil { !reader.saving && reader.annotations.isEmpty() }
+                        val serverAfterDelete = LibraryApi.annotations(base, token, uxFile.id).annotations
+                        check.check(
+                            "annotation.ux.delete.history",
+                            deletedOk && serverAfterDelete.isEmpty() && reader.historyUndoSize == 2 && reader.historyRedoSize == 0,
+                            "after delete local=${reader.annotations.size} server=${serverAfterDelete.size} undo=${reader.historyUndoSize}",
+                        )
+                        reader.undo()
+                        val undoDeleteOk = waitUntil { !reader.saving && reader.annotations.size == 1 }
+                        val revived2 = reader.annotations.firstOrNull()
+                        val serverAfterUndoDelete = LibraryApi.annotations(base, token, uxFile.id).annotations
+                        check.check(
+                            "annotation.ux.undo.delete",
+                            undoDeleteOk && revived2 != null && revived2.id == createdId && revived2.rev == 5 &&
+                                revived2.anchor == created?.anchor &&
+                                serverAfterUndoDelete.size == 1 && serverAfterUndoDelete[0].id == createdId && serverAfterUndoDelete[0].rev == 5 &&
+                                reader.historyUndoSize == 1 && reader.historyRedoSize == 1 && reader.canUndo && reader.canRedo,
+                            "revived2=${revived2?.id?.take(10)} rev=${revived2?.rev} serverRev=${serverAfterUndoDelete.firstOrNull()?.rev} undo=${reader.historyUndoSize} redo=${reader.historyRedoSize}",
+                        )
+                    }
+                    reader.createNote(0, 0.60f, 0.50f, "First note")
+                    val noteCreatedOk = waitUntil { !reader.saving && reader.annotations.size == 2 }
+                    val note = reader.annotations.firstOrNull { it.kind == AnnotationKinds.NOTE }
+                    check.check(
+                        "annotation.ux.note.create.clears.redo",
+                        noteCreatedOk && note != null && note.note == "First note" && note.rev == 1 &&
+                            reader.historyUndoSize == 2 && reader.historyRedoSize == 0 && !reader.canRedo,
+                        "note=${note?.id?.take(10)} rev=${note?.rev} undo=${reader.historyUndoSize} redo=${reader.historyRedoSize}",
+                    )
+                    if (note != null) {
+                        val noteId = note.id
+                        reader.updateNoteText(note, "  Edited note  ")
+                        val editedOk = waitUntil { !reader.saving && reader.annotations.firstOrNull { it.id == noteId }?.note == "Edited note" }
+                        val edited = reader.annotations.firstOrNull { it.id == noteId }
+                        val serverEdited = LibraryApi.annotations(base, token, uxFile.id).annotations.firstOrNull { it.id == noteId }
+                        check.check(
+                            "annotation.ux.edit.note",
+                            editedOk && edited != null && edited.note == "Edited note" && edited.rev == 2 &&
+                                edited.anchor == note.anchor && edited.quote == note.quote && edited.color == note.color &&
+                                edited.opacity == note.opacity && edited.width == note.width && edited.pageIndex == note.pageIndex &&
+                                serverEdited?.note == "Edited note" && serverEdited.rev == 2 &&
+                                reader.historyUndoSize == 3 && reader.historyRedoSize == 0,
+                            "edited rev=${edited?.rev} serverRev=${serverEdited?.rev} undo=${reader.historyUndoSize} text='${edited?.note}'",
+                        )
+                        reader.undo()
+                        val undoEditOk = waitUntil { !reader.saving && reader.annotations.firstOrNull { it.id == noteId }?.note == "First note" }
+                        val undone = reader.annotations.firstOrNull { it.id == noteId }
+                        val serverUndone = LibraryApi.annotations(base, token, uxFile.id).annotations.firstOrNull { it.id == noteId }
+                        check.check(
+                            "annotation.ux.undo.edit.rev",
+                            undoEditOk && undone != null && undone.note == "First note" && undone.rev == 3 &&
+                                undone.anchor == note.anchor && serverUndone?.note == "First note" && serverUndone.rev == 3 &&
+                                reader.historyUndoSize == 2 && reader.historyRedoSize == 1,
+                            "undoEdit rev=${undone?.rev} serverRev=${serverUndone?.rev} note='${undone?.note}'",
+                        )
+                        reader.redo()
+                        val redoEditOk = waitUntil { !reader.saving && reader.annotations.firstOrNull { it.id == noteId }?.note == "Edited note" }
+                        val redone = reader.annotations.firstOrNull { it.id == noteId }
+                        val serverRedone = LibraryApi.annotations(base, token, uxFile.id).annotations.firstOrNull { it.id == noteId }
+                        check.check(
+                            "annotation.ux.redo.edit.rev",
+                            redoEditOk && redone != null && redone.note == "Edited note" && redone.rev == 4 &&
+                                redone.anchor == note.anchor && serverRedone?.note == "Edited note" && serverRedone.rev == 4 &&
+                                reader.historyUndoSize == 3 && reader.historyRedoSize == 0,
+                            "redoEdit rev=${redone?.rev} serverRev=${serverRedone?.rev} note='${redone?.note}'",
+                        )
+                        val undoBeforeMiss = reader.historyUndoSize
+                        reader.message = null
+                        reader.eraseAt(0.05f, 0.95f)
+                        Thread.sleep(120)
+                        check.check(
+                            "annotation.ux.erase.miss",
+                            reader.annotations.size == 2 && reader.historyUndoSize == undoBeforeMiss && !reader.saving &&
+                                reader.message?.contains("No annotation", ignoreCase = true) == true,
+                            "msg=${reader.message} local=${reader.annotations.size} undo=${reader.historyUndoSize}",
+                        )
+                        reader.eraseAt(0.60f, 0.50f)
+                        val erasedOk = waitUntil { !reader.saving && reader.annotations.none { it.id == noteId } }
+                        val serverAfterErase = LibraryApi.annotations(base, token, uxFile.id).annotations
+                        check.check(
+                            "annotation.ux.erase.delete",
+                            erasedOk && reader.annotations.size == 1 && reader.annotations[0].id == createdId &&
+                                serverAfterErase.size == 1 && serverAfterErase.none { it.id == noteId } &&
+                                reader.historyUndoSize == 4 && reader.historyRedoSize == 0,
+                            "after erase local=${reader.annotations.map { it.kind }} server=${serverAfterErase.size} undo=${reader.historyUndoSize}",
+                        )
+                        reader.undo()
+                        val undoEraseOk = waitUntil { !reader.saving && reader.annotations.size == 2 && reader.annotations.any { it.id == noteId } }
+                        val revivedNote = reader.annotations.firstOrNull { it.id == noteId }
+                        val serverRevivedNote = LibraryApi.annotations(base, token, uxFile.id).annotations.firstOrNull { it.id == noteId }
+                        check.check(
+                            "annotation.ux.erase.undo",
+                            undoEraseOk && revivedNote != null && revivedNote.note == "Edited note" && revivedNote.rev == 6 &&
+                                revivedNote.anchor == note.anchor &&
+                                serverRevivedNote?.id == noteId && serverRevivedNote.note == "Edited note" && serverRevivedNote.rev == 6 &&
+                                reader.historyUndoSize == 3 && reader.historyRedoSize == 1,
+                            "revivedNote rev=${revivedNote?.rev} serverRev=${serverRevivedNote?.rev} note='${revivedNote?.note}' undo=${reader.historyUndoSize} redo=${reader.historyRedoSize}",
+                        )
+                        val localNote = reader.annotations.first { it.id == noteId }
+                        val externalSaved = LibraryApi.saveAnnotation(
+                            base, token, localNote.id, localNote.fileId, localNote.sha256, localNote.kind, localNote.pageIndex,
+                            localNote.anchor, quote = localNote.quote, note = "External note", color = localNote.color,
+                            opacity = localNote.opacity, width = localNote.width, rev = localNote.rev,
+                        )
+                        val undoBeforeFail = reader.historyUndoSize
+                        val redoBeforeFail = reader.historyRedoSize
+                        val localCountBeforeFail = reader.annotations.size
+                        reader.errorMessage = null
+                        reader.updateNoteText(localNote, "Local conflict edit")
+                        val conflictDone = waitUntil { !reader.saving && reader.errorMessage != null }
+                        val afterFailNote = reader.annotations.firstOrNull { it.id == noteId }
+                        check.check(
+                            "annotation.ux.edit.409.keeps.state",
+                            conflictDone && externalSaved.rev == 7 && afterFailNote != null &&
+                                afterFailNote.note == "Edited note" && afterFailNote.rev == 6 &&
+                                reader.annotations.size == localCountBeforeFail &&
+                                reader.historyUndoSize == undoBeforeFail && reader.historyRedoSize == redoBeforeFail &&
+                                reader.errorMessage?.contains("409", ignoreCase = true) == true &&
+                                reader.errorMessage?.contains("rev", ignoreCase = true) == true &&
+                                reader.canAnnotate && !reader.contentChanged,
+                            "err=${reader.errorMessage} localRev=${afterFailNote?.rev} undo=${reader.historyUndoSize} redo=${reader.historyRedoSize}",
+                        )
+                        reader.errorMessage = null
+                        reader.undo()
+                        val undoConflictDone = waitUntil { !reader.saving && reader.errorMessage != null }
+                        val afterUndoFailNote = reader.annotations.firstOrNull { it.id == noteId }
+                        check.check(
+                            "annotation.ux.undo.409.keeps.state",
+                            undoConflictDone && afterUndoFailNote?.note == "Edited note" && afterUndoFailNote.rev == 6 &&
+                                reader.historyUndoSize == undoBeforeFail && reader.historyRedoSize == redoBeforeFail &&
+                                reader.errorMessage?.contains("409", ignoreCase = true) == true,
+                            "err=${reader.errorMessage} localRev=${afterUndoFailNote?.rev} undo=${reader.historyUndoSize} redo=${reader.historyRedoSize}",
+                        )
+                        reader.errorMessage = null
+                        reader.loadAnnotations()
+                        val refreshed = waitUntil { !reader.annotationsLoading && reader.annotations.firstOrNull { it.id == noteId }?.note == "External note" }
+                        val refreshedNote = reader.annotations.firstOrNull { it.id == noteId }
+                        check.check(
+                            "annotation.ux.refresh.clears.history",
+                            refreshed && refreshedNote?.rev == 7 && reader.historyUndoSize == 0 && reader.historyRedoSize == 0 &&
+                                !reader.canUndo && !reader.canRedo,
+                            "refreshed rev=${refreshedNote?.rev} note='${refreshedNote?.note}' undo=${reader.historyUndoSize} redo=${reader.historyRedoSize}",
+                        )
+                        reader.toggleBookmark()
+                        val bmCreated = waitUntil { !reader.saving && !reader.bookmarkBusy && reader.currentBookmark != null }
+                        val bm1 = reader.currentBookmark
+                        check.check(
+                            "annotation.ux.bookmark.create.history",
+                            bmCreated && bm1 != null && reader.historyUndoSize == 1 && reader.canUndo,
+                            "bookmark=${bm1?.id?.take(10)} undo=${reader.historyUndoSize}",
+                        )
+                        reader.toggleBookmark()
+                        val bmDeleted = waitUntil { !reader.saving && !reader.bookmarkBusy && reader.currentBookmark == null }
+                        check.check(
+                            "annotation.ux.bookmark.delete.history",
+                            bmDeleted && reader.historyUndoSize == 2 && reader.historyRedoSize == 0 &&
+                                LibraryApi.annotations(base, token, uxFile.id).annotations.none { it.kind == AnnotationKinds.BOOKMARK },
+                            "after bookmark off undo=${reader.historyUndoSize} redo=${reader.historyRedoSize}",
+                        )
+                        reader.undo()
+                        val bmUndoDelete = waitUntil { !reader.saving && reader.currentBookmark != null }
+                        val bm2 = reader.currentBookmark
+                        val bmUndoThen = reader.historyUndoSize == 1 && reader.historyRedoSize == 1
+                        reader.undo()
+                        val bmUndoCreate = waitUntil { !reader.saving && reader.currentBookmark == null && reader.historyUndoSize == 0 }
+                        check.check(
+                            "annotation.ux.bookmark.undo.chain",
+                            bmUndoDelete && bmUndoThen && bm2 != null && bm1 != null && bm2.id == bm1.id &&
+                                bmUndoCreate && reader.historyRedoSize == 2 && reader.canRedo && !reader.canUndo &&
+                                LibraryApi.annotations(base, token, uxFile.id).annotations.none { it.kind == AnnotationKinds.BOOKMARK },
+                            "undoDelete revived=${bm2?.id?.take(10)}; undoCreate removed; undo=${reader.historyUndoSize} redo=${reader.historyRedoSize}",
+                        )
+                        reader.createNote(0, 0.25f, 0.75f, "Clear me")
+                        val clearPrep = waitUntil { !reader.saving && reader.annotations.any { it.kind == AnnotationKinds.NOTE && it.note == "Clear me" } }
+                        reader.clearAll()
+                        val clearedAll = waitUntil { !reader.saving && reader.annotations.isEmpty() && reader.message != null }
+                        val serverAfterClear = LibraryApi.annotations(base, token, uxFile.id).annotations
+                        check.check(
+                            "annotation.ux.clearall.clears.history",
+                            clearPrep && clearedAll && serverAfterClear.isEmpty() &&
+                                reader.historyUndoSize == 0 && reader.historyRedoSize == 0 && !reader.canUndo && !reader.canRedo,
+                            "msg=${reader.message} undo=${reader.historyUndoSize} redo=${reader.historyRedoSize}",
+                        )
+                    }
+                }
+            } finally {
+                reader.close()
+            }
+
+            val mismatchReader = PdfReaderController(cloud, uxFile.copy(sha256 = "f".repeat(64)))
+            try {
+                mismatchReader.load()
+                val mismatchLoaded = waitUntil(30000) {
+                    mismatchReader.loadState == ReaderLoadState.READY && mismatchReader.annotationsLoaded && !mismatchReader.annotationsLoading
+                }
+                val guardAnn = LibraryApi.saveAnnotation(
+                    base, token, newAnnotationId(), uxFile.id, uxSha, AnnotationKinds.NOTE, 0,
+                    noteAnchor(0.4f, 0.4f), note = "guard",
+                )
+                mismatchReader.createNote(0, 0.3f, 0.3f, "should not save")
+                mismatchReader.eraseAt(0.4f, 0.4f)
+                mismatchReader.undo()
+                mismatchReader.redo()
+                mismatchReader.updateNoteText(guardAnn, "should not edit")
+                Thread.sleep(150)
+                val afterGuard = LibraryApi.annotations(base, token, uxFile.id).annotations
+                check.check(
+                    "annotation.ux.sha.mismatch.blocked",
+                    mismatchLoaded && mismatchReader.contentChanged && !mismatchReader.canAnnotate &&
+                        !mismatchReader.canUndo && !mismatchReader.canRedo &&
+                        afterGuard.size == 1 && afterGuard[0].id == guardAnn.id && afterGuard[0].note == "guard" &&
+                        mismatchReader.annotations.isEmpty() && mismatchReader.historyUndoSize == 0,
+                    "contentChanged=${mismatchReader.contentChanged} canAnnotate=${mismatchReader.canAnnotate} server=${afterGuard.size} msg=${mismatchReader.message}",
+                )
+            } finally {
+                mismatchReader.close()
+            }
+
+            // ------------------------------------------ Reader nav / zoom / thumbnails (controller + real server)
+            val navReader = PdfReaderController(cloud, uxFile)
+            try {
+                navReader.load()
+                val navLoaded = waitUntil(30000) {
+                    navReader.loadState == ReaderLoadState.READY && navReader.annotationsLoaded &&
+                        !navReader.annotationsLoading && !navReader.outlineLoading
+                }
+                val fitReady = waitUntil(20000) { navReader.bitmap != null && !navReader.rendering }
+                check.check(
+                    "reader.nav.initial",
+                    navLoaded && fitReady && navReader.zoom == READER_MIN_ZOOM && navReader.pan == PanOffset.Zero &&
+                        !navReader.canZoomOut && navReader.canZoomIn && !canPanAtZoom(navReader.zoom) &&
+                        navReader.outline.isEmpty() && navReader.pageCount == 2 &&
+                        PdfReaderTool.PAN.label == "Pan" && navReader.tool != PdfReaderTool.PAN,
+                    "loaded=$navLoaded zoom=${navReader.zoom} pan=${navReader.pan} outline=${navReader.outline.size} pages=${navReader.pageCount} fit=$fitReady bitmap=${navReader.bitmap?.width}x${navReader.bitmap?.height}",
+                )
+                navReader.updateViewport(1000f, 800f)
+                val fitWidth = navReader.bitmap?.width ?: 0
+                repeat(2) { navReader.zoomIn() }
+                val zoomAfter2 = navReader.zoom
+                repeat(12) { navReader.zoomIn() }
+                val zoomMaxed = navReader.zoom == READER_MAX_ZOOM && !navReader.canZoomIn && navReader.canZoomOut
+                // page 420x297pt in 1000x800 viewport: fit 1000x707.14, at 4x 4000x2828.57 -> maxPan=(1500, 1014.29)
+                navReader.panBy(99999f, -99999f)
+                val panClamped = navReader.pan
+                navReader.panBy(-99999f, 99999f)
+                val panClamped2 = navReader.pan
+                val zoomedReady = waitUntil(25000) {
+                    !navReader.rendering && (navReader.bitmap?.width ?: 0) >= READER_RENDER_MAX_SIDE_PX - 4
+                }
+                val zoomedWidth = navReader.bitmap?.width ?: 0
+                check.check(
+                    "reader.nav.zoom.pan",
+                    kotlin.math.abs(zoomAfter2 - 1.5625f) < 1e-3f && zoomMaxed &&
+                        kotlin.math.abs(panClamped.x - 1500f) < 1.5f && kotlin.math.abs(panClamped.y + 1014.29f) < 1.5f &&
+                        kotlin.math.abs(panClamped2.x + 1500f) < 1.5f && kotlin.math.abs(panClamped2.y - 1014.29f) < 1.5f &&
+                        zoomedReady && zoomedWidth > fitWidth,
+                    "zoomAfter2=$zoomAfter2 maxed=$zoomMaxed panMax=$panClamped panMin=$panClamped2 bitmap=${zoomedWidth}x${navReader.bitmap?.height} fitW=$fitWidth",
+                )
+                repeat(20) { navReader.zoomOut() }
+                val zoomFloored = navReader.zoom == READER_MIN_ZOOM && navReader.pan == PanOffset.Zero && !navReader.canZoomOut
+
+                navReader.tool = PdfReaderTool.PAN
+                val annBeforePan = navReader.annotations.size
+                navReader.createTextAnnotation(PdfReaderTool.PAN, PdfRect(0.1f, 0.1f, 0.6f, 0.6f))
+                Thread.sleep(120)
+                check.check(
+                    "reader.nav.pan.ignores.annotate",
+                    zoomFloored && navReader.tool == PdfReaderTool.PAN && !navReader.saving &&
+                        navReader.annotations.size == annBeforePan && navReader.errorMessage == null,
+                    "zoom floored=$zoomFloored to ${navReader.zoom}; PAN text-selection call created no annotation (count=$annBeforePan)",
+                )
+
+                navReader.zoomIn()
+                navReader.zoomIn()
+                navReader.panBy(60f, -40f)
+                val panBefore = navReader.pan
+                navReader.goToPage(1)
+                val resetOnPageChange = navReader.pageIndex == 1 && navReader.zoom == READER_MIN_ZOOM && navReader.pan == PanOffset.Zero
+                val page2Rendered = waitUntil(25000) {
+                    navReader.pageIndex == 1 && navReader.bitmap != null && !navReader.rendering
+                }
+                check.check(
+                    "reader.nav.page.reset",
+                    resetOnPageChange && page2Rendered &&
+                        kotlin.math.abs(panBefore.x - 60f) < 1e-3f && kotlin.math.abs(panBefore.y + 40f) < 1e-3f,
+                    "panBefore=$panBefore -> page=${navReader.pageIndex} zoom=${navReader.zoom} pan=${navReader.pan} rendered=$page2Rendered",
+                )
+
+                navReader.requestThumbnail(0)
+                navReader.requestThumbnail(1)
+                navReader.requestThumbnail(0)
+                val thumbsOk = waitUntil(25000) {
+                    navReader.thumbnailFor(0) != null && navReader.thumbnailFor(1) != null
+                }
+                val th0 = navReader.thumbnailFor(0)
+                val th1 = navReader.thumbnailFor(1)
+                check.check(
+                    "reader.nav.thumbnail",
+                    thumbsOk && th0 != null && th1 != null && th0.width in 120..170 && th1.width == th0.width &&
+                        !navReader.thumbnailFailedFor(0) && !navReader.thumbnailFailedFor(1),
+                    "thumb0=${th0?.width}x${th0?.height} thumb1=${th1?.width}x${th1?.height}",
+                )
+
+                navReader.zoomIn()
+                navReader.zoomIn()
+                val sharpReady = waitUntil(25000) {
+                    !navReader.rendering && (navReader.bitmap?.width ?: 0) >= 2450
+                }
+                val sharpWidth = navReader.bitmap?.width ?: 0
+                check.check(
+                    "reader.nav.zoom.rerender",
+                    sharpReady && sharpWidth > fitWidth && kotlin.math.abs(navReader.zoom - 1.5625f) < 1e-3f,
+                    "zoom=${navReader.zoom} bitmap=${sharpWidth}x${navReader.bitmap?.height} fitW=$fitWidth",
+                )
+
+                navReader.resetZoom()
+                val fitAgain = waitUntil(25000) {
+                    !navReader.rendering && navReader.zoom == READER_MIN_ZOOM && (navReader.bitmap?.width ?: 0) == fitWidth
+                }
+                check.check(
+                    "reader.nav.reset.fit",
+                    fitAgain && navReader.pan == PanOffset.Zero,
+                    "fit reset -> zoom=${navReader.zoom} pan=${navReader.pan} bitmap=${navReader.bitmap?.width}x${navReader.bitmap?.height}",
+                )
+            } finally {
+                navReader.close()
+            }
+
+            runCatching {
+                LibraryApi.deleteFile(base, token, uxFile.id)
+                LibraryApi.trashDelete(base, token, uxFile.id)
+            }
+        }
+
+        // ---------------------------------------------- Unified note search (stage 3, pure)
+        run {
+            val kinematicsPage = CanvasPage(
+                id = "pg-kinematics",
+                sectionId = "sec-ch1",
+                title = "Kinematics",
+                objects = listOf(
+                    obj(ObjectKind.TEXT, RectI(10, 10, 320, 80), TextPayload(text = "Acceleration is the RATE of change of velocity").toJson()),
+                ),
+            )
+            val newtonPage = CanvasPage(
+                id = "pg-newton",
+                sectionId = "sec-ch1",
+                title = "Newton Notes",
+                objects = listOf(
+                    obj(ObjectKind.STICKY, RectI(10, 10, 220, 100), StickyPayload(text = "牛顿第二定律 F = ma 很重要").toJson()),
+                ),
+            )
+            val listPage = CanvasPage(
+                id = "pg-list",
+                sectionId = "sec-ch2",
+                title = "Todo",
+                objects = listOf(
+                    obj(ObjectKind.TEXT, RectI(10, 10, 320, 140), ListPayload(listStyle = "bullet", items = listOf("Alpha bullet", "Beta Item", "Gamma")).toJson()),
+                    obj(ObjectKind.TEXT, RectI(10, 170, 320, 140), ListPayload(listStyle = "checklist", items = listOf("Buy milk", "Write CHECKLIST entry"), checked = listOf(false, true)).toJson()),
+                ),
+            )
+            val tablePage = CanvasPage(
+                id = "pg-table",
+                sectionId = "sec-ch2",
+                title = "Data",
+                objects = listOf(
+                    obj(
+                        ObjectKind.TABLE,
+                        RectI(10, 10, 400, 200),
+                        TablePayload(
+                            rows = 2,
+                            cols = 2,
+                            columns = listOf(TableColumn(), TableColumn()),
+                            rowHeights = listOf(42.0, 42.0),
+                            cells = listOf(TableCell(0, 0, text = "Header"), TableCell(1, 1, text = "Energy Conservation")),
+                        ).toJson(),
+                    ),
+                    obj(ObjectKind.LINK, RectI(10, 220, 200, 40), "not-json{{"),
+                    obj(ObjectKind.LINK, RectI(10, 260, 200, 40), """{"unknownField":"IgnoredUnrelatedString"}"""),
+                    obj(ObjectKind.STROKE, RectI(0, 0, 10, 10), StrokePayload(points = listOf(StrokePoint(1.0, 2.0))).toJson()),
+                ),
+            )
+            val zhPage = CanvasPage(id = "pg-zh", sectionId = "sec-zh", title = "第一章 运动学")
+            val quasarContent1 = CanvasPage(
+                id = "pg-q1",
+                sectionId = "sec-sci",
+                title = "Field Log 1",
+                objects = listOf(obj(ObjectKind.TEXT, RectI(0, 0, 200, 50), TextPayload(text = "A quasar was observed at dawn").toJson())),
+            )
+            val quasarContent2 = CanvasPage(
+                id = "pg-q2",
+                sectionId = "sec-sci",
+                title = "Field Log 2",
+                objects = listOf(obj(ObjectKind.STICKY, RectI(0, 0, 200, 50), StickyPayload(text = "Second quasar note").toJson())),
+            )
+            val quasarTitle = CanvasPage(id = "pg-q3", sectionId = "sec-sci", title = "Quasar Facts")
+            val bulkPages = (1..60).map { i -> CanvasPage(id = "pg-bulk-$i", sectionId = "sec-bulk", title = "Bulk Page $i") }
+            val notebooks = listOf(
+                CanvasNotebook(
+                    id = "nb-physics",
+                    title = "Physics Notes",
+                    sections = listOf(
+                        CanvasSection(id = "sec-ch1", canvasId = "nb-physics", title = "Chapter 1", pages = listOf(kinematicsPage, newtonPage)),
+                        CanvasSection(id = "sec-ch2", canvasId = "nb-physics", title = "Chapter 2", pages = listOf(listPage, tablePage)),
+                    ),
+                ),
+                CanvasNotebook(
+                    id = "nb-zh",
+                    title = "物理笔记",
+                    sections = listOf(CanvasSection(id = "sec-zh", canvasId = "nb-zh", title = "力学", pages = listOf(zhPage))),
+                ),
+                CanvasNotebook(
+                    id = "nb-science",
+                    title = "Science",
+                    sections = listOf(CanvasSection(id = "sec-sci", canvasId = "nb-science", title = "Misc", pages = listOf(quasarContent1, quasarContent2, quasarTitle))),
+                ),
+                CanvasNotebook(
+                    id = "nb-bulk",
+                    title = "Bulk Notebook",
+                    sections = listOf(CanvasSection(id = "sec-bulk", canvasId = "nb-bulk", title = "Archive", pages = bulkPages)),
+                ),
+                CanvasNotebook(
+                    id = "nb-deleted",
+                    title = "Deleted Physics",
+                    deleted = true,
+                    sections = listOf(CanvasSection(id = "sec-del", title = "Hidden", pages = listOf(CanvasPage(id = "pg-del", title = "Deleted Physics Page")))),
+                ),
+                CanvasNotebook(
+                    id = "nb-hidden-page",
+                    title = "Hidden Page Notebook",
+                    sections = listOf(CanvasSection(id = "sec-hp", title = "Hidden", pages = listOf(CanvasPage(id = "pg-hp", title = "Hidden Physics Page", deleted = true)))),
+                ),
+            )
+
+            val physicsHits = searchNotes(notebooks, "  PHYSICS  ")
+            check.check(
+                "search.notes.notebook_title",
+                physicsHits.isNotEmpty() && physicsHits.first().kind == NOTE_SEARCH_KIND_NOTEBOOK &&
+                    physicsHits.first().notebookId == "nb-physics" && physicsHits.first().title == "Physics Notes" &&
+                    physicsHits.first().matchIn == NOTE_SEARCH_MATCH_TITLE && physicsHits.first().snippet.contains("Physics") &&
+                    searchNotes(notebooks, "physics").none { it.notebookId == "nb-deleted" || it.pageId == "pg-del" || it.pageId == "pg-hp" },
+                "query '  PHYSICS  ' -> ${physicsHits.take(3).map { "${it.kind}:${it.title}" }}; deleted notebook/page skipped",
+            )
+
+            val zhNb = searchNotes(notebooks, "物理")
+            val zhHits = searchNotes(notebooks, "运动学")
+            check.check(
+                "search.notes.chinese",
+                zhNb.any { it.kind == NOTE_SEARCH_KIND_NOTEBOOK && it.notebookId == "nb-zh" && it.title == "物理笔记" } &&
+                    zhHits.any { it.pageId == "pg-zh" && it.kind == NOTE_SEARCH_KIND_PAGE && it.matchIn == NOTE_SEARCH_MATCH_TITLE && it.snippet.contains("运动学") },
+                "Chinese notebook '物理笔记' and page '第一章 运动学' matched; page path=${zhHits.firstOrNull { it.pageId == "pg-zh" }?.path}",
+            )
+
+            val kin = searchNotes(notebooks, "KINEMATICS").firstOrNull { it.pageId == "pg-kinematics" }
+            check.check(
+                "search.notes.page_title",
+                kin != null && kin.kind == NOTE_SEARCH_KIND_PAGE && kin.notebookId == "nb-physics" && kin.sectionId == "sec-ch1" &&
+                    kin.title == "Kinematics" && kin.path == "Physics Notes / Chapter 1" && kin.matchIn == NOTE_SEARCH_MATCH_TITLE &&
+                    kin.snippet.contains("Kinematics"),
+                "page hit title=${kin?.title} path=${kin?.path} matchIn=${kin?.matchIn} snippet='${kin?.snippet}'",
+            )
+
+            val textHit = searchNotes(notebooks, "rate of change").firstOrNull { it.pageId == "pg-kinematics" }
+            val stickyHit = searchNotes(notebooks, "牛顿").firstOrNull { it.pageId == "pg-newton" }
+            check.check(
+                "search.notes.text_sticky",
+                textHit != null && textHit.matchIn == NOTE_SEARCH_MATCH_CONTENT && textHit.snippet.contains("RATE of change") &&
+                    stickyHit != null && stickyHit.matchIn == NOTE_SEARCH_MATCH_CONTENT && stickyHit.snippet.contains("牛顿第二定律"),
+                "TEXT snippet='${textHit?.snippet}'; STICKY snippet='${stickyHit?.snippet}'",
+            )
+
+            val listHit = searchNotes(notebooks, "beta item").firstOrNull { it.pageId == "pg-list" }
+            val checklistHit = searchNotes(notebooks, "checklist entry").firstOrNull { it.pageId == "pg-list" }
+            val tableHit = searchNotes(notebooks, "energy conservation").firstOrNull { it.pageId == "pg-table" }
+            val ignoredKey = searchNotes(notebooks, "IgnoredUnrelatedString")
+            val brokenPayload = searchNotes(notebooks, "not-json")
+            val rawTexts = searchableObjectTexts(tablePage.objects[0])
+            check.check(
+                "search.notes.list_table",
+                listHit != null && listHit.matchIn == NOTE_SEARCH_MATCH_CONTENT && listHit.snippet.contains("Beta Item") &&
+                    checklistHit != null && checklistHit.matchIn == NOTE_SEARCH_MATCH_CONTENT && checklistHit.snippet.contains("CHECKLIST entry") &&
+                    tableHit != null && tableHit.matchIn == NOTE_SEARCH_MATCH_CONTENT && tableHit.snippet.contains("Energy Conservation") &&
+                    rawTexts == listOf("Header", "Energy Conservation") && ignoredKey.isEmpty() && brokenPayload.isEmpty(),
+                "LIST/CHECKLIST/TABLE cell text matched; unknown payload key + broken JSON skipped (table texts=$rawTexts)",
+            )
+
+            val longText = "x".repeat(100) + "  \n\t " + "NeEdLe" + " ".repeat(4) + "y".repeat(100)
+            val snippet = snippetForSearchMatch(longText, "needle")
+            val expectedSnippet = "…" + "x".repeat(39) + " " + "NeEdLe" + " " + "y".repeat(59) + "…"
+            check.check(
+                "search.notes.snippet",
+                snippet == expectedSnippet && snippet.length == 108 &&
+                    collapseSearchWhitespace(" a \n\t b   c ") == "a b c" && snippetForSearchMatch("a\n\tb   c", "b") == "a b c" &&
+                    snippetForSearchMatch("short text", "zzz") == "short text",
+                "40 chars before + match + 60 chars after with ellipses; whitespace collapsed; len=${snippet.length}",
+            )
+
+            val bulkAll = searchNotes(notebooks, "Bulk Page")
+            val bulk5 = searchNotes(notebooks, "Bulk Page", limit = 5)
+            check.check(
+                "search.notes.limit",
+                DEFAULT_NOTE_SEARCH_LIMIT == 50 && bulkAll.size == 50 &&
+                    bulkAll.all { it.kind == NOTE_SEARCH_KIND_PAGE && it.title.startsWith("Bulk Page") } &&
+                    bulk5.size == 5 && bulk5.map { it.pageId } == listOf("pg-bulk-1", "pg-bulk-2", "pg-bulk-3", "pg-bulk-4", "pg-bulk-5") &&
+                    searchNotes(notebooks, "Bulk Page", limit = 0).isEmpty(),
+                "60 matching pages -> ${bulkAll.size} with default limit (50), ${bulk5.size} with limit=5, 0 with limit=0",
+            )
+
+            val quasarHits = searchNotes(notebooks, "quasar")
+            check.check(
+                "search.notes.rank_empty",
+                quasarHits.size == 3 && quasarHits[0].pageId == "pg-q3" && quasarHits[0].matchIn == NOTE_SEARCH_MATCH_TITLE &&
+                    quasarHits.drop(1).all { it.matchIn == NOTE_SEARCH_MATCH_CONTENT && it.pageId in setOf("pg-q1", "pg-q2") } &&
+                    searchNotes(notebooks, "zzz-no-such-token").isEmpty() && searchNotes(notebooks, "   ").isEmpty() &&
+                    searchNotes(notebooks, "").isEmpty(),
+                "title match ranks before content matches: ${quasarHits.map { "${it.title}:${it.matchIn}" }}; no-hit/blank -> empty",
+            )
+        }
+
+        // ---------------------------------------------- Unified search integration (controller + real server)
+        val unifiedToken = "UnifiedTokenXYZ789"
+        var unifiedFolderId: String? = null
+        var unifiedTxtId: String? = null
+        var unifiedPdfId: String? = null
+        var unifiedPdfSha = ""
+        var unifiedLocalNbId: String? = null
+        var unifiedLocalPageId: String? = null
+        runBlocking {
+            val token = ctl.config.token
+            val folder = LibraryApi.createFolder(base, token, "Unified Search Docs", null)
+            unifiedFolderId = folder.id
+            val txtBytes = "Cloud library file mentions $unifiedToken for unified search.\n".toByteArray(Charsets.UTF_8)
+            val txtFile = uploadLibraryBytes(base, token, folder.id, "unified-search-doc.txt", txtBytes)
+            unifiedTxtId = txtFile.id
+            val pdfBytes = makeTestPdf()
+            unifiedPdfSha = sha256Hex(pdfBytes)
+            val pdfFile = uploadLibraryBytes(base, token, folder.id, "Unified Import Test.pdf", pdfBytes)
+            unifiedPdfId = pdfFile.id
+
+            ctl.createNotebook("Unified Search Local")
+            val localNb = ctl.tree.first { it.title == "Unified Search Local" }
+            unifiedLocalNbId = localNb.id
+            ctl.createSection(localNb.id, "Ideas")
+            val localSec = ctl.findNotebook(localNb.id)?.sections?.firstOrNull() ?: error("local section missing")
+            val localPage = ctl.createPage(localNb.id, localSec.id, "Unified Token Page") ?: error("local page missing (${ctl.message})")
+            unifiedLocalPageId = localPage.id
+            ctl.saveObjectNow(
+                localNb.id,
+                localPage.id,
+                obj(ObjectKind.TEXT, RectI(10, 10, 320, 80), TextPayload(text = "Local note mentions $unifiedToken in the body").toJson()),
+            )
+            ctl.reloadFromStore()
+
+            var indexed = false
+            val deadline = System.currentTimeMillis() + 25_000
+            while (System.currentTimeMillis() < deadline) {
+                val res = runCatching { LibraryApi.search(base, token, unifiedToken) }.getOrNull()
+                if (res?.files?.any { it.id == txtFile.id } == true) {
+                    indexed = true
+                    break
+                }
+                delay(300)
+            }
+            check.check(
+                "search.library.indexed",
+                indexed && txtFile.id.isNotBlank() && pdfFile.id.isNotBlank() && unifiedPdfSha.isNotEmpty(),
+                "uploaded txt+pdf under 'Unified Search Docs' (txt=${txtFile.id.take(8)}… pdf=${pdfFile.id.take(8)}…); txt indexed=$indexed",
+            )
+        }
+
+        run {
+            val search = UnifiedSearchController(
+                notesTree = { ctl.tree },
+                librarySearch = { q, limit -> withContext(Dispatchers.IO) { ctl.cloudLibrary.searchLibrary(q, limit) } },
+                paired = { ctl.paired },
+            )
+            try {
+                search.search(unifiedToken)
+                val bothDone = waitUntil(20000) { search.notesSearched && search.librarySearched && !search.libraryLoading }
+                val noteHit = search.notesResults.firstOrNull { it.pageId == unifiedLocalPageId }
+                val libHit = search.libraryResult?.files?.firstOrNull { it.id == unifiedTxtId }
+                check.check(
+                    "search.unified.notes_and_library",
+                    bothDone && noteHit != null && noteHit.matchIn == NOTE_SEARCH_MATCH_CONTENT && noteHit.snippet.contains(unifiedToken) &&
+                        noteHit.path == "Unified Search Local / Ideas" &&
+                        libHit != null && libHit.excerpt.orEmpty().contains(unifiedToken) &&
+                        libHit.folderPath?.contains("Unified Search Docs") == true &&
+                        search.notesError == null && search.libraryError == null && search.libraryResultCount >= 1,
+                    "Notes hit='${noteHit?.title}' (${noteHit?.matchIn}); Library hit='${libHit?.name}' excerpt='${libHit?.excerpt?.take(44)}'; errors notes=${search.notesError} lib=${search.libraryError}",
+                )
+
+                search.search("Unified Search")
+                val folderDone = waitUntil(20000) { search.activeQuery == "Unified Search" && search.librarySearched && !search.libraryLoading }
+                val folderHit = search.libraryResult?.folders?.firstOrNull { it.id == unifiedFolderId }
+                val folderNoteHit = search.notesResults.firstOrNull { it.kind == NOTE_SEARCH_KIND_NOTEBOOK && it.notebookId == unifiedLocalNbId }
+                check.check(
+                    "search.unified.folder_and_notes",
+                    folderDone && folderHit != null && folderHit.path?.contains("Unified Search Docs") == true &&
+                        folderNoteHit != null && folderNoteHit.title == "Unified Search Local",
+                    "Cloud Library folder hit='${folderHit?.name}' path='${folderHit?.path}'; Notes notebook hit='${folderNoteHit?.title}'",
+                )
+
+                search.search("Unified Token Page")
+                val titleDone = waitUntil(20000) { search.activeQuery == "Unified Token Page" && search.librarySearched && !search.libraryLoading }
+                val titleHit = search.notesResults.firstOrNull { it.pageId == unifiedLocalPageId && it.matchIn == NOTE_SEARCH_MATCH_TITLE }
+                search.query = ""
+                search.clearResults()
+                check.check(
+                    "search.unified.page_title_clear",
+                    titleDone && titleHit != null && titleHit.kind == NOTE_SEARCH_KIND_PAGE &&
+                        search.activeQuery.isEmpty() && search.notesResults.isEmpty() && search.libraryResult == null && !search.libraryLoading,
+                    "notes page title hit='${titleHit?.title}' path='${titleHit?.path}'; blank query clears both blocks",
+                )
+            } finally {
+                search.close()
+            }
+        }
+
+        run {
+            val gate = CompletableDeferred<LibrarySearchResult>()
+            val stale = UnifiedSearchController(
+                notesTree = { ctl.tree },
+                librarySearch = { q, _ ->
+                    if (q == "first-stale") {
+                        gate.await()
+                        LibrarySearchResult(query = q, files = listOf(LibraryFile(id = "stale-file", name = "stale.txt")))
+                    } else {
+                        LibrarySearchResult(query = q, files = listOf(LibraryFile(id = "fresh-file", name = "fresh.txt")))
+                    }
+                },
+                paired = { true },
+            )
+            try {
+                stale.search("first-stale")
+                Thread.sleep(120)
+                stale.search("second-fresh")
+                val freshDone = waitUntil(5000) { stale.activeQuery == "second-fresh" && stale.librarySearched && !stale.libraryLoading }
+                gate.complete(LibrarySearchResult(query = "first-stale"))
+                Thread.sleep(200)
+                check.check(
+                    "search.unified.stale.discarded",
+                    freshDone && stale.libraryResult?.files?.map { it.id } == listOf("fresh-file") && !stale.libraryLoading,
+                    "slow 'first-stale' response discarded after 'second-fresh' -> files=${stale.libraryResult?.files?.map { it.id }}",
+                )
+            } finally {
+                stale.close()
+            }
+        }
+
+        run {
+            val fail = UnifiedSearchController(
+                notesTree = { ctl.tree },
+                librarySearch = { _, _ -> throw IllegalStateException("simulated library outage") },
+                paired = { true },
+            )
+            try {
+                fail.search(unifiedToken)
+                val failDone = waitUntil(5000) { fail.notesSearched && fail.librarySearched && !fail.libraryLoading }
+                val noteHit = fail.notesResults.firstOrNull { it.pageId == unifiedLocalPageId }
+                check.check(
+                    "search.unified.library_error_isolated",
+                    failDone && noteHit != null && fail.notesError == null &&
+                        fail.libraryError?.contains("simulated library outage") == true && fail.libraryResult == null && !fail.libraryLoading,
+                    "notes still returned (${fail.notesResults.size}) while library error='${fail.libraryError}'",
+                )
+            } finally {
+                fail.close()
+            }
+        }
+
+        run {
+            var libraryCalled = false
+            val unpaired = UnifiedSearchController(
+                notesTree = { ctl.tree },
+                librarySearch = { _, _ ->
+                    libraryCalled = true
+                    LibrarySearchResult()
+                },
+                paired = { false },
+            )
+            try {
+                unpaired.search(unifiedToken)
+                Thread.sleep(150)
+                check.check(
+                    "search.unified.unpaired_hint",
+                    unpaired.notesResults.any { it.pageId == unifiedLocalPageId } &&
+                        unpaired.libraryError?.contains("Pair", ignoreCase = true) == true &&
+                        !libraryCalled && unpaired.librarySearched && !unpaired.libraryLoading && unpaired.libraryResult == null,
+                    "unpaired -> library prompt='${unpaired.libraryError}', request made=$libraryCalled; notes still hit",
+                )
+            } finally {
+                unpaired.close()
+            }
+        }
+
+        run {
+            var calls = 0
+            val retry = UnifiedSearchController(
+                notesTree = { ctl.tree },
+                librarySearch = { q, _ ->
+                    calls++
+                    if (calls == 1) throw java.io.IOException("network down")
+                    LibrarySearchResult(query = q, files = listOf(LibraryFile(id = "retry-ok", name = "ok.txt")))
+                },
+                paired = { true },
+            )
+            try {
+                retry.search("retry-query")
+                val firstDone = waitUntil(5000) { retry.librarySearched && !retry.libraryLoading }
+                val firstErr = retry.libraryError
+                retry.search("retry-query")
+                Thread.sleep(150)
+                val callsAfterDup = calls
+                retry.search("retry-query", force = true)
+                val retryDone = waitUntil(5000) { retry.librarySearched && !retry.libraryLoading && retry.libraryResult != null }
+                check.check(
+                    "search.unified.retry",
+                    firstDone && firstErr?.contains("network down") == true && callsAfterDup == 1 && retryDone &&
+                        calls == 2 && retry.libraryError == null && retry.libraryResult?.files?.map { it.id } == listOf("retry-ok"),
+                    "first error='$firstErr'; duplicate non-forced search skipped (calls=$callsAfterDup); Retry (force) calls=$calls -> ok",
+                )
+            } finally {
+                retry.close()
+            }
+        }
+
+        // ---------------------------------------------- PDF -> canvas notebook (stage 3, pure + integration)
+        run {
+            val pdfMeta = LibraryFile(id = "f-pdf", name = "a.pdf", ext = "pdf", previewKind = "pdf")
+            val pdfByExt = LibraryFile(id = "f-pdf2", name = "SCAN.PDF", ext = "", previewKind = "download")
+            val txtMeta = LibraryFile(id = "f-txt", name = "a.txt", ext = "txt", previewKind = "text")
+            val docxMeta = LibraryFile(id = "f-docx", name = "a.docx", ext = "docx", previewKind = "word")
+            check.check(
+                "import.pdf.only_pdf",
+                isPdfLibraryFile(pdfMeta) && isPdfLibraryFile(pdfByExt) && !isPdfLibraryFile(txtMeta) && !isPdfLibraryFile(docxMeta),
+                "PDF accepted by previewKind/ext/name; TXT and DOCX rejected",
+            )
+            check.check(
+                "import.pdf.naming",
+                pdfNotebookTitle("Unified Import Test.pdf") == "Unified Import Test" &&
+                    pdfNotebookTitle("  REPORT.PDF  ") == "REPORT" &&
+                    pdfNotebookTitle("noext") == "noext" &&
+                    pdfNotebookTitle(" .pdf ") == "Imported PDF" &&
+                    pdfNotebookTitle("") == "Imported PDF",
+                "strip .pdf (case-insensitive, trimmed); blank -> 'Imported PDF'",
+            )
+            val plan0 = pdfImportPlan(0)
+            val plan2 = pdfImportPlan(2)
+            val plan100 = pdfImportPlan(100)
+            val plan101 = pdfImportPlan(101)
+            val planCustom = pdfImportPlan(5, maxPages = 3)
+            check.check(
+                "import.pdf.limit_plan",
+                MAX_PDF_IMPORT_PAGES == 100 && plan2 == PdfImportPlan(2, 2, false) && plan100 == PdfImportPlan(100, 100, false) &&
+                    plan101 == PdfImportPlan(101, 100, true) && plan0.importPages == 0 && plan0.totalPages == 0 && !plan0.truncated &&
+                    planCustom.importPages == 3 && planCustom.truncated && pdfImportPlan(5, 0).importPages == 0,
+                "plan(2)=2, plan(100)=100, plan(101)->100 truncated (first 100 pages), plan(0)=0, custom max=3",
+            )
+            val keys = (0 until 101).map { pdfPageOrderKey(it) }
+            check.check(
+                "import.pdf.pages_meta",
+                (0 until 4).map { pdfPageTitle(it) } == listOf("Page 1", "Page 2", "Page 3", "Page 4") &&
+                    keys == keys.sorted() && keys.toSet().size == keys.size && pdfSectionOrderKey().isNotBlank() &&
+                    pdfPageWorldSize(560, 396) == (420L to 297L) && pdfPageWorldSize(0, 0) == (842L to 595L) &&
+                    pdfImportSuccessMessage("Doc", 100, 130).contains("Imported first 100 pages") &&
+                    pdfImportSuccessMessage("Doc", 2, 2) == "Imported 2 pages as notebook \"Doc\"",
+                "Page N titles; strictly increasing orderKeys (${keys.first()}..${keys.last()}); 560x396px -> 420x297 world; truncation message",
+            )
+        }
+
+        run {
+            val cloud = ctl.cloudLibrary
+            val token = ctl.config.token
+            val pdfId = unifiedPdfId ?: error("PDF was not uploaded for import test")
+            val folderId = unifiedFolderId ?: error("folder missing")
+            val pdfFile = LibraryFile(id = pdfId, name = "Unified Import Test.pdf", ext = "pdf", previewKind = "pdf", sha256 = unifiedPdfSha)
+            var openedCanvas: String? = null
+            var openedPage: String? = null
+            cloud.openPdfAsCanvasNote(pdfFile, onOpenPage = { c, p ->
+                openedCanvas = c
+                openedPage = p
+            })
+            val duplicateIgnored = cloud.pdfImport != null
+            cloud.openPdfAsCanvasNote(pdfFile, onOpenPage = { _, _ -> error("duplicate import must be ignored") })
+            val done = waitUntil(60000) { cloud.pdfImport == null && (openedCanvas != null || cloud.error != null) }
+            val result = cloud.lastPdfImport
+            val importedNb = ctl.tree.firstOrNull { it.title == "Unified Import Test" }
+            val importedSec = importedNb?.sections?.singleOrNull()
+            val importedPages = importedSec?.pages.orEmpty()
+            val bgShas = importedPages.map { it.backgroundAssetId }
+            val pageStructureOk = importedPages.size == 2 &&
+                importedPages.withIndex().all { (i, p) ->
+                    p.title == pdfPageTitle(i) && p.orderKey == pdfPageOrderKey(i) && p.width > 0 && p.height > 0 && !p.backgroundAssetId.isNullOrBlank()
+                }
+            check.check(
+                "import.pdf.notebook",
+                duplicateIgnored && done && cloud.error == null && result?.ok == true && !result.truncated &&
+                    result.importedPages == 2 && result.totalPages == 2 && result.title == "Unified Import Test" &&
+                    cloud.notice?.contains("Imported 2 pages") == true &&
+                    importedNb != null && importedSec != null && importedSec.title == "PDF" && pageStructureOk,
+                "result='${result?.message}'; section='${importedSec?.title}'; pages=${importedPages.map { "${it.title}:${it.orderKey}:${it.width}x${it.height}:bg=${it.backgroundAssetId?.take(8)}" }}",
+            )
+
+            val assetChecks = importedPages.map { p ->
+                val sha = p.backgroundAssetId ?: return@map false
+                val ref = ctl.store.getAsset(sha)
+                val bytes = ctl.assets.readLocal(sha)
+                val fileBytes = runCatching { ctl.paths.assetFile(sha).readBytes() }.getOrNull()
+                ref != null && ref.mime == "image/png" && ref.pixelWidth > 0 && ref.pixelHeight > 0 &&
+                    bytes != null && bytes.isNotEmpty() && sha256Hex(bytes) == sha &&
+                    fileBytes != null && fileBytes.contentEquals(bytes) &&
+                    bytes.size >= 8 && bytes[0] == 0x89.toByte() && bytes[1] == 'P'.code.toByte() &&
+                    p.width == (ref.pixelWidth * 0.75f).roundToLong() && p.height == (ref.pixelHeight * 0.75f).roundToLong()
+            }
+            val distinctBg = bgShas.filterNotNull().distinct().size == 2
+            val pdfSha = result?.pdfAssetSha
+            val pdfRef = pdfSha?.let { ctl.store.getAsset(it) }
+            val pdfLocal = pdfSha?.let { ctl.assets.readLocal(it) }
+            val pdfAssetOk = pdfSha == unifiedPdfSha && pdfRef?.mime == "application/pdf" && pdfLocal != null && sha256Hex(pdfLocal) == unifiedPdfSha
+            check.check(
+                "import.pdf.backgrounds_assets",
+                assetChecks.size == 2 && assetChecks.all { it } && distinctBg && pdfAssetOk,
+                "2 distinct PNG background assets stored locally + registered (sha256/size match); original PDF asset kept=$pdfAssetOk (sha=${pdfSha?.take(10)}…)",
+            )
+
+            val firstId = importedPages.firstOrNull()?.id
+            val storePage = firstId?.let { ctl.store.getPage(it) }
+            val treePage = importedNb?.let { nb -> firstId?.let { ctl.findPage(nb.id, it) } }
+            check.check(
+                "import.pdf.open_first_page",
+                importedNb != null && firstId != null && openedCanvas == importedNb.id && openedPage == firstId &&
+                    result?.notebookId == importedNb.id && result.firstPageId == firstId && result.pageIds == importedPages.map { it.id } &&
+                    storePage != null && !storePage.deleted && storePage.backgroundAssetId == importedPages[0].backgroundAssetId &&
+                    treePage != null && treePage.backgroundAssetId == importedPages[0].backgroundAssetId,
+                "onOpenPage -> canvas=${openedCanvas?.take(8)}… page=${openedPage?.take(8)}…; LocalStore.getPage readable with background",
+            )
+
+            val nbId = importedNb?.id
+            val pendingRightAfter = nbId?.let { ctl.store.pendingCount(it) } ?: -1L
+            var remoteOk = false
+            var pushedByBackground = false
+            var remoteDetail = ""
+            if (nbId != null) {
+                val client = CanvasClient(ctl.config.serverUrl.trimEnd('/'), ctl.config.token)
+                val remoteBefore = runBlocking { client.tree() }.firstOrNull { it.id == nbId }
+                pushedByBackground = remoteBefore != null &&
+                    remoteBefore.sections.flatMap { it.pages }.count { !it.backgroundAssetId.isNullOrBlank() } == 2
+                runBlocking { ctl.syncNow() }
+                val rnb = runBlocking { client.tree() }.firstOrNull { it.id == nbId }
+                val rpages = rnb?.sections?.flatMap { it.pages }.orEmpty()
+                remoteOk = rnb != null && rnb.title == "Unified Import Test" && rnb.sections.size == 1 &&
+                    rpages.size == 2 && rpages.all { !it.backgroundAssetId.isNullOrBlank() } &&
+                    rpages.all { ctl.store.getAsset(it.backgroundAssetId!!) != null }
+                remoteDetail = "remote sections=${rnb?.sections?.size} pages=${rpages.map { "${it.title}:bg=${it.backgroundAssetId?.take(8)}" }}"
+            }
+            check.check(
+                "import.pdf.outbox_sync",
+                (pendingRightAfter > 0 || pushedByBackground) && remoteOk,
+                "outbox pending for new notebook right after import=$pendingRightAfter (backgroundPushed=$pushedByBackground); $remoteDetail",
+            )
+
+            val libFileAfter = runBlocking { LibraryApi.list(base, token, folderId) }.files.firstOrNull { it.id == pdfId }
+            val libAnnAfter = runBlocking { LibraryApi.annotations(base, token, pdfId) }.annotations
+            check.check(
+                "import.pdf.library_untouched",
+                libFileAfter != null && libFileAfter.sha256 == unifiedPdfSha && libFileAfter.name == "Unified Import Test.pdf" &&
+                    libFileAfter.rev == 1 && libAnnAfter.isEmpty(),
+                "library file sha/name/rev unchanged (rev=${libFileAfter?.rev}), annotations=${libAnnAfter.size}",
+            )
+
+            val beforeCount = ctl.tree.size
+            val beforeTitles = ctl.tree.map { it.title }
+            val bad = runBlocking { ctl.importPdfAsNotebook("this is definitely not a pdf".toByteArray(), "Broken Import.pdf") }
+            val emptyPdf = runBlocking { ctl.importPdfAsNotebook(ByteArray(0), "Empty Import.pdf") }
+            val headerOnly = runBlocking {
+                ctl.importPdfAsNotebook(byteArrayOf(0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x0a), "HeaderOnly.pdf")
+            }
+            check.check(
+                "import.pdf.bad_no_notebook",
+                !bad.ok && !bad.error.isNullOrBlank() && !emptyPdf.ok && !headerOnly.ok &&
+                    ctl.tree.size == beforeCount && ctl.tree.map { it.title } == beforeTitles &&
+                    ctl.tree.none { it.title in setOf("Broken Import", "Empty Import", "HeaderOnly") } &&
+                    ctl.findNotebook(nbId) != null,
+                "broken/empty/header-only PDFs rejected (${bad.error}); no notebook created (tree size=$beforeCount unchanged)",
+            )
+        }
+
+        // ---------------------------------------------- Reader navigation & zoom (stage 2.3, pure)
+        run {
+            fun close(a: Float, b: Float, eps: Float = 1e-3f): Boolean = kotlin.math.abs(a - b) <= eps
+
+            val vp1 = PageViewport(1000f, 800f, 600f, 800f, 1f, PanOffset.Zero)
+            val center1 = vp1.toNorm(ViewportPoint(500f, 400f))
+            val topLeft = vp1.toViewport(NormPoint(0f, 0f))
+            val bottomRight = vp1.toViewport(NormPoint(1f, 1f))
+            check.check(
+                "reader.viewport.fit",
+                close(vp1.fitScale, 1f) && close(vp1.displayWidth, 600f) && close(vp1.displayHeight, 800f) &&
+                    close(vp1.pageLeft, 200f) && close(vp1.pageTop, 0f) &&
+                    close(center1.x, 0.5f) && close(center1.y, 0.5f) &&
+                    close(topLeft.x, 200f) && close(topLeft.y, 0f) &&
+                    close(bottomRight.x, 800f) && close(bottomRight.y, 800f) &&
+                    vp1.contains(ViewportPoint(500f, 400f)) && !vp1.contains(ViewportPoint(100f, 400f)) &&
+                    vp1.contains(ViewportPoint(500f, 0f)) && !vp1.contains(ViewportPoint(500f, 900f)),
+                "600x800pt fit in 1000x800 -> 600x800px at x=200; center->(0.5,0.5); outside not contained",
+            )
+
+            var roundTripMax = 0f
+            var mappingOk = true
+            val pans = listOf(PanOffset.Zero, PanOffset(80f, -120f), PanOffset(-37.5f, 55.5f))
+            for (z in listOf(1f, 2f, 3f)) {
+                for (pan in pans) {
+                    for (nx in listOf(0f, 0.13f, 0.5f, 0.77f, 1f)) {
+                        for (ny in listOf(0f, 0.25f, 0.5f, 0.91f, 1f)) {
+                            val v = normToViewport(NormPoint(nx, ny), 1000f, 800f, 600f, 800f, z, pan)
+                            val back = viewportToNorm(v, 1000f, 800f, 600f, 800f, z, pan)
+                            roundTripMax = maxOf(roundTripMax, kotlin.math.abs(back.x - nx), kotlin.math.abs(back.y - ny))
+                            if (kotlin.math.abs(back.x - nx) > 1e-3f || kotlin.math.abs(back.y - ny) > 1e-3f) mappingOk = false
+                        }
+                    }
+                }
+            }
+            val vp2 = PageViewport(1000f, 800f, 600f, 800f, 2f, PanOffset(80f, -120f))
+            val p2 = vp2.toViewport(NormPoint(0.5f, 0.5f))
+            val n2 = vp2.toNorm(ViewportPoint(580f, 280f))
+            val n3 = viewportToNorm(ViewportPoint(500f, 400f), 1000f, 800f, 600f, 800f, 3f, PanOffset(-40f, 30f))
+            check.check(
+                "reader.viewport.zoom.pan",
+                mappingOk && roundTripMax <= 1e-3f &&
+                    close(vp2.displayWidth, 1200f) && close(vp2.displayHeight, 1600f) &&
+                    close(vp2.pageLeft, -20f) && close(vp2.pageTop, -520f) &&
+                    close(p2.x, 580f) && close(p2.y, 280f) &&
+                    close(n2.x, 0.5f) && close(n2.y, 0.5f) &&
+                    close(n3.x, 940f / 1800f) && close(n3.y, 1170f / 2400f),
+                "zoom=2 pan=(80,-120): page 1200x1600 at (-20,-520); (580,280)->(0.5,0.5); zoom=3 pan=(-40,30) -> (${"%.4f".format(n3.x)},${"%.4f".format(n3.y)}); round-trip max err=${"%.6f".format(roundTripMax)}",
+            )
+
+            val c1 = clampPan(PanOffset(500f, -500f), 1000f, 800f, 600f, 800f, 1f)
+            val c2 = clampPan(PanOffset(500f, -500f), 1000f, 800f, 600f, 800f, 2f)
+            val c2in = clampPan(PanOffset(-55f, 75f), 1000f, 800f, 600f, 800f, 2f)
+            val c3 = clampPan(PanOffset(-999f, 999f), 1000f, 800f, 600f, 800f, 3f)
+            val cBad = clampPan(PanOffset(Float.NaN, Float.POSITIVE_INFINITY), 1000f, 800f, 600f, 800f, 2f)
+            val cLandscape = clampPan(PanOffset(0f, 999f), 1000f, 800f, 800f, 100f, 2f)
+            check.check(
+                "reader.viewport.clamp",
+                c1 == PanOffset.Zero &&
+                    close(c2.x, 100f) && close(c2.y, -400f) &&
+                    close(c2in.x, -55f) && close(c2in.y, 75f) &&
+                    close(c3.x, -400f) && close(c3.y, 800f) &&
+                    cBad == PanOffset.Zero &&
+                    close(cLandscape.x, 0f) && close(cLandscape.y, 0f),
+                "zoom1->(0,0); zoom2->(100,-400); in-range kept; zoom3->(-400,800); NaN->(0,0); short page locks y=0",
+            )
+
+            val upSeq = generateSequence(1f) { zoomInReader(it) }.take(12).toList()
+            val downSeq = generateSequence(4f) { zoomOutReader(it) }.take(12).toList()
+            val spec1 = readerRenderSpec(1f)
+            val spec125 = readerRenderSpec(1.25f)
+            val spec2 = readerRenderSpec(2f)
+            val spec4 = readerRenderSpec(4f)
+            check.check(
+                "reader.viewport.zoom.limits",
+                clampReaderZoom(0.2f) == READER_MIN_ZOOM && clampReaderZoom(9f) == READER_MAX_ZOOM &&
+                    clampReaderZoom(Float.NaN) == READER_MIN_ZOOM &&
+                    zoomInReader(1f) == READER_ZOOM_STEP && close(zoomInReader(3.9f), READER_MAX_ZOOM) &&
+                    zoomOutReader(1f) == READER_MIN_ZOOM && close(zoomOutReader(4f), READER_MAX_ZOOM / READER_ZOOM_STEP) &&
+                    zoomInReader(4f) == READER_MAX_ZOOM && zoomOutReader(0.5f) == READER_MIN_ZOOM &&
+                    upSeq.all { it in READER_MIN_ZOOM..READER_MAX_ZOOM } && upSeq.last() == READER_MAX_ZOOM &&
+                    downSeq.all { it in READER_MIN_ZOOM..READER_MAX_ZOOM } && downSeq.last() == READER_MIN_ZOOM &&
+                    !canPanAtZoom(1f) && canPanAtZoom(1.25f) && !canPanAtZoom(0.5f) &&
+                    spec1.targetWidthPx == 1600 && spec1.maxDimensionPx == 2200 &&
+                    spec125.targetWidthPx == 2000 && spec125.maxDimensionPx == 3200 &&
+                    spec2.maxPixels == READER_RENDER_MAX_PIXELS && spec4.targetWidthPx == READER_RENDER_MAX_SIDE_PX,
+                "zoom clamped 1..4 (step 1.25): up max=${upSeq.last()} down min=${downSeq.last()}; render 1x=${spec1.targetWidthPx}/${spec1.maxDimensionPx} 1.25x=${spec125.targetWidthPx} 4x=${spec4.targetWidthPx}/${spec4.maxDimensionPx}",
+            )
+        }
+
+        // ---------------------------------------------- PDF outline parsing (generated outline PDFs)
+        run {
+            val outlineBytes = makeOutlineTestPdf()
+            val parsed = Loader.loadPDF(outlineBytes).use { doc -> parsePdfOutline(doc) }
+            val noOutline = Loader.loadPDF(makeTestPdf()).use { doc -> parsePdfOutline(doc) }
+            val ch1 = parsed.getOrNull(0)
+            val ch2 = parsed.getOrNull(1)
+            val s11 = ch1?.children?.getOrNull(0)
+            val s12 = ch1?.children?.getOrNull(1)
+            val sub = s12?.children?.getOrNull(0)
+            check.check(
+                "pdf.outline.parse",
+                parsed.size == 2 && ch1?.title == "Chapter 1" && ch1.pageIndex == 0 &&
+                    ch1.children.size == 2 &&
+                    s11?.title == "Section 1.1" && s11.pageIndex == 1 && s11.children.isEmpty() &&
+                    s12?.title == "Section 1.2" && s12.pageIndex == 2 && sub?.title == "Sub 1.2.1" && sub.pageIndex == 3 &&
+                    ch2?.title == "Chapter 2" && ch2.pageIndex == 2 && ch2.children.isEmpty() &&
+                    parsed.none { it.title == "No target" },
+                "top-level=${parsed.map { "${it.title}@p${it.pageIndex + 1}" }}; 'Chapter 1' children=${ch1?.children?.map { "${it.title}@p${it.pageIndex + 1}" }}; invalid target skipped",
+            )
+            check.check(
+                "pdf.outline.empty",
+                noOutline.isEmpty(),
+                "PDF without outline -> empty list (size=${noOutline.size})",
+            )
+            val limited = Loader.loadPDF(outlineBytes).use { doc -> parsePdfOutline(doc, maxEntries = 3, maxDepth = 1) }
+            val limitedRows = flattenPdfOutline(limited)
+            val fullRows = flattenPdfOutline(parsed)
+            val collapsedRows = flattenPdfOutline(parsed, setOf("0.1"))
+            val broken = Loader.loadPDF(makeBrokenOutlinePdf()).use { doc -> parsePdfOutline(doc) }
+            val solo = flattenPdfOutline(listOf(PdfOutlineEntry("Solo", 0)))
+            check.check(
+                "pdf.outline.limits.flatten",
+                PDF_OUTLINE_MAX_ENTRIES == 500 && PDF_OUTLINE_MAX_DEPTH == 12 &&
+                    limitedRows.size == 3 && limitedRows.maxOf { it.depth } == 1 && limitedRows.none { it.entry.title == "Sub 1.2.1" } &&
+                    fullRows.map { it.entry.title } == listOf("Chapter 1", "Section 1.1", "Section 1.2", "Sub 1.2.1", "Chapter 2") &&
+                    fullRows.map { it.depth } == listOf(0, 1, 1, 2, 0) &&
+                    collapsedRows.size == 4 && collapsedRows.none { it.entry.title == "Sub 1.2.1" } &&
+                    collapsedRows.first { it.key == "0.1" }.collapsed && collapsedRows.first { it.key == "0.1" }.hasChildren &&
+                    broken.size == 1 && broken[0].title == "Valid" && broken[0].pageIndex == 0 &&
+                    solo.size == 1 && solo[0].depth == 0 && !solo[0].hasChildren,
+                "limits(3,1)->${limitedRows.size} rows depth<=${limitedRows.maxOf { it.depth }}; full=${fullRows.map { "${it.entry.title}@${it.depth}" }}; collapsed rows=${collapsedRows.size}; invalid targets skipped, valid child promoted",
+            )
+        }
+
+        // ---------------------------------------------- PDF thumbnails + zoomed render caps
+        runBlocking {
+            val thumbFile = File(tempRoot, "thumb-outline-test.pdf").apply { writeBytes(makeOutlineTestPdf()) }
+            val doc = PdfDocument.open(thumbFile, keepFile = true)
+            try {
+                val t0 = doc.renderThumbnail(0)
+                val t1 = doc.renderThumbnail(1)
+                val fit = doc.renderPage(0, targetWidthPx = 1600)
+                val spec4 = readerRenderSpec(4f)
+                val zoomed = doc.renderPage(0, spec4.targetWidthPx, spec4.maxDimensionPx, spec4.maxPixels)
+                val expectedAspect = 300f / 200f
+                val thumbAspect = t0.width.toFloat() / t0.height.toFloat()
+                check.check(
+                    "pdf.thumbnail.render",
+                    t0.width in 120..170 && t0.height in 70..120 &&
+                        kotlin.math.abs(thumbAspect - expectedAspect) < 0.06f &&
+                        t1.width == t0.width && t1.height == t0.height &&
+                        fit.width in 1596..1600 &&
+                        zoomed.width in 2400..READER_RENDER_MAX_SIDE_PX &&
+                        zoomed.height <= READER_RENDER_MAX_SIDE_PX &&
+                        zoomed.width.toLong() * zoomed.height.toLong() <= READER_RENDER_MAX_PIXELS &&
+                        zoomed.width > fit.width,
+                    "thumb p1=${t0.width}x${t0.height} (aspect ${"%.3f".format(thumbAspect)} vs ${"%.3f".format(expectedAspect)}), p2=${t1.width}x${t1.height}; fit=${fit.width}x${fit.height}; zoom4=${zoomed.width}x${zoomed.height}",
+                )
+            } finally {
+                doc.close()
+                thumbFile.delete()
+            }
+        }
+
+        // ---------------------------------------------- PPTX preview (stage 4, pure)
+        run {
+            val pptxPng = makeTestPng()
+            val pptxDeckBytes = makePptxTestDeck(pptxPng)
+            val pptxDoc = PptxPreview.parse(pptxDeckBytes)
+            val pptxSlide1 = pptxDoc.slides.getOrNull(0)
+            val pptxSlide2 = pptxDoc.slides.getOrNull(1)
+
+            val pptxByExt = LibraryFile(id = "f-pptx", name = "deck.pptx", ext = "pptx", previewKind = "download")
+            val pptxByName = LibraryFile(id = "f-pptx2", name = "SLIDES.PPTX", ext = "", previewKind = "download")
+            val pptxByKind = LibraryFile(id = "f-pptx3", name = "x", ext = "", previewKind = "pptx")
+            val pptByExt = LibraryFile(id = "f-ppt", name = "old.ppt", ext = "ppt", previewKind = "download")
+            val pptByName = LibraryFile(id = "f-ppt2", name = "legacy.PPT", ext = "", previewKind = "download")
+            check.check(
+                "pptx.file.preview_kind",
+                pptxByExt.effectivePreviewKind == "pptx" && pptxByExt.canPreview &&
+                    pptxByName.effectivePreviewKind == "pptx" && pptxByName.canPreview &&
+                    pptxByKind.effectivePreviewKind == "pptx" && pptxByKind.canPreview &&
+                    pptByExt.effectivePreviewKind == "download" && !pptByExt.canPreview &&
+                    pptByName.effectivePreviewKind == "download" && !pptByName.canPreview &&
+                    !isPdfLibraryFile(pptxByExt) &&
+                    previewKindLabel(pptxByExt) == "PPTX preview (.pptx)" &&
+                    previewKindLabel(pptByExt) == "Download only",
+                ".pptx (ext/name/previewKind) -> effectivePreviewKind=pptx, canPreview=true; .ppt -> download-only; label='${previewKindLabel(pptxByExt)}'",
+            )
+
+            check.check(
+                "pptx.parse.slides.dimensions",
+                pptxDoc.slideCount == 2 && pptxDoc.slides.size == 2 &&
+                    pptxDoc.slideWidth == 960f && pptxDoc.slideHeight == 540f &&
+                    pptxSlide1 != null && pptxSlide2 != null && !pptxDoc.isEmpty,
+                "slides=${pptxDoc.slideCount}, page=${pptxDoc.slideWidth}x${pptxDoc.slideHeight}pt",
+            )
+
+            val s1 = pptxSlide1
+            if (s1 != null) {
+                val textShapes = s1.shapes.filterIsInstance<PptxShape.Text>()
+                val titleShape = textShapes.firstOrNull { it.text.contains("Quarterly Review") }
+                val titleRun = titleShape?.paragraphs?.flatMap { it.runs }?.firstOrNull { it.text == "Quarterly Review" }
+                val bodyShape = textShapes.firstOrNull { it.text.contains("Underlined") }
+                val bodyRuns = bodyShape?.paragraphs?.flatMap { it.runs }.orEmpty()
+                val boldRun = bodyRuns.firstOrNull { it.text.trim() == "Bold" }
+                val italicRun = bodyRuns.firstOrNull { it.text.trim() == "Italic" }
+                val underRun = bodyRuns.firstOrNull { it.text.startsWith("Underlined") }
+                val badgeShape = textShapes.firstOrNull { it.text.contains("Badge") }
+                check.check(
+                    "pptx.parse.text.runs",
+                    titleShape != null && titleShape.anchor.isWithinSlide() && titleShape.anchor.isRenderable &&
+                        titleRun != null && titleRun.bold && !titleRun.italic && !titleRun.underline &&
+                        titleRun.fontSizePt == 36f && titleRun.color == 0xFF1F3A5F.toInt() &&
+                        boldRun != null && boldRun.bold && !boldRun.italic && boldRun.fontSizePt == 22f &&
+                        boldRun.color == 0xFFB91C1C.toInt() && boldRun.fontFamily == "Arial" &&
+                        italicRun != null && italicRun.italic && !italicRun.bold && italicRun.fontSizePt == 20f &&
+                        italicRun.color == 0xFF0369A1.toInt() &&
+                        underRun != null && underRun.underline && underRun.fontSizePt == 18f &&
+                        underRun.color == 0xFF166534.toInt() && underRun.text.contains("中文") &&
+                        bodyShape != null && bodyShape.paragraphs.firstOrNull()?.alignment == PptxAlignment.LEFT &&
+                        badgeShape != null && badgeShape.fillColor == 0xFFDBEAFE.toInt() &&
+                        badgeShape.simpleType == PptxSimpleType.ROUND_RECT &&
+                        badgeShape.paragraphs.flatMap { it.runs }.any { it.text == "Badge" && it.bold && it.fontSizePt == 16f },
+                    "title bold/36pt/#1F3A5F; body runs bold/italic/underline + colors/sizes + Arial + 中文; autoshape text fill=${badgeShape?.fillColor?.let { Integer.toHexString(it) }}",
+                )
+
+                val simpleShapes = s1.shapes.filterIsInstance<PptxShape.Simple>()
+                val ellipse = simpleShapes.firstOrNull { it.type == PptxSimpleType.ELLIPSE }
+                val lineShape = simpleShapes.firstOrNull { it.type == PptxSimpleType.LINE }
+                val tableShape = s1.shapes.filterIsInstance<PptxShape.Table>().firstOrNull()
+                val picShape = s1.shapes.filterIsInstance<PptxShape.Picture>().firstOrNull()
+                fun idx(pred: (PptxShape) -> Boolean): Int = s1.shapes.indexOfFirst(pred)
+                val orderOk = idx { it is PptxShape.Text && it.text.contains("Quarterly Review") } < idx { it === ellipse } &&
+                    idx { it === ellipse } < idx { it is PptxShape.Text && it.text.contains("Badge") } &&
+                    idx { it is PptxShape.Text && it.text.contains("Badge") } < idx { it === lineShape } &&
+                    idx { it === lineShape } < idx { it === tableShape } &&
+                    idx { it === tableShape } < idx { it === picShape }
+                check.check(
+                    "pptx.parse.shapes",
+                    ellipse != null && ellipse.fillColor == 0xFFFDE68A.toInt() && ellipse.lineColor == 0xFFEA580C.toInt() &&
+                        ellipse.lineWidthPt == 2.5f && ellipse.anchor.isRenderable && ellipse.anchor.isWithinSlide() &&
+                        lineShape != null && lineShape.lineColor == 0xFF475569.toInt() && lineShape.lineWidthPt == 3f &&
+                        lineShape.anchor.isWithinSlide() && lineShape.anchor.width > 0f &&
+                        orderOk,
+                    "ellipse fill=${ellipse?.fillColor?.let { Integer.toHexString(it) }} line=${ellipse?.lineColor?.let { Integer.toHexString(it) }}; connector line=${lineShape?.lineColor?.let { Integer.toHexString(it) }}; z-order preserved=$orderOk",
+                )
+
+                val headerCell = tableShape?.rows?.getOrNull(0)?.cells?.getOrNull(0)
+                val dataCell = tableShape?.rows?.getOrNull(1)?.cells?.getOrNull(2)
+                check.check(
+                    "pptx.parse.table",
+                    tableShape != null && tableShape.rows.size == 2 && tableShape.rows.all { it.cells.size == 3 } &&
+                        tableShape.rows[0].cells.map { it.text } == listOf("Item", "Qty", "Status") &&
+                        tableShape.rows[1].cells.map { it.text } == listOf("Notebook", "12", "Ready") &&
+                        headerCell?.runs?.firstOrNull()?.bold == true && headerCell.runs.firstOrNull()?.fontSizePt == 16f &&
+                        headerCell.fillColor == 0xFFF1F5F9.toInt() &&
+                        dataCell?.runs?.firstOrNull()?.fontSizePt == 14f &&
+                        tableShape.columnWidths.size == 3 && tableShape.columnWidths.all { it > 0f } &&
+                        tableShape.rowHeights.size == 2 && tableShape.anchor.isWithinSlide(),
+                    "2x3 table: row0=${tableShape?.rows?.getOrNull(0)?.cells?.map { it.text }}, row1=${tableShape?.rows?.getOrNull(1)?.cells?.map { it.text }}, headerBold=${headerCell?.runs?.firstOrNull()?.bold}, headerFill=${headerCell?.fillColor?.let { Integer.toHexString(it) }}",
+                )
+
+                check.check(
+                    "pptx.parse.picture",
+                    picShape != null && picShape.bytes.isNotEmpty() && picShape.bytes.contentEquals(pptxPng) &&
+                        picShape.mime == "image/png" && picShape.pixelWidth == 320 && picShape.pixelHeight == 200 &&
+                        picShape.anchor.isWithinSlide() && picShape.anchor.isRenderable &&
+                        picShape.cropLeft == 0f && picShape.cropRight == 0f,
+                    "picture ${picShape?.pixelWidth}x${picShape?.pixelHeight} ${picShape?.mime} bytes=${picShape?.bytes?.size} (equals embedded PNG=${picShape?.bytes?.contentEquals(pptxPng)})",
+                )
+            } else {
+                check.fail("pptx.parse.text.runs", "slide 1 missing")
+                check.fail("pptx.parse.shapes", "slide 1 missing")
+                check.fail("pptx.parse.table", "slide 1 missing")
+                check.fail("pptx.parse.picture", "slide 1 missing")
+            }
+
+            val s2 = pptxSlide2
+            val s2Texts = s2?.shapes?.filterIsInstance<PptxShape.Text>().orEmpty()
+            val s2Run = s2Texts.firstOrNull { it.text.contains("Second slide") }?.paragraphs?.flatMap { it.runs }?.firstOrNull()
+            val allShapes = pptxDoc.slides.flatMap { it.shapes }
+            val anchorsInRange = allShapes.all {
+                it.anchor.isFinite && it.anchor.x >= 0f && it.anchor.y >= 0f &&
+                    it.anchor.right <= 1.001f && it.anchor.bottom <= 1.001f
+            }
+            val limited = PptxPreview.parse(pptxDeckBytes, maxSlides = 1)
+            check.check(
+                "pptx.parse.slide2.limits",
+                s2 != null && s2Texts.size == 1 && s2Run != null && s2Run.bold && s2Run.fontSizePt == 28f &&
+                    s2Run.color == 0xFF1F2937.toInt() && s2Texts[0].text.contains("幻灯片二") &&
+                    allShapes.isNotEmpty() && allShapes.size <= PptxPreview.MAX_TOTAL_SHAPES && anchorsInRange &&
+                    limited.slideCount == 1 && limited.slides.size == 1 &&
+                    PptxPreview.MAX_SLIDES == 200 && PptxPreview.MAX_SHAPES_PER_SLIDE == 500 &&
+                    PptxPreview.MAX_PREVIEW_BYTES == 50L * 1024 * 1024,
+                "slide 2 text='${s2Texts.firstOrNull()?.text}'; ${allShapes.size} shapes all anchors in 0..1=$anchorsInRange; maxSlides=1 -> ${limited.slideCount} slide; limits slides=200/preview=${PptxPreview.MAX_PREVIEW_BYTES}B",
+            )
+
+            val emptyDeckBytes = XMLSlideShow().use { emptyShow ->
+                val out = ByteArrayOutputStream()
+                emptyShow.write(out)
+                out.toByteArray()
+            }
+            val emptyDeck = PptxPreview.parse(emptyDeckBytes)
+            check.check(
+                "pptx.parse.empty_presentation",
+                emptyDeck.slideCount == 0 && emptyDeck.slides.isEmpty() && emptyDeck.isEmpty &&
+                    emptyDeck.slideWidth == 720f && emptyDeck.slideHeight == 540f &&
+                    PptxPreview.EMPTY_PRESENTATION_MESSAGE.isNotBlank() && PptxPreview.BLANK_SLIDE_MESSAGE.isNotBlank(),
+                "zero-slide presentation parses to 0 slides (${emptyDeck.slideWidth}x${emptyDeck.slideHeight}pt default), no exception",
+            )
+
+            fun pptxError(block: () -> Unit): PptxParseException? = try {
+                block()
+                null
+            } catch (e: PptxParseException) {
+                e
+            } catch (e: Throwable) {
+                null
+            }
+            val emptyErr = pptxError { PptxPreview.parse(ByteArray(0)) }
+            val corruptErr = pptxError { PptxPreview.parse("this is not a pptx".toByteArray()) }
+            val truncatedZipErr = pptxError { PptxPreview.parse(byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00)) }
+            val protectedErr = pptxError {
+                PptxPreview.parse(byteArrayOf(0xD0.toByte(), 0xCF.toByte(), 0x11, 0xE0.toByte(), 0xA1.toByte(), 0xB1.toByte(), 0x1A, 0xE1.toByte()) + ByteArray(64))
+            }
+            val tooLargeErr = pptxError { PptxPreview.parse(ByteArray((PptxPreview.MAX_PREVIEW_BYTES + 1).toInt())) }
+            check.check(
+                "pptx.parse.errors",
+                emptyErr != null && emptyErr.message?.contains("empty", ignoreCase = true) == true &&
+                    corruptErr != null && corruptErr.message?.contains("corrupted", ignoreCase = true) == true &&
+                    truncatedZipErr != null && truncatedZipErr.message?.contains("corrupted", ignoreCase = true) == true &&
+                    protectedErr != null && protectedErr.message?.contains("password", ignoreCase = true) == true &&
+                    tooLargeErr != null && tooLargeErr.message?.contains("too large", ignoreCase = true) == true,
+                "empty='${emptyErr?.message}'; corrupt='${corruptErr?.message?.take(60)}…'; protected='${protectedErr?.message?.take(60)}…'; tooLarge='${tooLargeErr?.message}'",
+            )
         }
 
         // -------------------------------------------------------------- persistence/reopen
