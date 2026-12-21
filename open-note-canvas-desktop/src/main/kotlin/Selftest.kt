@@ -115,6 +115,7 @@ import data.READER_RENDER_MAX_PIXELS
 import data.READER_RENDER_MAX_SIDE_PX
 import data.READER_ZOOM_STEP
 import data.ReaderLoadState
+import data.ReaderViewportState
 import data.TextFragment
 import data.ViewportPoint
 import data.annotationColorArgb
@@ -141,6 +142,7 @@ import data.parseRects
 import data.parseStrokes
 import data.processInkStroke
 import data.readerRenderSpec
+import data.resizeReaderViewport
 import data.rectsAnchor
 import data.selectTextFragments
 import data.viewportToNorm
@@ -157,6 +159,7 @@ import data.strokeBounds
 import data.tableRect
 import data.widthUnits
 import ui.previewKindLabel
+import ui.previewFullscreenChrome
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -307,7 +310,7 @@ internal fun pairCode(base: String, admin: String): String {
     return CanvasJson.parseToJsonElement(text).jsonObject["data"]!!.jsonObject["code"]!!.jsonPrimitive.content
 }
 
-private suspend fun uploadLibraryBytes(
+internal suspend fun uploadLibraryBytes(
     base: String,
     token: String,
     folderId: String?,
@@ -455,7 +458,7 @@ private fun makePptxTestDeck(png: ByteArray): ByteArray {
     }
 }
 
-private fun makeTestPdf(): ByteArray {
+internal fun makeTestPdf(): ByteArray {
     PDDocument().use { doc ->
         val page = PDPage(PDRectangle(420f, 297f))
         doc.addPage(page)
@@ -2838,6 +2841,83 @@ fun runSelftest(args: Array<String>): Int {
                 navReader.close()
             }
 
+            // ------------------------------------------ Reader fullscreen state / viewport (controller + real server)
+            val fsReader = PdfReaderController(cloud, uxFile)
+            try {
+                fsReader.load()
+                val fsLoaded = waitUntil(30000) {
+                    fsReader.loadState == ReaderLoadState.READY && fsReader.annotationsLoaded && !fsReader.annotationsLoading
+                }
+                val fitRendered = waitUntil(25000) { fsReader.bitmap != null && !fsReader.rendering }
+                fsReader.updateViewport(1000f, 800f)
+                fsReader.tool = PdfReaderTool.HIGHLIGHT
+                fsReader.colorHex = "#9CCBFF"
+                repeat(2) { fsReader.zoomIn() }
+                val sharpOk = waitUntil(25000) { !fsReader.rendering && (fsReader.bitmap?.width ?: 0) >= 2400 }
+                fsReader.panBy(99999f, -99999f)
+                val panNormal = fsReader.pan
+                val zoomBefore = fsReader.zoom
+                val pageBefore = fsReader.pageIndex
+                val bitmapBefore = fsReader.bitmap
+                val outlineBefore = fsReader.outline
+                fsReader.requestThumbnail(0)
+                val thumbOk = waitUntil(25000) { fsReader.thumbnailFor(0) != null }
+                val thumbBefore = fsReader.thumbnailFor(0)
+                fsReader.createInkAnnotation(
+                    listOf(NormPoint(0.20f, 0.30f), NormPoint(0.35f, 0.35f), NormPoint(0.50f, 0.40f)),
+                )
+                val createdOk = waitUntil { !fsReader.saving && fsReader.annotations.isNotEmpty() }
+                val annBefore = fsReader.annotations
+                val undoBefore = fsReader.historyUndoSize
+                val redoBefore = fsReader.historyRedoSize
+                val geom = fsReader.pageGeometry
+
+                val expectFullPan = clampPan(panNormal, 1920f, 1080f, geom.widthPt, geom.heightPt, zoomBefore)
+                fsReader.updateViewport(1920f, 1080f)
+                val midPan = fsReader.pan
+                val fullVp = PageViewport(1920f, 1080f, geom.widthPt, geom.heightPt, fsReader.zoom, midPan)
+                val probeNorm = NormPoint(0.37f, 0.62f)
+                val fullBack = fullVp.toNorm(fullVp.toViewport(probeNorm))
+                val midOk = fsReader.pageIndex == pageBefore && fsReader.zoom == zoomBefore &&
+                    kotlin.math.abs(midPan.x - expectFullPan.x) < 1e-2f && kotlin.math.abs(midPan.y - expectFullPan.y) < 1e-2f &&
+                    midPan != panNormal &&
+                    fsReader.tool == PdfReaderTool.HIGHLIGHT && fsReader.colorHex == "#9CCBFF" &&
+                    fsReader.annotations == annBefore && fsReader.historyUndoSize == undoBefore && fsReader.historyRedoSize == redoBefore &&
+                    fsReader.bitmap === bitmapBefore && fsReader.outline == outlineBefore &&
+                    fsReader.thumbnailFor(0) === thumbBefore && fsReader.canUndo && !fsReader.canRedo && !fsReader.rendering
+                val fullMapOk = kotlin.math.abs(fullBack.x - probeNorm.x) < 1e-3f && kotlin.math.abs(fullBack.y - probeNorm.y) < 1e-3f
+
+                val expectExitPan = clampPan(expectFullPan, 1000f, 800f, geom.widthPt, geom.heightPt, zoomBefore)
+                fsReader.updateViewport(1000f, 800f)
+                val exitPan = fsReader.pan
+                val exitVp = PageViewport(1000f, 800f, geom.widthPt, geom.heightPt, fsReader.zoom, exitPan)
+                val exitBack = exitVp.toNorm(exitVp.toViewport(probeNorm))
+                val exitOk = kotlin.math.abs(exitPan.x - expectExitPan.x) < 1e-2f && kotlin.math.abs(exitPan.y - expectExitPan.y) < 1e-2f &&
+                    fsReader.zoom == zoomBefore && fsReader.pageIndex == pageBefore &&
+                    fsReader.tool == PdfReaderTool.HIGHLIGHT && fsReader.colorHex == "#9CCBFF" &&
+                    fsReader.annotations == annBefore && fsReader.historyUndoSize == undoBefore && fsReader.historyRedoSize == redoBefore &&
+                    fsReader.bitmap === bitmapBefore && fsReader.thumbnailFor(0) === thumbBefore && fsReader.outline == outlineBefore &&
+                    kotlin.math.abs(exitBack.x - probeNorm.x) < 1e-3f && kotlin.math.abs(exitBack.y - probeNorm.y) < 1e-3f
+
+                fsReader.updateViewport(1920f, 1080f)
+                val nextTarget = if (pageBefore < fsReader.pageCount - 1) pageBefore + 1 else 0
+                if (nextTarget > pageBefore) fsReader.nextPage() else fsReader.previousPage()
+                val navOk = waitUntil(25000) { fsReader.pageIndex == nextTarget && fsReader.bitmap != null && !fsReader.rendering }
+                val navStateOk = fsReader.pageIndex == nextTarget && fsReader.zoom == READER_MIN_ZOOM && fsReader.pan == PanOffset.Zero &&
+                    fsReader.tool == PdfReaderTool.HIGHLIGHT && fsReader.colorHex == "#9CCBFF" && fsReader.annotations == annBefore
+                check.check(
+                    "reader.fullscreen.controller.state",
+                    fsLoaded && fitRendered && sharpOk && panNormal.x > 200f && thumbOk && createdOk &&
+                        midOk && fullMapOk && exitOk && navOk && navStateOk,
+                    "fullscreen viewport 1920x1080 keeps page=${pageBefore + 1} zoom=$zoomBefore tool=HIGHLIGHT color=#9CCBFF " +
+                        "annotations=${annBefore.size} undo=$undoBefore/redo=$redoBefore bitmap=${bitmapBefore?.width}px; " +
+                        "pan $panNormal -> $midPan (clamped) -> exit $exitPan; mapping err=${"%.4f".format(kotlin.math.abs(fullBack.x - probeNorm.x))}; " +
+                        "next page in fullscreen -> ${fsReader.pageIndex + 1}/${fsReader.pageCount}",
+                )
+            } finally {
+                fsReader.close()
+            }
+
             runCatching {
                 LibraryApi.deleteFile(base, token, uxFile.id)
                 LibraryApi.trashDelete(base, token, uxFile.id)
@@ -3484,6 +3564,42 @@ fun runSelftest(args: Array<String>): Int {
                     spec125.targetWidthPx == 2000 && spec125.maxDimensionPx == 3200 &&
                     spec2.maxPixels == READER_RENDER_MAX_PIXELS && spec4.targetWidthPx == READER_RENDER_MAX_SIDE_PX,
                 "zoom clamped 1..4 (step 1.25): up max=${upSeq.last()} down min=${downSeq.last()}; render 1x=${spec1.targetWidthPx}/${spec1.maxDimensionPx} 1.25x=${spec125.targetWidthPx} 4x=${spec4.targetWidthPx}/${spec4.maxDimensionPx}",
+            )
+
+            // Fullscreen enter/exit viewport remap: zoom is kept, pan is clamped, mapping stays stable.
+            val normalFsState = ReaderViewportState(1000f, 800f, 2f, PanOffset(260f, -140f))
+            val bigFsState = resizeReaderViewport(normalFsState, 1920f, 1080f, 600f, 800f)
+            val bigVp = PageViewport(bigFsState.viewportWidth, bigFsState.viewportHeight, 600f, 800f, bigFsState.zoom, bigFsState.pan)
+            var fsRoundTripMax = 0f
+            for (nx in listOf(0f, 0.25f, 0.5f, 0.75f, 1f)) {
+                for (ny in listOf(0f, 0.5f, 1f)) {
+                    val back = bigVp.toNorm(bigVp.toViewport(NormPoint(nx, ny)))
+                    fsRoundTripMax = maxOf(fsRoundTripMax, kotlin.math.abs(back.x - nx), kotlin.math.abs(back.y - ny))
+                }
+            }
+            val exitFsState = resizeReaderViewport(bigFsState, 1000f, 800f, 600f, 800f)
+            val exitVp = PageViewport(exitFsState.viewportWidth, exitFsState.viewportHeight, 600f, 800f, exitFsState.zoom, exitFsState.pan)
+            val exitCenter = exitVp.toNorm(exitVp.toViewport(NormPoint(0.4f, 0.7f)))
+            val softState = ReaderViewportState(1000f, 800f, 2f, PanOffset(100f, -80f))
+            val softFull = resizeReaderViewport(softState, 1920f, 1080f, 800f, 600f)
+            val softExit = resizeReaderViewport(softFull, 1000f, 800f, 800f, 600f)
+            val invalidKept = resizeReaderViewport(normalFsState, 0f, -10f, 600f, 800f) == normalFsState &&
+                resizeReaderViewport(normalFsState, Float.NaN, 800f, 600f, 800f) == normalFsState
+            check.check(
+                "reader.fullscreen.viewport.pure",
+                bigFsState.viewportWidth == 1920f && bigFsState.viewportHeight == 1080f && bigFsState.zoom == 2f &&
+                    close(bigFsState.pan.x, 0f) && close(bigFsState.pan.y, -140f) &&
+                    close(bigVp.fitWidth, 810f) && close(bigVp.fitHeight, 1080f) &&
+                    close(bigVp.displayWidth, 1620f) && close(bigVp.displayHeight, 2160f) &&
+                    fsRoundTripMax < 1e-3f &&
+                    exitFsState.viewportWidth == 1000f && exitFsState.viewportHeight == 800f &&
+                    exitFsState.zoom == 2f && close(exitFsState.pan.x, 0f) && close(exitFsState.pan.y, -140f) &&
+                    close(exitCenter.x, 0.4f) && close(exitCenter.y, 0.7f) &&
+                    softFull.pan == PanOffset(100f, -80f) && softExit.pan == PanOffset(100f, -80f) && softExit.zoom == 2f &&
+                    readerRenderSpec(bigFsState.zoom).targetWidthPx == readerRenderSpec(softState.zoom).targetWidthPx &&
+                    readerRenderSpec(bigFsState.zoom).maxPixels == READER_RENDER_MAX_PIXELS && invalidKept,
+                "normal 1000x800 zoom=2 pan=(260,-140) -> fullscreen 1920x1080 zoom=2 pan=${bigFsState.pan} (clamped); " +
+                    "round-trip err=${"%.6f".format(fsRoundTripMax)}; exit -> ${exitFsState.pan} zoom=${exitFsState.zoom}; in-range pan kept; render caps unchanged; invalid size ignored",
             )
         }
 
@@ -4329,6 +4445,35 @@ fun runSelftest(args: Array<String>): Int {
                 "progress.failure.no.record",
                 failState == ReaderLoadState.ERROR && !failError.isNullOrBlank() && store.findReading(missingId) == null && unchanged,
                 "missing file -> ERROR (${failError?.take(60)}); no history entry written=$unchanged",
+            )
+        }
+
+        // ---------------------------------------------- non-PDF preview fullscreen chrome (stage 6.1, pure)
+        run {
+            val txt = previewFullscreenChrome("text", 0, 0, false)
+            val md = previewFullscreenChrome("markdown", 0, 0, false)
+            val word = previewFullscreenChrome("word", 0, 0, true)
+            val pptxMid = previewFullscreenChrome("pptx", 2, 5, false)
+            val pptxFirst = previewFullscreenChrome("pptx", 0, 5, false)
+            val pptxLast = previewFullscreenChrome("pptx", 4, 5, false)
+            val pptxLoading = previewFullscreenChrome("pptx", 0, 0, true)
+            val pptxNoSlides = previewFullscreenChrome("pptx", 0, 0, false)
+            val pptxClamped = previewFullscreenChrome("pptx", 9, 3, false)
+            val exitOnly = listOf(txt, md, word).all {
+                !it.showSlideNav && it.slideLabel == null && !it.canPrev && !it.canNext
+            }
+            check.check(
+                "preview.fullscreen.chrome.pure",
+                exitOnly &&
+                    pptxMid.showSlideNav && pptxMid.slideLabel == "Slide 3 / 5" && pptxMid.canPrev && pptxMid.canNext &&
+                    pptxFirst.slideLabel == "Slide 1 / 5" && !pptxFirst.canPrev && pptxFirst.canNext &&
+                    pptxLast.slideLabel == "Slide 5 / 5" && pptxLast.canPrev && !pptxLast.canNext &&
+                    pptxLoading.slideLabel == "Loading slides…" && !pptxLoading.canPrev && !pptxLoading.canNext &&
+                    pptxNoSlides.slideLabel == "No slides" && !pptxNoSlides.canPrev && !pptxNoSlides.canNext &&
+                    pptxClamped.slideLabel == "Slide 3 / 3" && pptxClamped.canPrev && !pptxClamped.canNext,
+                "TXT/MD/Word fullscreen -> Exit only; PPTX -> Prev/Slide n / N/Next (mid='${pptxMid.slideLabel}', " +
+                    "first prev=${pptxFirst.canPrev}, last next=${pptxLast.canNext}, loading='${pptxLoading.slideLabel}', " +
+                    "empty='${pptxNoSlides.slideLabel}', out-of-range='${pptxClamped.slideLabel}')",
             )
         }
 

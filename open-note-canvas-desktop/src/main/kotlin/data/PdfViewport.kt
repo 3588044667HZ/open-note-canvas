@@ -31,6 +31,32 @@ data class ReaderRenderSpec(
     val maxPixels: Int,
 )
 
+/** Viewport-dependent layout snapshot of the reader stage (size + zoom + clamped pan). */
+data class ReaderViewportState(
+    val viewportWidth: Float,
+    val viewportHeight: Float,
+    val zoom: Float,
+    val pan: PanOffset,
+)
+
+/**
+ * Applies a stage size change (window resize or fullscreen enter/exit) without resetting zoom:
+ * the zoom is kept and pan is clamped to the new viewport. Applying the original size again
+ * restores the original layout for any pan that is still valid.
+ */
+fun resizeReaderViewport(
+    state: ReaderViewportState,
+    viewportWidth: Float,
+    viewportHeight: Float,
+    pageWidthPt: Float,
+    pageHeightPt: Float,
+): ReaderViewportState {
+    if (!viewportWidth.isFinite() || !viewportHeight.isFinite() || viewportWidth <= 0f || viewportHeight <= 0f) return state
+    val zoom = clampReaderZoom(state.zoom)
+    val pan = clampPan(state.pan, viewportWidth, viewportHeight, pageWidthPt, pageHeightPt, zoom)
+    return ReaderViewportState(viewportWidth, viewportHeight, zoom, pan)
+}
+
 fun clampReaderZoom(zoom: Float): Float =
     if (zoom.isFinite()) zoom.coerceIn(READER_MIN_ZOOM, READER_MAX_ZOOM) else READER_MIN_ZOOM
 

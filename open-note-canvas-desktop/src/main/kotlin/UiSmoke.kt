@@ -11,6 +11,7 @@ import androidx.compose.ui.input.pointer.PointerButtons
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.unit.Density
 import com.opennote.canvas.core.LibraryFile
+import com.opennote.canvas.core.LibraryApi
 import com.opennote.canvas.core.ObjectKind
 import com.opennote.canvas.core.RectI
 import com.opennote.canvas.core.Revision
@@ -33,6 +34,8 @@ import data.PptxSlide
 import data.PptxTableCell
 import data.PptxTableRow
 import data.PayloadCodec
+import data.PdfReaderController
+import data.ReaderLoadState
 import data.TableCell
 import data.TextPayload
 import data.defaultTablePayload
@@ -43,9 +46,12 @@ import kotlinx.coroutines.runBlocking
 import org.jetbrains.skia.EncodedImageFormat
 import ui.EditorScreen
 import ui.EditorTool
+import ui.CloudPreviewFullscreenPreview
+import ui.CloudPreviewState
 import ui.OpenNoteApp
 import ui.OpenNoteTheme
 import ui.PairScreen
+import ui.PdfReaderFullscreenPreview
 import ui.PptxView
 import java.io.File
 import java.nio.file.Files
@@ -518,6 +524,138 @@ fun runUiSmoke(args: Array<String>): Int {
         }
 
         runBlocking { ctl.syncNow() }
+
+        // 4c) PDF Reader fullscreen mode render (stage 6): minimal floating controls over the page
+        run {
+            val token = ctl.config.token
+            val pdfFile = runBlocking {
+                uploadLibraryBytes(server.baseUrl, token, null, "reader-fullscreen-smoke.pdf", makeTestPdf())
+            }
+            val reader = PdfReaderController(ctl.cloudLibrary, pdfFile)
+            try {
+                reader.load()
+                val deadline = System.currentTimeMillis() + 45_000
+                while (System.currentTimeMillis() < deadline) {
+                    pumpEdt(80)
+                    if (reader.loadState == ReaderLoadState.READY && reader.bitmap != null && !reader.rendering &&
+                        reader.annotationsLoaded && !reader.annotationsLoading
+                    ) break
+                    Thread.sleep(40)
+                }
+                val readerReady = reader.loadState == ReaderLoadState.READY && reader.bitmap != null
+                val (readerSize, readerScene) = renderScene("06-reader-fullscreen", 1600, 900, outDir) {
+                    PdfReaderFullscreenPreview(reader)
+                }
+                readerScene.close()
+                if (readerReady && readerSize > 5000) {
+                    pass(
+                        "reader.fullscreen.screen",
+                        "fullscreen Reader rendered 1600x900 PNG (${readerSize} bytes, page ${reader.pageIndex + 1}/${reader.pageCount}, Exit/Prev/Page/Next overlay) -> ${File(outDir, "06-reader-fullscreen.png").absolutePath}",
+                    )
+                } else {
+                    fail(
+                        "reader.fullscreen.screen",
+                        "reader render failed (ready=$readerReady state=${reader.loadState} bitmap=${reader.bitmap?.width}x${reader.bitmap?.height} size=$readerSize)",
+                    )
+                }
+            } finally {
+                reader.close()
+                runCatching { runBlocking { LibraryApi.deleteFile(server.baseUrl, token, pdfFile.id) } }
+            }
+        }
+
+        // 4d) Non-PDF preview fullscreen mode render (stage 6.1): TXT + PPTX fullscreen canvas with floating controls
+        run {
+            val txtFile = LibraryFile(
+                id = "smoke-preview-txt",
+                name = "notes-fullscreen.txt",
+                ext = "txt",
+                previewKind = "text",
+                mime = "text/plain",
+                size = 2048L,
+                sha256 = "c".repeat(64),
+                folderPath = "/Docs",
+            )
+            val txtState = CloudPreviewState(ctl.cloudLibrary, txtFile)
+            txtState.loading = false
+            txtState.textContent = (1..260).joinToString("\n") {
+                "Line $it — fullscreen TXT preview keeps textContent, list scroll state and does not reload or re-download."
+            }
+            val txtListBefore = txtState.textListState.firstVisibleItemIndex
+            val (txtSize, txtScene) = renderScene("07-preview-fullscreen-txt", 1600, 900, outDir) {
+                CloudPreviewFullscreenPreview(txtState)
+            }
+            txtScene.close()
+            val txtKept = txtState.textContent?.contains("Line 260") == true && !txtState.loading &&
+                txtState.textListState.firstVisibleItemIndex == txtListBefore
+            txtState.close()
+
+            val fullscreenPptxDoc = PptxDocument(
+                960f,
+                540f,
+                listOf(
+                    PptxSlide(
+                        backgroundColor = 0xFFF8FAFC.toInt(),
+                        shapes = listOf(
+                            PptxShape.Text(
+                                PptxAnchor(0.06f, 0.1f, 0.88f, 0.2f),
+                                listOf(PptxParagraph(listOf(PptxRun("Fullscreen PPTX slide 1", bold = true, fontSizePt = 38f)))),
+                            ),
+                        ),
+                    ),
+                    PptxSlide(
+                        backgroundColor = 0xFFEEF2FF.toInt(),
+                        shapes = listOf(
+                            PptxShape.Text(
+                                PptxAnchor(0.06f, 0.1f, 0.88f, 0.2f),
+                                listOf(PptxParagraph(listOf(PptxRun("Fullscreen PPTX slide 2", bold = true, fontSizePt = 38f)))),
+                            ),
+                            PptxShape.Simple(
+                                PptxAnchor(0.1f, 0.42f, 0.8f, 0.4f),
+                                PptxSimpleType.ROUND_RECT,
+                                fillColor = 0xFFDBEAFE.toInt(),
+                                lineColor = 0xFF2563EB.toInt(),
+                                lineWidthPt = 2f,
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            val pptxFile = LibraryFile(
+                id = "smoke-preview-pptx",
+                name = "deck-fullscreen.pptx",
+                ext = "pptx",
+                previewKind = "pptx",
+                mime = "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                size = 4096L,
+                sha256 = "d".repeat(64),
+                folderPath = "/Docs",
+            )
+            val pptxState = CloudPreviewState(ctl.cloudLibrary, pptxFile)
+            pptxState.loading = false
+            pptxState.pptxDoc = fullscreenPptxDoc
+            pptxState.slideIndex = 1
+            val (pptxFsSize, pptxFsScene) = renderScene("08-preview-fullscreen-pptx", 1600, 900, outDir) {
+                CloudPreviewFullscreenPreview(pptxState)
+            }
+            pptxFsScene.close()
+            val pptxKept = pptxState.pptxDoc === fullscreenPptxDoc && pptxState.slideIndex == 1 && !pptxState.loading
+            pptxState.close()
+
+            if (txtSize > 5000 && pptxFsSize > 5000 && txtKept && pptxKept) {
+                pass(
+                    "preview.fullscreen.screen",
+                    "TXT fullscreen 07-preview-fullscreen-txt.png (${txtSize} bytes) + PPTX fullscreen 08-preview-fullscreen-pptx.png " +
+                        "(${pptxFsSize} bytes, Slide 2 / 2 overlay, hoisted state kept=$txtKept/$pptxKept) -> ${File(outDir, "07-preview-fullscreen-txt.png").absolutePath}",
+                )
+            } else {
+                fail(
+                    "preview.fullscreen.screen",
+                    "fullscreen preview render failed (txt=$txtSize, pptx=$pptxFsSize, txtKept=$txtKept, pptxKept=$pptxKept)",
+                )
+            }
+        }
+
         if (ctl.outboxPending == 0L && ctl.status.error == null) pass("ui.sync", "synced after UI drawing: pushed=${ctl.status.pushed} cursor=${ctl.status.cursor} pending=${ctl.outboxPending}")
         else fail("ui.sync", "sync failed: pending=${ctl.outboxPending} error=${ctl.status.error}")
     } catch (e: Throwable) {

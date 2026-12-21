@@ -19,7 +19,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -55,7 +57,12 @@ private val WordHeaderBg = Color(0xFFF1F5F9)
 private const val BASE_FONT_SP = 14.5f
 
 @Composable
-fun WordDocxView(doc: DocxDocument, modifier: Modifier = Modifier) {
+fun WordDocxView(
+    doc: DocxDocument,
+    modifier: Modifier = Modifier,
+    state: LazyListState = rememberLazyListState(),
+    topExtraPadding: Dp = 0.dp,
+) {
     if (doc.isEmpty) {
         Box(modifier.fillMaxSize().background(Color.White), contentAlignment = Alignment.Center) {
             Text(DocxPreview.EMPTY_MESSAGE, color = MutedText)
@@ -78,8 +85,14 @@ fun WordDocxView(doc: DocxDocument, modifier: Modifier = Modifier) {
             shadowElevation = 2.dp,
         ) {
             LazyColumn(
+                state = state,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = horizontalPad, vertical = 28.dp),
+                contentPadding = PaddingValues(
+                    start = horizontalPad,
+                    end = horizontalPad,
+                    top = 28.dp + topExtraPadding,
+                    bottom = 28.dp,
+                ),
             ) {
                 itemsIndexed(doc.blocks) { _, block ->
                     when (block) {

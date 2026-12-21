@@ -81,7 +81,10 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogWindow
+import androidx.compose.ui.window.Window
+import androidx.compose.ui.window.WindowPlacement
 import androidx.compose.ui.window.rememberDialogState
+import androidx.compose.ui.window.rememberWindowState
 import com.opennote.canvas.core.AnnotationKinds
 import com.opennote.canvas.core.LibraryAnnotation
 import com.opennote.canvas.core.LibraryFile
@@ -126,46 +129,147 @@ fun PdfAnnotationReaderDialog(
     onOpenAsNotebook: (() -> Unit)? = null,
     initialPage: Int? = null,
 ) {
+    val state = remember(file.id, initialPage) { PdfReaderController(controller, file, initialPage) }
+    DisposableEffect(state) {
+        onDispose { state.close() }
+    }
+    LaunchedEffect(state, state.reloadKey) {
+        state.load()
+    }
+    var isFullscreen by remember { mutableStateOf(false) }
+    val chrome = remember { ReaderChromeState() }
+    val dialogState = rememberDialogState(width = 1320.dp, height = 860.dp)
+    val fullscreenWindowRef = remember { arrayOfNulls<java.awt.Window>(1) }
+    val enterFullscreen: () -> Unit = { isFullscreen = true }
+    val exitFullscreen: () -> Unit = {
+        val window = fullscreenWindowRef[0]
+        fullscreenWindowRef[0] = null
+        clearFullscreenWindow(window)
+        isFullscreen = false
+    }
+
     DialogWindow(
         onCloseRequest = onDismiss,
         title = "Reader - ${file.name}",
-        state = rememberDialogState(width = 1320.dp, height = 860.dp),
+        state = dialogState,
+        visible = !isFullscreen,
+        onPreviewKeyEvent = { ev ->
+            if (ev.type == KeyEventType.KeyDown && ev.key == Key.F11) {
+                enterFullscreen()
+                true
+            } else {
+                false
+            }
+        },
     ) {
         OpenNoteTheme {
             Surface(Modifier.fillMaxSize(), color = Color.White) {
-                val state = remember(file.id, initialPage) { PdfReaderController(controller, file, initialPage) }
-                DisposableEffect(state) {
-                    onDispose { state.close() }
+                if (!isFullscreen) {
+                    PdfReaderContent(
+                        state = state,
+                        onDismiss = onDismiss,
+                        onOpenAsNotebook = onOpenAsNotebook,
+                        fullscreen = false,
+                        onToggleFullscreen = enterFullscreen,
+                        chrome = chrome,
+                    )
                 }
-                LaunchedEffect(state, state.reloadKey) {
-                    state.load()
+            }
+        }
+    }
+
+    if (isFullscreen) {
+        val fullscreenState = rememberWindowState(placement = WindowPlacement.Fullscreen)
+        Window(
+            onCloseRequest = onDismiss,
+            state = fullscreenState,
+            title = "Reader - ${file.name}",
+            undecorated = true,
+            resizable = false,
+            onPreviewKeyEvent = { ev ->
+                if (ev.type == KeyEventType.KeyDown && (ev.key == Key.Escape || ev.key == Key.F11)) {
+                    exitFullscreen()
+                    true
+                } else {
+                    false
                 }
-                PdfReaderContent(state, onDismiss, onOpenAsNotebook)
+            },
+        ) {
+            val frameWindow = window
+            DisposableEffect(frameWindow) {
+                fullscreenWindowRef[0] = frameWindow
+                onDispose {
+                    if (fullscreenWindowRef[0] === frameWindow) fullscreenWindowRef[0] = null
+                    clearFullscreenWindow(frameWindow)
+                }
+            }
+            OpenNoteTheme {
+                Surface(Modifier.fillMaxSize(), color = Color.White) {
+                    PdfReaderContent(
+                        state = state,
+                        onDismiss = onDismiss,
+                        onOpenAsNotebook = onOpenAsNotebook,
+                        fullscreen = true,
+                        onToggleFullscreen = exitFullscreen,
+                        chrome = chrome,
+                    )
+                }
             }
         }
     }
 }
 
+private class ReaderChromeState {
+    var panelOpen by mutableStateOf(true)
+    var panelTab by mutableStateOf(ReaderPanelTab.ANNOTATIONS)
+}
+
+private fun clearFullscreenWindow(window: java.awt.Window?) {
+    if (window == null) return
+    runCatching {
+        val device = window.graphicsConfiguration?.device
+        if (device?.fullScreenWindow === window) device.fullScreenWindow = null
+    }
+}
+
+@Composable
+internal fun PdfReaderFullscreenPreview(state: PdfReaderController) {
+    val chrome = remember { ReaderChromeState() }
+    PdfReaderContent(
+        state = state,
+        onDismiss = {},
+        onOpenAsNotebook = null,
+        fullscreen = true,
+        onToggleFullscreen = {},
+        chrome = chrome,
+    )
+}
+
 private data class NoteDraft(val pageIndex: Int, val x: Float, val y: Float)
 
 @Composable
-private fun PdfReaderContent(state: PdfReaderController, onDismiss: () -> Unit, onOpenAsNotebook: (() -> Unit)? = null) {
+private fun PdfReaderContent(
+    state: PdfReaderController,
+    onDismiss: () -> Unit,
+    onOpenAsNotebook: (() -> Unit)? = null,
+    fullscreen: Boolean = false,
+    onToggleFullscreen: () -> Unit = {},
+    chrome: ReaderChromeState,
+) {
     val file = state.file
-    var panelOpen by remember { mutableStateOf(true) }
-    var panelTab by remember { mutableStateOf(ReaderPanelTab.ANNOTATIONS) }
     var noteDraft by remember { mutableStateOf<NoteDraft?>(null) }
     val focusRequester = remember { FocusRequester() }
 
     fun togglePanel(tab: ReaderPanelTab) {
-        if (panelOpen && panelTab == tab) {
-            panelOpen = false
+        if (chrome.panelOpen && chrome.panelTab == tab) {
+            chrome.panelOpen = false
         } else {
-            panelOpen = true
-            panelTab = tab
+            chrome.panelOpen = true
+            chrome.panelTab = tab
         }
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(fullscreen) {
         runCatching { focusRequester.requestFocus() }
     }
 
@@ -193,17 +297,25 @@ private fun PdfReaderContent(state: PdfReaderController, onDismiss: () -> Unit, 
             .focusRequester(focusRequester)
             .focusable()
             .onPreviewKeyEvent { ev ->
-                if (ev.type == KeyEventType.KeyDown && ev.isCtrlPressed) {
+                if (ev.type == KeyEventType.KeyDown) {
                     when {
-                        ev.key == Key.Z && ev.isShiftPressed -> {
+                        ev.key == Key.Escape && fullscreen -> {
+                            onToggleFullscreen()
+                            true
+                        }
+                        ev.key == Key.F11 -> {
+                            onToggleFullscreen()
+                            true
+                        }
+                        ev.isCtrlPressed && ev.key == Key.Z && ev.isShiftPressed -> {
                             if (state.canRedo) state.redo()
                             true
                         }
-                        ev.key == Key.Z -> {
+                        ev.isCtrlPressed && ev.key == Key.Z -> {
                             if (state.canUndo) state.undo()
                             true
                         }
-                        ev.key == Key.Y -> {
+                        ev.isCtrlPressed && ev.key == Key.Y -> {
                             if (state.canRedo) state.redo()
                             true
                         }
@@ -215,7 +327,18 @@ private fun PdfReaderContent(state: PdfReaderController, onDismiss: () -> Unit, 
             },
         color = Color.White,
     ) {
-        Column(Modifier.fillMaxSize()) {
+        if (fullscreen) {
+            Box(Modifier.fillMaxSize().background(CanvasBg)) {
+                ReaderStageHost(
+                    state = state,
+                    onDismiss = onDismiss,
+                    onNoteClick = { x, y -> noteDraft = NoteDraft(state.pageIndex, x, y) },
+                    fullscreen = true,
+                )
+                ReaderFullscreenOverlay(state = state, onExitFullscreen = onToggleFullscreen)
+            }
+        } else {
+            Column(Modifier.fillMaxSize()) {
             // ---------------------------------------------------- title bar
             Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
@@ -259,6 +382,7 @@ private fun PdfReaderContent(state: PdfReaderController, onDismiss: () -> Unit, 
                         Text("Open as canvas note", maxLines = 1)
                     }
                 }
+                OutlinedButton(onClick = onToggleFullscreen) { Text("Fullscreen", maxLines = 1) }
                 Button(onClick = onDismiss) { Text("Close") }
             }
             HorizontalDivider(color = PanelBorder)
@@ -364,17 +488,17 @@ private fun PdfReaderContent(state: PdfReaderController, onDismiss: () -> Unit, 
                 )
                 ReaderChip(
                     label = "Annotations (${state.annotations.size})",
-                    selected = panelOpen && panelTab == ReaderPanelTab.ANNOTATIONS,
+                    selected = chrome.panelOpen && chrome.panelTab == ReaderPanelTab.ANNOTATIONS,
                     onClick = { togglePanel(ReaderPanelTab.ANNOTATIONS) },
                 )
                 ReaderChip(
                     label = "Pages",
-                    selected = panelOpen && panelTab == ReaderPanelTab.PAGES,
+                    selected = chrome.panelOpen && chrome.panelTab == ReaderPanelTab.PAGES,
                     onClick = { togglePanel(ReaderPanelTab.PAGES) },
                 )
                 ReaderChip(
                     label = "Outline",
-                    selected = panelOpen && panelTab == ReaderPanelTab.OUTLINE,
+                    selected = chrome.panelOpen && chrome.panelTab == ReaderPanelTab.OUTLINE,
                     onClick = { togglePanel(ReaderPanelTab.OUTLINE) },
                 )
                 ReaderChip(
@@ -443,50 +567,24 @@ private fun PdfReaderContent(state: PdfReaderController, onDismiss: () -> Unit, 
             // ---------------------------------------------------- body
             Row(Modifier.fillMaxSize()) {
                 Box(Modifier.weight(1f).fillMaxHeight().background(CanvasBg)) {
-                    when (state.loadState) {
-                        ReaderLoadState.LOADING -> Column(
-                            Modifier.fillMaxSize(),
-                            verticalArrangement = Arrangement.Center,
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            CircularProgressIndicator()
-                            Spacer(Modifier.height(12.dp))
-                            Text(
-                                state.loadProgress ?: "Loading PDF…",
-                                color = MutedText,
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                        }
-                        ReaderLoadState.ERROR -> Column(
-                            Modifier.fillMaxSize().padding(24.dp),
-                            verticalArrangement = Arrangement.Center,
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            Text("Could not open PDF", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = DangerRed)
-                            Spacer(Modifier.height(8.dp))
-                            Text(state.loadError ?: "", color = MutedText, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
-                            Spacer(Modifier.height(16.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Button(onClick = { state.reload() }) { Text("Retry") }
-                                OutlinedButton(onClick = onDismiss) { Text("Close") }
-                            }
-                        }
-                        ReaderLoadState.READY -> PdfPageStage(
-                            state = state,
-                            onNoteClick = { x, y -> noteDraft = NoteDraft(state.pageIndex, x, y) },
-                        )
-                    }
+                    ReaderStageHost(
+                        state = state,
+                        onDismiss = onDismiss,
+                        onNoteClick = { x, y -> noteDraft = NoteDraft(state.pageIndex, x, y) },
+                        fullscreen = false,
+                    )
                 }
-                if (panelOpen) {
+                if (chrome.panelOpen) {
                     Box(Modifier.width(1.dp).fillMaxHeight().background(PanelBorder))
                     ReaderSidePanel(
                         state = state,
-                        tab = panelTab,
-                        onSelectTab = { panelTab = it },
+                        tab = chrome.panelTab,
+                        onSelectTab = { chrome.panelTab = it },
                         modifier = Modifier.width(300.dp).fillMaxHeight(),
-                        onClose = { panelOpen = false },
+                        onClose = { chrome.panelOpen = false },
                     )
                 }
+            }
             }
         }
     }
@@ -499,6 +597,83 @@ private fun PdfReaderContent(state: PdfReaderController, onDismiss: () -> Unit, 
                 state.createNote(draft.pageIndex, draft.x, draft.y, text)
             },
         )
+    }
+}
+
+@Composable
+private fun ReaderStageHost(
+    state: PdfReaderController,
+    onDismiss: () -> Unit,
+    onNoteClick: (Float, Float) -> Unit,
+    fullscreen: Boolean,
+) {
+    when (state.loadState) {
+        ReaderLoadState.LOADING -> Column(
+            Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            CircularProgressIndicator()
+            Spacer(Modifier.height(12.dp))
+            Text(
+                state.loadProgress ?: "Loading PDF…",
+                color = MutedText,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+        ReaderLoadState.ERROR -> Column(
+            Modifier.fillMaxSize().padding(24.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text("Could not open PDF", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = DangerRed)
+            Spacer(Modifier.height(8.dp))
+            Text(state.loadError ?: "", color = MutedText, style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+            Spacer(Modifier.height(16.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(onClick = { state.reload() }) { Text("Retry") }
+                OutlinedButton(onClick = onDismiss) { Text("Close") }
+            }
+        }
+        ReaderLoadState.READY -> PdfPageStage(
+            state = state,
+            onNoteClick = onNoteClick,
+            fullscreen = fullscreen,
+        )
+    }
+}
+
+@Composable
+private fun ReaderFullscreenOverlay(
+    state: PdfReaderController,
+    onExitFullscreen: () -> Unit,
+) {
+    val ready = state.loadState == ReaderLoadState.READY
+    Box(
+        modifier = Modifier.fillMaxSize().padding(10.dp),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color.White.copy(alpha = 0.94f))
+                .border(1.dp, PanelBorder, RoundedCornerShape(12.dp))
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            ReaderChip("Exit fullscreen", onClick = onExitFullscreen)
+            ReaderToolDivider()
+            ReaderChip("‹ Prev", enabled = ready && state.pageIndex > 0) { state.previousPage() }
+            Text(
+                "Page ${if (state.pageCount > 0) state.pageIndex + 1 else 0} / ${state.pageCount}",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Medium,
+                color = InkSlate,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            )
+            ReaderChip("Next ›", enabled = ready && state.pageIndex < state.pageCount - 1) { state.nextPage() }
+        }
     }
 }
 
@@ -571,7 +746,11 @@ private fun ReaderBanner(
 // ------------------------------------------------------------------ stage
 
 @Composable
-private fun PdfPageStage(state: PdfReaderController, onNoteClick: (Float, Float) -> Unit) {
+private fun PdfPageStage(
+    state: PdfReaderController,
+    onNoteClick: (Float, Float) -> Unit,
+    fullscreen: Boolean = false,
+) {
     val density = LocalDensity.current
     val zoom = state.zoom
     val pan = state.pan
@@ -579,7 +758,7 @@ private fun PdfPageStage(state: PdfReaderController, onNoteClick: (Float, Float)
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .padding(16.dp)
+            .padding(if (fullscreen) 0.dp else 16.dp)
             .clipToBounds()
             .pointerInput(state) {
                 awaitPointerEventScope {

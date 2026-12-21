@@ -15,7 +15,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.ClickableText
@@ -282,6 +284,7 @@ fun CloudMarkdownView(
     markdown: String,
     modifier: Modifier = Modifier,
     truncated: Boolean = false,
+    state: LazyListState = rememberLazyListState(),
 ) {
     val linkColor = MaterialTheme.colorScheme.primary
     val blocks = remember(markdown, linkColor) { parseCloudMarkdown(markdown, linkColor) }
@@ -293,6 +296,7 @@ fun CloudMarkdownView(
     }
     LazyColumn(
         modifier = modifier,
+        state = state,
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {

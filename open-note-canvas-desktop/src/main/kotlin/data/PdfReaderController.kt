@@ -324,9 +324,16 @@ class PdfReaderController(
     fun updateViewport(width: Float, height: Float) {
         if (!width.isFinite() || !height.isFinite() || width <= 0f || height <= 0f) return
         if (viewportWidthPx == width && viewportHeightPx == height) return
-        viewportWidthPx = width
-        viewportHeightPx = height
-        pan = clampPanNow(pan)
+        val next = resizeReaderViewport(
+            ReaderViewportState(viewportWidthPx, viewportHeightPx, zoom, pan),
+            width,
+            height,
+            pageGeometry.widthPt,
+            pageGeometry.heightPt,
+        )
+        viewportWidthPx = next.viewportWidth
+        viewportHeightPx = next.viewportHeight
+        pan = next.pan
     }
 
     private fun clampPanNow(value: PanOffset): PanOffset =

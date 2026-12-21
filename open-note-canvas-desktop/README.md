@@ -204,7 +204,9 @@ cd F:\open-note-workspace\projects\open-note-canvas-desktop
 验证 Pen 工具产生笔迹对象，再用 Select 工具拖拽预置的表格，确认 rect 平移且 payload 保留；
 预置对象包含带勾选项的 checklist、三角形、箭头与粗体/高亮文本，`editor.content.render` 校验这些内容进入最终画面；
 最终 `03-editor.png` 重新渲染为拖拽后的画面（含表格、列表、checklist、新图形、样式文本与 Inspector）。
-输出 `PASS ui.*`（当前 10 项）并以 0 退出；同样使用临时 home 和 5056 私有服务器，结束后停服清理。
+阶段 6/6.1 追加 `06-reader-fullscreen.png`（PDF Reader 全屏）与 `07-preview-fullscreen-txt.png` /
+`08-preview-fullscreen-pptx.png`（TXT/PPTX 全屏预览，校验 CloudPreviewState 提升状态保持）。
+输出 `PASS ui.*`（当前 12 项）并以 0 退出；同样使用临时 home 和 5056 私有服务器，结束后停服清理。
 
 ## 打包
 
@@ -467,6 +469,48 @@ macOS 上可用 `./gradlew packageDmg`（`nativeDistributions` 已配置 `Exe`�
     已删除/缺失页面自动过滤（仍保留在本地历史中）；空状态提示新建/打开笔记。页面重命名后显示最新标题。
   - 原有 Notes 三栏、Cloud Library 全部功能、统一搜索（Search all）、Reader/导出/标注/PDF 转笔记/PPTX/Word 预览入口保持可用。
 
+### 3i. PDF Reader 全屏模式（阶段 6，Desktop）
+- **入口与退出**：Reader 顶栏新增 **Fullscreen** 按钮进入全屏；全屏使用独立的 undecorated Compose `Window`
+  （`WindowPlacement.Fullscreen` 占满整个屏幕）并隐藏原 `DialogWindow`（保留原窗口尺寸/位置不动）；全屏顶部悬浮层提供
+  **Exit fullscreen** 按钮，`Esc` 或 `F11` 也可退出全屏（不关闭 Reader）；普通模式下 `F11` 同样可进入全屏；全屏窗口
+  关闭请求仍走 Reader 关闭逻辑。`isFullscreen` 仅会话内 UI 状态，不持久化。
+- **全屏 UI**：全屏时隐藏 Reader 顶栏/工具行/调色板/横幅/Annotations|Pages|Outline 面板及下载导出等 Chrome，
+  仅保留顶部居中的紧凑悬浮控件：**Exit fullscreen**、**‹ Prev**、`Page n / N`、**Next ›**（只有按钮区域接收点击，
+  不拦截页面拖动/滚轮/标注手势）；页面舞台去掉 16dp 外边距铺满屏幕；加载/错误状态仍显示原加载/错误视图与 Retry/Close。
+  全屏下不提供工具行（需要标注时退出全屏继续，工具/颜色/面板状态不变）。
+- **状态保持**：`PdfReaderController` 提升到窗口切换之外（只创建并 `load()` 一次，切换全屏不重复下载/解析 PDF），
+  面板状态提升到 `ReaderChromeState`（进入全屏不改动，退出恢复进入前的 `panelOpen/panelTab`）。进入/退出全屏时舞台
+  尺寸变化通过 `onSizeChanged → PdfReaderController.updateViewport` 调用纯函数
+  `resizeReaderViewport`（`data/PdfViewport.kt`：保持 zoom，按新视口重新 `clampPan`）更新视口，页面由现有
+  `PageViewport` 以全屏尺寸重新 fit/居中；`pageIndex/zoom/pan/tool/color/annotations/Undo-Redo 历史/大纲/缩略图缓存/
+  进度` 均保持不变，标注/框选/墨迹/便签/Eraser 归一化坐标映射不漂移；缩放重渲染仍由 `readerRenderSpec` 限制在
+  长边 3200px / 8MP 上限内；全屏悬浮层的 Prev/Next 复用 `previousPage/nextPage` 并继续更新阅读进度。
+- **测试**：`--selftest` 新增纯函数 `reader.fullscreen.viewport.pure`（进入/退出全屏视口 remap/clamp/坐标往返/
+  渲染上限）与真实服务器控制器集成 `reader.fullscreen.controller.state`（全屏视口保持 page/zoom/tool/color/annotations/
+  Undo-Redo/bitmap/thumbnail/outline 且不重载，pan clamp 与退出恢复、坐标映射、全屏翻页）；`--smoke-ui` 新增
+  `reader.fullscreen.screen`（离屏渲染 `build/ui-smoke/06-reader-fullscreen.png`，1600×900）且原 10 项保持通过。
+
+### 3j. 所有非 PDF 预览全屏（阶段 6.1，Desktop：TXT / Markdown / Word / PPTX）
+- **入口与退出**：非 PDF 预览（TXT / Markdown / Word `.docx` / PPTX）顶栏新增 **Fullscreen** 按钮（PDF 仍由
+  `PdfAnnotationReaderDialog` 处理，全屏行为不变）；全屏使用独立的 undecorated Compose `Window`
+  （`WindowPlacement.Fullscreen` 占满屏幕）并隐藏原 `DialogWindow`（原 1040×820 窗口的 `rememberDialogState`
+  提升到切换之外，保留尺寸/位置）；顶部居中轻量悬浮条 **Exit fullscreen** 始终可见，`Esc` / `F11` 也可退出全屏
+  （不关闭预览，普通模式 `F11` 可进入全屏），全屏窗口关闭请求沿用关闭预览逻辑并清理
+  `GraphicsDevice.fullScreenWindow` 引用。`isFullscreen` 为会话内 UI 状态，不持久化。
+- **全屏 UI**：隐藏常规顶栏/下载/关闭等控件；TXT/Markdown/Word 仅保留 **Exit fullscreen** 悬浮按钮，PPTX 额外保留
+  `‹ Prev` / `Slide n / N` / `Next ›`（复用 `state.slideIndex`，loading/空演示禁用并显示 Loading slides…/No slides）；
+  悬浮条只有按钮区域消费点击，其余区域透传给内容。内容区铺满屏幕：TXT/Markdown 保留滚动与文本选择（顶部预留
+  悬浮条内边距）、Word `WordDocxView` 填满并滚动、PPTX `PptxView(doc, slideIndex)` fit 宽高比铺满（8dp 边距）；
+  加载中/错误/Retry/Close 在全屏下同样可见可操作。
+- **状态保持**：新增 `CloudPreviewState`（`ui/CloudLibraryPreview.kt`）把 `textContent/markdownContent/docxDoc/pptxDoc/
+  loading/error/loadProgress/slideIndex/reloadKey/downloading/downloadStatus` 与滚动状态（`textScroll/mdScroll/
+  textListState/wordListState`）提升到窗口切换与 `LaunchedEffect(state.reloadKey)` 之外，只创建并 `load()` 一次；
+  进入/退出全屏不重复下载、不重新解析文档、不丢当前幻灯片/滚动位置/已解析对象；关闭预览时 `state.close()` 取消协程并
+  清理临时文件/文档。`WordDocxView` 增加可选 `state/topExtraPadding`，`PptxView` 增加可选 `edgePadding`（默认值保持原行为）。
+- **测试**：`--selftest` 新增纯函数 `preview.fullscreen.chrome.pure`（TXT/MD/Word 仅 Exit；PPTX Prev/页码/Next 边界、
+  loading/空/越界 clamp，当前共 199 项全过）；`--smoke-ui` 新增 `preview.fullscreen.screen`（离屏渲染
+  `07-preview-fullscreen-txt.png`、`08-preview-fullscreen-pptx.png`，校验提升状态保持，当前共 12 项全过）。
+
 ### 4. Editor UI（Compose Canvas / Skiko）
 - 无限画布：滚轮缩放（以光标为锚点，10%–1200%）；右键/中键拖动或 Hand 工具平移；左下角快捷键提示；右下角缩放控件
 - 工具：**Hand / Pen / Text / Sticky / Shape(Rect|Ellipse|Line|Arrow|Triangle|Diamond|Star) / Table / List / Todo / Select / Erase**
@@ -574,7 +618,7 @@ src/main/kotlin/
     TextDecode.kt              文本解码（UTF-8→GB18030→容错）
     PdfPreview.kt              PDFBox 按页渲染 PdfDocument（像素限制、临时文件清理、renderThumbnail 缩略图）
     PdfAnnotations.kt          PDF 标注纯函数：归一化/文本选择/ink 处理/anchor JSON/调色板与常量/id 生成/橡皮擦命中测试/Undo-Redo 历史栈
-    PdfViewport.kt             Reader 视口/缩放/平移纯函数：PageViewport、viewportToNorm/normToViewport、clampPan、zoom 限制与步进、readerRenderSpec
+    PdfViewport.kt             Reader 视口/缩放/平移纯函数：PageViewport、viewportToNorm/normToViewport、clampPan、zoom 限制与步进、readerRenderSpec、全屏视口重映射 resizeReaderViewport/ReaderViewportState
     PdfOutline.kt              PDF 内置大纲解析（PDFBox 3、页索引/嵌套/无效目标跳过/深度数量上限/环保护）、flattenPdfOutline
     PdfTextLayer.kt            PDFBox 3 文本层提取（crop box + rotation 归一化、按页缓存、与渲染页对齐）
     PdfExport.kt               导出带标注 PDF（PDFBox 3 追加 highlight/underline/strikeout/ink/note/大纲、crop+旋转坐标换算、原子写入）
@@ -593,8 +637,8 @@ src/main/kotlin/
     UnifiedSearchDialog.kt     统一搜索独立对话框（Notes / Cloud Library 两区块、防抖/回车、点击打开笔记或图书馆文件夹/文件）
     CloudLibraryScreen.kt      Cloud Library 首页（Notes 顶栏切换嵌入、Search all、PDF Open as canvas note 按钮/菜单/导入进度）
     CloudLibraryDialogs.kt     图书馆输入/确认/移动对话框、校验、文件选择器（多选/另存确认覆盖）
-    CloudLibraryPreview.kt     PDF/TXT/MD/Word/PPTX 独立基础预览弹窗 + 下载入口（PPTX：50MB 上限/后台下载进度/IO 解析/翻页/错误重试）
-    PdfAnnotationReader.kt     PDF 标注 Reader（顶栏 Undo/Redo/下载/Export PDF、工具含 Eraser/Pan、−/%/+/Fit 缩放、调色板/书签、缩放平移舞台与手势、便签新建/编辑弹窗、Annotations|Pages|Outline 面板）
+    CloudLibraryPreview.kt     PDF/TXT/MD/Word/PPTX 独立基础预览弹窗 + 下载入口（PPTX：50MB 上限/后台下载进度/IO 解析/翻页/错误重试；CloudPreviewState 提升内容/滚动/slideIndex + 全屏独立 Window/Exit 悬浮条/Esc/F11）
+    PdfAnnotationReader.kt     PDF 标注 Reader（顶栏 Fullscreen/Undo/Redo/下载/Export PDF、工具含 Eraser/Pan、−/%/+/Fit 缩放、调色板/书签、缩放平移舞台与手势、便签新建/编辑弹窗、Annotations|Pages|Outline 面板；全屏独立 Window + Exit fullscreen/Prev/Page/Next 最小悬浮层，Esc/F11 退出）
     Markdown.kt                只读安全 Markdown 渲染
     WordDocxView.kt            Word 预览视图（标题/段落/表格/图片）
     PptxView.kt                PPTX 幻灯片舞台渲染视图（fit 宽高比/背景色/按 anchor 叠层绘制文本/图片/表格/简单形状/裁剪/中文回退）
@@ -632,4 +676,11 @@ src/main/kotlin/
   从 Home 打开 PDF 使用历史快照（旧 sha），若服务端内容已被替换，Reader 下载后由 `annotations` 返回的新 sha 触发 `contentChanged`
   提示并重置进度到第 0 页/新 sha（短暂先按旧页启动）；若点击时服务端已不可达，则沿用 Reader 既有错误提示，无法校验 sha。
   文件在 Cloud Library 当前文件夹打开时若列表接口未返回 `folderPath`，用面包屑补全用于 Home 显示。
+- 阶段 6.1 非 PDF 预览全屏（Desktop）：TXT/Markdown/Word/PPTX 全屏同样使用独立 undecorated `Window`，原预览弹窗隐藏保留
+  尺寸/位置，退出回到原窗口；`CloudPreviewState` 提升已解析内容/加载错误/幻灯片页码/滚动状态，切换全屏不重新下载或解析；
+  全屏下 PPTX 悬浮条保留 Prev/页码/Next，TXT/MD/Word 仅 Exit；真实 OS 全屏窗口（覆盖任务栏）需在有桌面环境的机器上目视验证。
+- 阶段 6 PDF Reader 全屏（Desktop）：全屏使用独立 undecorated `Window`（`WindowPlacement.Fullscreen`）承载，原
+  `DialogWindow` 隐藏保留原尺寸/位置，退出回到原窗口并恢复面板状态；全屏隐藏工具行（需要标注请退出全屏）；
+  全屏视口变化保持 zoom 并按新视口 clamp pan，不重载 PDF/标注。`--selftest` 覆盖视口/状态保持纯函数与控制器集成，
+  `--smoke-ui` 覆盖全屏离屏渲染；真实 OS 全屏窗口（覆盖任务栏）需在有桌面环境的机器上目视验证。
 - 本机无交互桌面截图能力：UI 通过 `gradlew run` 启动日志（`Open Note Canvas desktop started`）与 `--selftest` 覆盖验证。

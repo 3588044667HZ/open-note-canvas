@@ -378,3 +378,53 @@ Cloud Library 的 `.pptx` 现在可点击名称 / **Preview** 进入离线 PPTX 
 - APK `app/build/outputs/apk/debug/app-debug.apk`：31,399,849 字节（29.95 MiB），2026-12-21 13:43:04（阶段 4 为 31,370,048 字节，增量约 29.8 KB）。
 - 单测 96 项全部通过（0 failed / 0 skipped）：原 78 项（`PdfAnnotationsTest` 9 + `PdfAnnotationUxTest` 9 + `PdfExportJvmTest` 3 + `PdfExportTest` 5 + `PdfNavigationTest` 12 + `PdfNotebookImportTest` 12 + `UnifiedNoteSearchTest` 20 + `CloudPptxPreviewTest` 8）+ 新增 `RecentStoreTest` 18。
 - 未做模拟器/真机交互验证（模拟器仍不稳定）：Home 布局、覆盖层返回路径、SharedPreferences 实际持久化与 Reader 翻页写回由编译、纯逻辑单测与代码路径覆盖。
+
+## PDF Reader 全屏模式（阶段 6，2026-12-21 增量）
+
+按 `docs/features/library/PDF_FULLSCREEN_CONTRACT.md` §1/§3/§4 实现 Android 端 PDF Annotation Reader 全屏；仅改 `open-note-canvas-android`，未改服务端/core/Desktop/旧客户端，未 git commit，保留既有 Notes / Cloud Library / Reader / 导出 / Undo / 导航 / 首页 / 历史功能。
+
+**新增/修改文件**
+
+- `library/PdfFullscreen.kt`（新增，纯函数/模型）：`PdfFullscreen`（`topBarVisible` / `hintVisible` / `panelVisible` / `floatingControlsVisible` / `systemBarsHidden` / `gestureTool` / `allowsAnnotationGestures` / `viewportSize` / `reflowViewport`）与 `PdfViewportState(widthPx, heightPx, zoom, panX, panY)`；`reflowViewport` 镜像 `PdfReaderState.setViewport`（更新视口尺寸、按 `PdfViewport.clampPan` 重新 clamp pan、zoom 不变）。
+- `ui/PdfAnnotationReader.kt`（修改）：
+  - 顶栏第一行新增紧凑 **Fullscreen** 按钮（文件名与 Export PDF 之间，`11.sp`）；新增会话内 `fullscreen` 状态（`rememberSaveable(file.id)`，默认 false，不持久化，关闭 Reader 即丢弃）。
+  - 全屏时隐藏 Reader 顶栏（标题/Export PDF/Open as note/Download/翻页缩放/Bookmark/Panels/Undo/Redo/工具行/调色板）、导出/错误/冲突/文本层提示横幅与进度条、底部工具提示、底部 `Annotations | Pages | Outline` 面板（面板 open/tab 状态保留不重置）；页面区移除 `statusBarsPadding`/`navigationBarsPadding` 并铺满整个屏幕，背景改为深色 `#121518`；非全屏保持原 `#ECEFF1` 背景、全部 Chrome 与原布局。
+  - 全屏仅保留两个紧凑深色悬浮条（圆角半透明 Surface，仅条内按钮消费触摸，条外触摸透传给页面）：左上 **Exit fullscreen**；底部居中 **Prev / `n / N` / Next**（页面就绪且可翻页时启用）。未实现可选 "Show tools" 开关。
+  - 全屏手势只读：`PdfFullscreen.gestureTool(tool, true) == PAN` 且 `allowsAnnotationGestures(true) == false`，页面拖拽仅平移已缩放页面（`reader.panBy`），不会因隐藏工具而误触创建框选/墨迹/便签/Eraser 标注；退出全屏恢复进入前的工具/颜色/面板/布局。
+  - 系统栏沉浸式：Dialog 改为 `DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)` 使 Reader Dialog 窗口 edge-to-edge；`DisposableEffect(fullscreen, dialogView, dialogActivity)` 通过 `DialogWindowProvider` 取 Compose Dialog 自身 window 并同时收集 Activity window（`WindowCompat.getInsetsController(window, window.decorView)`，`ViewCompat.getWindowInsetsController(view)` 兜底）：fullscreen 时 `systemBarsBehavior = BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE` + `hide(WindowInsetsCompat.Type.systemBars())`；`fullscreen=false`、effect `onDispose`（切换/关闭 Reader/组合销毁）以及 Reader `DisposableEffect(reader)` 的 `onDispose` 均 `show(systemBars())` 恢复（Dialog 与 Activity 双窗口）。
+  - 返回键：Dialog 内容内 `BackHandler(enabled = fullscreen) { fullscreen = false }`，全屏时系统返回仅退出全屏；非全屏沿用 Dialog `onDismissRequest -> onClose`。
+  - 视口/状态保持：`PdfPageArea` 新增 `fullscreen` 参数，`BoxWithConstraints` 可用尺寸变化继续 `LaunchedEffect(availWpx, availHpx, reader, ui.pageIndex) { reader.setViewport(w, h) }`，进出全屏自动按新尺寸重渲染（fit 或 `renderPageForZoom`，`setViewport` 内重新 clamp pan）；`reader` 仍按 `(file.id, initialPage)` remember，不重建、不重复下载 PDF；pageIndex/zoom/pan/工具/颜色/annotations/Undo/Redo/缩略图/大纲/阅读进度不变；页面绘制与 `viewportToNorm` 仍基于 `displayRect` 显示页矩形，标注归一化坐标不漂移。
+- `app/src/test/.../PdfFullscreenTest.kt`（新增 9 项）：Chrome 显隐策略与面板 open 状态保留；全屏手势仅 Pan 且禁止标注手势（遍历全部工具）；进入全屏 zoom 保持 + pan 按新视口 clamp；zoom=1 重置 pan；`viewportSize` 最小 1x1；全屏重排后归一化坐标 `normToViewport ↔ viewportToNorm` 往返不漂移；退出全屏恢复原视口与 Chrome 状态；退出全屏缩小视口时按轴 clamp + zoom 保持；多 zoom 下 `reflowViewport` 与 `PdfViewport.clampPan` 一致。
+
+**验证（2026-12-21）**
+
+- `JAVA_HOME=E:/jdk17/jdk-17; ANDROID_HOME=C:/Users/Administrator.CHINAMI-3NE749V/AppData/Local/Android/Sdk; .\gradlew.bat :app:assembleDebug :app:testDebugUnitTest --no-daemon` → `BUILD SUCCESSFUL`（39s）。
+- APK `app/build/outputs/apk/debug/app-debug.apk`：31,413,009 字节（29.96 MiB），2026-12-21 14:14:34（阶段 5 为 31,399,849 字节，增量 +13,160 字节）。
+- 单测 105 项全部通过（0 failed / 0 skipped）：原 96 项（`PdfAnnotationsTest` 9 + `PdfAnnotationUxTest` 9 + `PdfExportJvmTest` 3 + `PdfExportTest` 5 + `PdfNavigationTest` 12 + `PdfNotebookImportTest` 12 + `UnifiedNoteSearchTest` 20 + `CloudPptxPreviewTest` 8 + `RecentStoreTest` 18）全过 + 新增 `PdfFullscreenTest` 9。
+- 未做模拟器/真机交互验证（模拟器仍不稳定）：系统栏沉浸式/恢复、Dialog 窗口与 Activity 窗口行为、悬浮控件点击与手势透传、全屏页面重渲染仅由编译、纯逻辑单测与代码路径覆盖；若个别 ROM/机型限制 Dialog 窗口隐藏系统栏，Chrome 全屏、悬浮退出/翻页与返回键退出仍生效，系统栏恢复由 Dialog window + Activity window 双重 `show(systemBars())` 兜底。
+- 说明/偏差：未实现可选 "Show tools" 开关（全屏隐藏工具时禁止标注手势，需退出全屏继续标注）；`fullscreen` 使用 `rememberSaveable` 仅保存在会话内，关闭 Reader 后不保留。
+
+## 所有非 PDF 预览全屏（阶段 6.1，2026-12-21 增量，仅 Android）
+
+按 `docs/features/library/ALL_PREVIEW_FULLSCREEN_CONTRACT.md` §1/§3/§5 为 Cloud Library 的 TXT / Markdown / Word `.docx` / PPTX 预览补齐全屏；PDF Reader 全屏保持现状。仅改 `open-note-canvas-android`，未改服务端/core/Desktop/旧客户端，未 git commit，保留既有未提交修改。
+
+**新增/修改文件**
+
+- `library/PreviewFullscreen.kt`（新增，纯函数/状态规则）：`PreviewFullscreen`（`topBarVisible` / `fullscreenToggleVisible` / `floatingControlsVisible` / `exitControlVisible` / `systemBarsHidden` / `contentHasSystemBarPadding` / `backAction`（`EXIT_FULLSCREEN` / `CLOSE_PREVIEW`）/ `backHandlerEnabled`），全屏为会话内 UI 状态。
+- `ui/PreviewSystemBars.kt`（新增，通用 helper，从 `PdfAnnotationReader.kt` 原样抽取）：`findActivity`、`findDialogWindow`（`DialogWindowProvider`）、`collectSystemBarControllers`（Dialog window 优先 + Activity window，`ViewCompat.getWindowInsetsController` 兜底）、`applySystemBars`（全屏 `BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE` + `hide(systemBars())`，否则 `show`）、`restoreSystemBars`、`restoreActivitySystemBars`。`ui/PdfAnnotationReader.kt` 仅改为调用这些共享函数，PDF Reader 全屏行为与界面不变。
+- `ui/CloudLibraryPreview.kt`（修改）：
+  - 非 PDF 分支拆出 `CloudDocumentPreviewDialog`，新增 `fullscreen` 状态（`rememberSaveable(file.id)`，默认 false）；Dialog 改为 `DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)`（与 PDF Reader 一致）。
+  - 常规顶栏新增紧凑 **Fullscreen** 按钮（Close / 文件名 / Fullscreen / Download）；全屏时隐藏常规顶栏、去掉 `statusBarsPadding()/navigationBarsPadding()`（内容 edge-to-edge 铺满），TXT/MD 保持浅色阅读背景，Word/PPTX 外框切换深色 `#121518`。
+  - 全屏仅保留最小悬浮控件：左上角深色半透明圆角 **Exit fullscreen** 胶囊（始终可见可点，加载/错误/不支持态同样显示）；外层 `Box` 仅布局不消费触摸，只有按钮消费点击，其余区域透传给内容滚动/缩放/选择/重试。
+  - 返回键：Dialog 内 `BackHandler(enabled = PreviewFullscreen.backHandlerEnabled(fullscreen)) { fullscreen = false }`，全屏时返回仅退出全屏；非全屏沿用 `onDismissRequest -> onClose`。关闭路径 `closePreview` 先 `restoreActivitySystemBars(activity)` 再 `onClose()`；`DisposableEffect(activity)` 在覆层销毁时兜底恢复 Activity 系统栏；`DisposableEffect(fullscreen, dialogView, dialogActivity)` 在 `fullscreen=false`、切换与 `onDispose` 时 `show(systemBars())`。
+  - 状态保持：`CloudPreviewTopBarSlot` 与 `CloudPreviewBody` 在 Column 中固定槽位调用，全屏只改外层 chrome/尺寸/背景/padding（`CloudPreviewBody` 调用位置与 `modifier` 不变），TXT/MD 的 `loadState`/`retry` 与 `LazyListState`（提升到 `TextDocumentPreview`）保留，滚动位置不丢；Word `CloudWordPreviewContent` 与 PPTX `CloudPptxPreviewContent` 的 `docxFile/pptxFile`、临时文件、WebView、`phase`、错误/重试状态保持同一实例，不重复发 `/open` 或下载。`assets/word-preview/app.js` 与 `assets/office/pptx_host.js` 已自带 `resize` 防抖 `fitToWidth`，全屏尺寸变化后自动重算 fit，无需改 JS。
+- `ui/CloudLibraryMarkdown.kt`（修改）：`CloudMarkdownView` 新增可选 `state: LazyListState = rememberLazyListState()` 并传给 `LazyColumn`，供 `TextDocumentPreview` 在全屏切换时保持 Markdown 滚动位置。
+- `app/src/test/.../PreviewFullscreenTest.kt`（新增 4 项）：顶栏/Fullscreen 按钮/悬浮 Exit 显隐、系统栏隐藏与内容 padding 策略、返回键全屏仅退全屏否则关预览、退出全屏恢复常规 Chrome。
+
+**验证（2026-12-21）**
+
+- `JAVA_HOME=E:/jdk17/jdk-17; ANDROID_HOME=C:/Users/Administrator.CHINAMI-3NE749V/AppData/Local/Android/Sdk; .\gradlew.bat :app:assembleDebug :app:testDebugUnitTest --no-daemon` → `BUILD SUCCESSFUL`（48s）。
+- APK `app/build/outputs/apk/debug/app-debug.apk`：31,422,026 字节（29.97 MiB），2026-12-21 14:22:34（阶段 6 为 31,413,009 字节，增量 +9,017 字节）。
+- 单测 109 项全部通过（0 failed / 0 skipped）：原 105 项（`PdfAnnotationsTest` 9 + `PdfAnnotationUxTest` 9 + `PdfExportJvmTest` 3 + `PdfExportTest` 5 + `PdfFullscreenTest` 9 + `PdfNavigationTest` 12 + `PdfNotebookImportTest` 12 + `UnifiedNoteSearchTest` 20 + `CloudPptxPreviewTest` 8 + `RecentStoreTest` 18）全过 + 新增 `PreviewFullscreenTest` 4。
+- 未做模拟器/真机交互验证（模拟器仍不稳定）：系统栏隐藏/恢复、Dialog 与 Activity 双窗口、悬浮 Exit 点击与内容手势透传、WebView 不重建不重载仅由编译、纯逻辑单测与代码路径覆盖；退出/关闭/onDispose 均调用 `show(systemBars())` 恢复。
+- 说明/偏差：非 PDF 预览的 PPTX 渲染为全部幻灯片纵向滚动（无单页翻页），故全屏仅保留 Exit fullscreen（无 Prev/页码/Next）；TXT/MD 全屏保留浅色阅读背景以保证文字可读性，悬浮控件与 Word/PPTX 外框使用深色协调；若个别 ROM 限制 Dialog 窗口隐藏系统栏，顶栏隐藏、悬浮退出与返回键退出仍生效，系统栏恢复由 Dialog window + Activity window 双重兜底。

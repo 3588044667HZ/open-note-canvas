@@ -1,5 +1,12 @@
 package com.opennote.canvas.ui
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.view.View
+import android.view.ViewParent
+import android.view.Window
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -34,6 +41,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
@@ -48,6 +56,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -65,13 +74,19 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.window.DialogProperties
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.opennote.canvas.core.AnnotationKinds
 import com.opennote.canvas.core.LibraryAnnotation
 import com.opennote.canvas.core.LibraryFile
@@ -83,6 +98,7 @@ import com.opennote.canvas.library.PdfAnnotationDefaults
 import com.opennote.canvas.library.PdfAnnotationGeometry
 import com.opennote.canvas.library.PdfAnnotationInfo
 import com.opennote.canvas.library.PdfAnnotationPalette
+import com.opennote.canvas.library.PdfFullscreen
 import com.opennote.canvas.library.PdfOutline
 import com.opennote.canvas.library.PdfOutlineRow
 import com.opennote.canvas.library.PdfPanelTab
@@ -112,6 +128,7 @@ fun PdfAnnotationReaderOverlay(
     initialPage: Int = 0,
 ) {
     val context = LocalContext.current
+    val activity = remember(context) { context.findActivity() }
     val reader = remember(file.id, initialPage) {
         PdfReaderState(
             context = context.applicationContext,
@@ -131,18 +148,35 @@ fun PdfAnnotationReaderOverlay(
         )
     }
     DisposableEffect(reader) {
-        onDispose { reader.close() }
+        onDispose {
+            reader.close()
+            restoreActivitySystemBars(activity)
+        }
     }
 
     val ui = reader.ui
+    var fullscreen by rememberSaveable(file.id) { mutableStateOf(false) }
     var notePoint by remember(file.id) { mutableStateOf<NormPoint?>(null) }
     var editingNote by remember(file.id) { mutableStateOf<LibraryAnnotation?>(null) }
     var confirmClear by remember { mutableStateOf(false) }
 
     Dialog(
         onDismissRequest = onClose,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false,
+        ),
     ) {
+        val dialogView = LocalView.current
+        val dialogActivity = remember(dialogView, activity) {
+            dialogView.context.findActivity() ?: activity
+        }
+        BackHandler(enabled = fullscreen) { fullscreen = false }
+        DisposableEffect(fullscreen, dialogView, dialogActivity) {
+            val controllers = collectSystemBarControllers(dialogView, dialogActivity)
+            applySystemBars(controllers, fullscreen)
+            onDispose { restoreSystemBars(controllers) }
+        }
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.background,
@@ -151,41 +185,49 @@ fun PdfAnnotationReaderOverlay(
                 Column(
                     Modifier
                         .fillMaxSize()
-                        .statusBarsPadding()
-                        .navigationBarsPadding(),
+                        .then(
+                            if (PdfFullscreen.topBarVisible(fullscreen)) {
+                                Modifier.statusBarsPadding().navigationBarsPadding()
+                            } else {
+                                Modifier
+                            },
+                        ),
                 ) {
-                    ReaderTopBar(
-                        reader = reader,
-                        ui = ui,
-                        onClose = onClose,
-                        onDownload = { state.download(file) },
-                        onOpenAsCanvasNote = onOpenAsCanvasNote?.let { callback -> { callback(file) } },
-                        pdfImporting = pdfImporting,
-                    )
-                    if (ui.exporting) {
-                        LinearProgressIndicator(Modifier.fillMaxWidth())
-                    }
-                    ui.exportNotice?.let { msg ->
-                        NoticeBanner(text = msg)
-                    }
-                    ui.exportError?.let { err ->
-                        NoticeBanner(text = err, isError = true)
-                    }
-                    if (ui.annotationsLoading) {
-                        LinearProgressIndicator(Modifier.fillMaxWidth())
-                    }
-                    if (ui.shaMismatch) {
-                        NoticeBanner(text = PdfReaderState.MISMATCH_MESSAGE, isError = true)
-                    }
-                    if (ui.textLayerStatus == TextLayerStatus.UNAVAILABLE) {
-                        NoticeBanner(text = "Text selection unavailable for this PDF. Pen, Note and Bookmark still work.")
-                    }
-                    ui.annotationsError?.let { err ->
-                        NoticeBanner(
-                            text = "Annotations failed to load: $err",
-                            isError = true,
-                            onRetry = { reader.refreshAnnotations() },
+                    if (PdfFullscreen.topBarVisible(fullscreen)) {
+                        ReaderTopBar(
+                            reader = reader,
+                            ui = ui,
+                            onClose = onClose,
+                            onDownload = { state.download(file) },
+                            onOpenAsCanvasNote = onOpenAsCanvasNote?.let { callback -> { callback(file) } },
+                            pdfImporting = pdfImporting,
+                            onFullscreen = { fullscreen = true },
                         )
+                        if (ui.exporting) {
+                            LinearProgressIndicator(Modifier.fillMaxWidth())
+                        }
+                        ui.exportNotice?.let { msg ->
+                            NoticeBanner(text = msg)
+                        }
+                        ui.exportError?.let { err ->
+                            NoticeBanner(text = err, isError = true)
+                        }
+                        if (ui.annotationsLoading) {
+                            LinearProgressIndicator(Modifier.fillMaxWidth())
+                        }
+                        if (ui.shaMismatch) {
+                            NoticeBanner(text = PdfReaderState.MISMATCH_MESSAGE, isError = true)
+                        }
+                        if (ui.textLayerStatus == TextLayerStatus.UNAVAILABLE) {
+                            NoticeBanner(text = "Text selection unavailable for this PDF. Pen, Note and Bookmark still work.")
+                        }
+                        ui.annotationsError?.let { err ->
+                            NoticeBanner(
+                                text = "Annotations failed to load: $err",
+                                isError = true,
+                                onRetry = { reader.refreshAnnotations() },
+                            )
+                        }
                     }
                     when {
                         ui.loading -> CloudLoadingBox(
@@ -199,22 +241,25 @@ fun PdfAnnotationReaderOverlay(
                         else -> PdfPageArea(
                             reader = reader,
                             modifier = Modifier.weight(1f).fillMaxWidth(),
+                            fullscreen = fullscreen,
                             onTapForNote = { notePoint = it },
                         )
                     }
-                    Text(
-                        text = toolHint(ui),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 3.dp),
-                    )
+                    if (PdfFullscreen.hintVisible(fullscreen)) {
+                        Text(
+                            text = toolHint(ui),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 3.dp),
+                        )
+                    }
                 }
 
-                if (ui.panelOpen) {
+                if (PdfFullscreen.panelVisible(fullscreen, ui.panelOpen)) {
                     Box(
                         Modifier
                             .matchParentSize()
@@ -228,6 +273,14 @@ fun PdfAnnotationReaderOverlay(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .navigationBarsPadding(),
+                    )
+                }
+
+                if (PdfFullscreen.floatingControlsVisible(fullscreen)) {
+                    ReaderFullscreenControls(
+                        reader = reader,
+                        ui = ui,
+                        onExitFullscreen = { fullscreen = false },
                     )
                 }
             }
@@ -307,6 +360,7 @@ private fun ReaderTopBar(
     onDownload: () -> Unit,
     onOpenAsCanvasNote: (() -> Unit)? = null,
     pdfImporting: Boolean = false,
+    onFullscreen: () -> Unit = {},
 ) {
     val file = reader.file
     val bookmarked = ui.annotations.any {
@@ -341,6 +395,11 @@ private fun ReaderTopBar(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
                 )
+                TextButton(
+                    onClick = onFullscreen,
+                    contentPadding = PaddingValues(horizontal = 5.dp, vertical = 0.dp),
+                    modifier = Modifier.height(34.dp),
+                ) { Text("Fullscreen", fontSize = 11.sp, maxLines = 1) }
                 TextButton(
                     onClick = { reader.exportAnnotatedPdf() },
                     enabled = ready && !ui.exporting,
@@ -542,27 +601,109 @@ private fun NoticeBanner(
     }
 }
 
+// ---------- fullscreen floating controls ----------
+
+private val ReaderPageBackground = Color(0xFFECEFF1)
+private val ReaderFullscreenBackground = Color(0xFF121518)
+private val ReaderFullscreenControlBackground = Color(0xD9101418)
+
+@Composable
+private fun ReaderFullscreenControls(
+    reader: PdfReaderState,
+    ui: PdfReaderUiState,
+    onExitFullscreen: () -> Unit,
+) {
+    val ready = !ui.loading && ui.error == null && ui.pageCount > 0
+    val controlColors = ButtonDefaults.textButtonColors(
+        contentColor = Color.White,
+        disabledContentColor = Color.White.copy(alpha = 0.38f),
+    )
+    // Layout-only overlay: only the two compact Surface bars (and their buttons) take touches, so
+    // the rest of the page keeps receiving pan gestures underneath.
+    Box(Modifier.fillMaxSize()) {
+        Surface(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .statusBarsPadding()
+                .padding(8.dp),
+            shape = RoundedCornerShape(20.dp),
+            color = ReaderFullscreenControlBackground,
+            contentColor = Color.White,
+            tonalElevation = 0.dp,
+            shadowElevation = 2.dp,
+        ) {
+            TextButton(
+                onClick = onExitFullscreen,
+                colors = controlColors,
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                modifier = Modifier.height(36.dp),
+            ) { Text("Exit fullscreen", fontSize = 12.sp, maxLines = 1) }
+        }
+        Surface(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            shape = RoundedCornerShape(22.dp),
+            color = ReaderFullscreenControlBackground,
+            contentColor = Color.White,
+            tonalElevation = 0.dp,
+            shadowElevation = 2.dp,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 4.dp),
+            ) {
+                TextButton(
+                    onClick = { reader.previousPage() },
+                    enabled = ready && ui.pageIndex > 0,
+                    colors = controlColors,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier.height(40.dp),
+                ) { Text("Prev", fontSize = 13.sp, maxLines = 1) }
+                Text(
+                    text = "${if (ui.pageCount > 0) ui.pageIndex + 1 else 0} / ${ui.pageCount.coerceAtLeast(1)}",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                    modifier = Modifier.padding(horizontal = 6.dp),
+                )
+                TextButton(
+                    onClick = { reader.nextPage() },
+                    enabled = ready && ui.pageIndex < ui.pageCount - 1,
+                    colors = controlColors,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier.height(40.dp),
+                ) { Text("Next", fontSize = 13.sp, maxLines = 1) }
+            }
+        }
+    }
+}
+
 // ---------- page + annotation overlay ----------
 
 @Composable
 private fun PdfPageArea(
     reader: PdfReaderState,
     modifier: Modifier = Modifier,
+    fullscreen: Boolean = false,
     onTapForNote: (NormPoint) -> Unit,
 ) {
     val ui = reader.ui
     val density = LocalDensity.current
+    val gestureTool = PdfFullscreen.gestureTool(ui.tool, fullscreen)
     var selectionStart by remember(ui.pageIndex) { mutableStateOf<NormPoint?>(null) }
     var selectionEnd by remember(ui.pageIndex) { mutableStateOf<NormPoint?>(null) }
     var livePen by remember(ui.pageIndex) { mutableStateOf<List<NormPoint>>(emptyList()) }
 
-    LaunchedEffect(ui.pageIndex, ui.tool) {
+    LaunchedEffect(ui.pageIndex, ui.tool, fullscreen) {
         selectionStart = null
         selectionEnd = null
         livePen = emptyList()
     }
 
-    BoxWithConstraints(modifier.background(Color(0xFFECEFF1)).clipToBounds()) {
+    val pageBackground = if (fullscreen) ReaderFullscreenBackground else ReaderPageBackground
+    BoxWithConstraints(modifier.background(pageBackground).clipToBounds()) {
         val availWpx = with(density) { maxWidth.toPx() }.toInt().coerceAtLeast(1)
         val availHpx = with(density) { maxHeight.toPx() }.toInt().coerceAtLeast(1)
         LaunchedEffect(availWpx, availHpx, reader, ui.pageIndex) {
@@ -612,7 +753,7 @@ private fun PdfPageArea(
                 Box(
                     modifier = Modifier
                         .matchParentSize()
-                        .pointerInput(ui.tool, ui.pageIndex, reader) {
+                        .pointerInput(gestureTool, ui.pageIndex, reader, fullscreen) {
                             fun norm(offset: Offset): NormPoint? {
                                 val st = reader.ui
                                 if (st.pageWidthPt <= 0f || st.pageHeightPt <= 0f) return null
@@ -630,7 +771,16 @@ private fun PdfPageArea(
                                 )
                             }
 
-                            when (ui.tool) {
+                            if (!PdfFullscreen.allowsAnnotationGestures(fullscreen)) {
+                                // Fullscreen hides annotation tools: drags only pan a zoomed page and
+                                // never create/modify marks by accident.
+                                detectDragGestures(
+                                    onDrag = { change, dragAmount ->
+                                        change.consume()
+                                        reader.panBy(dragAmount.x, dragAmount.y)
+                                    },
+                                )
+                            } else when (gestureTool) {
                                 PdfReaderTool.PAN -> detectDragGestures(
                                     onDrag = { change, dragAmount ->
                                         change.consume()
@@ -686,7 +836,7 @@ private fun PdfPageArea(
                                             val rect = PdfAnnotationGeometry.normalizeRect(s.x, s.y, e.x, e.y)
                                             if (rect == null || rect.width < 0.002f || rect.height < 0.002f) {
                                                 reader.notifyUser("Drag across text to select")
-                                            } else if (ui.tool.isTextSelection) {
+                                            } else if (gestureTool.isTextSelection) {
                                                 reader.commitTextSelection(ui.pageIndex, rect)
                                             }
                                         }

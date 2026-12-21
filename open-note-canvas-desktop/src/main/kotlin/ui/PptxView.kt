@@ -68,7 +68,12 @@ private const val PPTX_DEFAULT_FONT_PT = 18f
  * opened; the caller provides slide navigation (page n / N).
  */
 @Composable
-fun PptxView(doc: PptxDocument, slideIndex: Int = 0, modifier: Modifier = Modifier) {
+fun PptxView(
+    doc: PptxDocument,
+    slideIndex: Int = 0,
+    modifier: Modifier = Modifier,
+    edgePadding: Dp = 14.dp,
+) {
     if (doc.slides.isEmpty()) {
         Box(modifier.fillMaxSize().background(Color.White), contentAlignment = Alignment.Center) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -84,8 +89,8 @@ fun PptxView(doc: PptxDocument, slideIndex: Int = 0, modifier: Modifier = Modifi
     BoxWithConstraints(modifier.fillMaxSize().background(CanvasBg), contentAlignment = Alignment.Center) {
         val slideWpt = doc.slideWidth.takeIf { it > 0f && it.isFinite() } ?: 720f
         val slideHpt = doc.slideHeight.takeIf { it > 0f && it.isFinite() } ?: 540f
-        val availW = (maxWidth - 28.dp).value.coerceAtLeast(80f)
-        val availH = (maxHeight - 28.dp).value.coerceAtLeast(60f)
+        val availW = (maxWidth - edgePadding * 2).value.coerceAtLeast(80f)
+        val availH = (maxHeight - edgePadding * 2).value.coerceAtLeast(60f)
         val ptsToDp = min(availW / slideWpt, availH / slideHpt).coerceAtLeast(0.01f)
         val stageW = (slideWpt * ptsToDp).dp
         val stageH = (slideHpt * ptsToDp).dp
