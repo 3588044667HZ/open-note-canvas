@@ -7,6 +7,7 @@ import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.destination.P
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineNode
 import java.io.File
+import java.io.FileInputStream
 
 /** One PDF built-in outline (bookmark/table-of-contents) entry with nested children. */
 data class PdfOutlineEntry(
@@ -51,15 +52,21 @@ object PdfOutline {
     /** Parses the document outline on IO (blocking); never throws. */
     fun load(context: Context, file: File): List<PdfOutlineEntry> {
         runCatching { PdfBoxResources.ensureInitialized(context) }
-        return parse(file)
+        return parse(file, PdfBoxMemory.cacheBaseDir(context))
     }
 
     /** JVM-testable entry point: opens [file], parses the outline and always closes the document. */
-    internal fun parse(file: File): List<PdfOutlineEntry> {
+    internal fun parse(file: File): List<PdfOutlineEntry> = parse(file, PdfBoxMemory.defaultBaseDir())
+
+    internal fun parse(file: File, tempBaseDir: File): List<PdfOutlineEntry> {
         if (!file.isFile) return emptyList()
+        val tempDir = PdfBoxMemory.newTempDir(tempBaseDir)
         val document = try {
-            PDDocument.load(file)
+            FileInputStream(file).use { input ->
+                PDDocument.load(input, PdfBoxMemory.memorySetting(tempDir))
+            }
         } catch (_: Throwable) {
+            PdfBoxMemory.deleteRecursively(tempDir)
             return emptyList()
         }
         return try {
@@ -68,12 +75,17 @@ object PdfOutline {
             emptyList()
         } finally {
             runCatching { document.close() }
+            PdfBoxMemory.deleteRecursively(tempDir)
         }
     }
 
     internal fun parseDocument(document: PDDocument): List<PdfOutlineEntry> {
-        val outline = runCatching { document.documentCatalog?.documentOutline }.getOrNull() ?: return emptyList()
-        return parseOutlineNode(outline, document)
+        return try {
+            val outline = document.documentCatalog?.documentOutline ?: return emptyList()
+            parseOutlineNode(outline, document)
+        } catch (_: Throwable) {
+            emptyList()
+        }
     }
 
     private fun parseOutlineNode(root: PDOutlineNode, document: PDDocument): List<PdfOutlineEntry> {

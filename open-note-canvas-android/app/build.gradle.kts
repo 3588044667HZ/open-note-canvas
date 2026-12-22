@@ -9,7 +9,7 @@ plugins {
 
 android {
     namespace = "com.opennote.canvas"
-    compileSdk = 36
+    compileSdk = 37
 
     defaultConfig {
         applicationId = "com.opennote.canvas"
@@ -54,6 +54,7 @@ android {
 kotlin {
     compilerOptions {
         jvmTarget.set(JvmTarget.JVM_17)
+        freeCompilerArgs.add("-Xskip-metadata-version-check")
     }
 }
 
@@ -74,6 +75,7 @@ dependencies {
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
 
     implementation("com.tom-roush:pdfbox-android:2.0.27.0")
+    implementation("io.legere:pdfiumandroid:2.0.3")
 
     implementation("com.opennote.canvas:open-note-canvas-core:0.1.0")
 

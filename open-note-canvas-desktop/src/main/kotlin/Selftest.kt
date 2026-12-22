@@ -183,6 +183,10 @@ import ui.previewKindLabel
 import ui.previewFullscreenChrome
 import ui.MarkdownEditorMode
 import ui.MarkdownEditorState
+import ui.OutlineDrawerEntry
+import ui.buildOutlineTree
+import ui.collectOutlineParentKeys
+import ui.flattenOutlineTree
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import kotlinx.coroutines.CompletableDeferred
@@ -3676,6 +3680,8 @@ fun runSelftest(args: Array<String>): Int {
             )
         }
 
+        runOutlineDrawerSelftests(check)
+
         // ---------------------------------------------- PDF thumbnails + zoomed render caps
         runBlocking {
             val thumbFile = File(tempRoot, "thumb-outline-test.pdf").apply { writeBytes(makeOutlineTestPdf()) }
@@ -5406,4 +5412,117 @@ private fun runMarkdownEditorChecks(check: Checker, ctl: AppController, base: St
             editor.close()
         }
     }
+}
+
+private fun runOutlineDrawerSelftests(check: Checker) {
+        val nestedEntries = listOf(
+            OutlineDrawerEntry("Chapter 1", 0, "p.1"),
+            OutlineDrawerEntry("Section 1.1", 1, "p.2"),
+            OutlineDrawerEntry("Section 1.2", 1, "p.3"),
+            OutlineDrawerEntry("Sub 1.2.1", 2, "p.4"),
+            OutlineDrawerEntry("Chapter 2", 0, "p.5"),
+        )
+        val nested = buildOutlineTree(nestedEntries)
+        val ch1 = nested.getOrNull(0)
+        val ch2 = nested.getOrNull(1)
+        check.check(
+            "outline.drawer.tree.nested",
+            nested.size == 2 &&
+                ch1?.entry?.title == "Chapter 1" && ch1.depth == 0 && ch1.index == 0 &&
+                ch1.children.map { it.entry.title } == listOf("Section 1.1", "Section 1.2") &&
+                ch1.children.all { it.depth == 1 } &&
+                ch1.children[1].children.map { it.entry.title } == listOf("Sub 1.2.1") &&
+                ch1.children[1].children[0].depth == 2 && ch1.children[1].children[0].index == 3 &&
+                ch2?.entry?.title == "Chapter 2" && ch2.index == 4 && ch2.children.isEmpty(),
+            "nested depths=${nested.map { it.entry.title to it.children.map { c -> c.entry.title to c.children.map { it.entry.title } } }}",
+        )
+
+        val startHigh = buildOutlineTree(listOf(
+            OutlineDrawerEntry("Deep start", 3),
+            OutlineDrawerEntry("Deeper", 4),
+            OutlineDrawerEntry("Shallower root", 2),
+        ))
+        val skipped = buildOutlineTree(listOf(
+            OutlineDrawerEntry("H1", 0),
+            OutlineDrawerEntry("H4", 3),
+            OutlineDrawerEntry("H5", 4),
+            OutlineDrawerEntry("H2", 1),
+        ))
+        val multiRoot = buildOutlineTree(listOf(
+            OutlineDrawerEntry("R1", 0),
+            OutlineDrawerEntry("R1 child", 1),
+            OutlineDrawerEntry("R2", 0),
+            OutlineDrawerEntry("R2 child", 1),
+        ))
+        check.check(
+            "outline.drawer.tree.multi_root_skip_start",
+            startHigh.map { it.entry.title to it.depth } == listOf("Deep start" to 0, "Shallower root" to 0) &&
+                startHigh[0].children.map { it.entry.title to it.depth } == listOf("Deeper" to 1) &&
+                skipped.size == 1 && skipped[0].children.map { it.entry.title to it.depth } == listOf("H4" to 1, "H2" to 1) &&
+                skipped[0].children[0].children.map { it.entry.title to it.depth } == listOf("H5" to 2) &&
+                multiRoot.map { it.entry.title } == listOf("R1", "R2") &&
+                multiRoot[0].children.single().entry.title == "R1 child" &&
+                multiRoot[1].children.single().entry.title == "R2 child",
+            "start@3 -> depths ${startHigh.map { it.entry.title to it.depth }}; skipped -> ${skipped.single().children.map { it.entry.title to it.depth }}; roots=${multiRoot.map { it.entry.title }}",
+        )
+
+        val clamped = buildOutlineTree(listOf(
+            OutlineDrawerEntry("Negative", -5),
+            OutlineDrawerEntry("Clamped deep", 99),
+            OutlineDrawerEntry("Level one", 1),
+        ))
+        val emptyTree = buildOutlineTree(emptyList())
+        val emptyMeta = collectOutlineParentKeys(emptyTree)
+        check.check(
+            "outline.drawer.tree.clamp_empty",
+            clamped.map { it.entry.title to it.depth } == listOf("Negative" to 0) &&
+                clamped[0].children.map { it.entry.title to it.depth } == listOf("Clamped deep" to 1, "Level one" to 1) &&
+                clamped.all { n -> n.entry.level.coerceIn(0, 7) >= 0 } &&
+                emptyTree.isEmpty() && flattenOutlineTree(emptyTree, setOf("x")).isEmpty() && emptyMeta.isEmpty(),
+            "negative level -> root; 99 clamped; empty tree/flatten/parents all empty",
+        )
+
+        val expandedRows = flattenOutlineTree(nested)
+        val collapseParent = flattenOutlineTree(nested, setOf(ch1!!.key))
+        val collapseSub = flattenOutlineTree(nested, setOf(ch1.children[1].key))
+        val parentKeys = collectOutlineParentKeys(nested)
+        check.check(
+            "outline.drawer.flatten.expand_collapse",
+            expandedRows.map { it.node.entry.title } == nestedEntries.map { it.title } &&
+                expandedRows.map { it.node.index } == listOf(0, 1, 2, 3, 4) &&
+                expandedRows.map { it.depth } == listOf(0, 1, 1, 2, 0) &&
+                expandedRows.first().expanded && expandedRows[1].hasChildren.not() &&
+                collapseParent.map { it.node.entry.title } == listOf("Chapter 1", "Chapter 2") &&
+                collapseParent[0].expanded.not() &&
+                collapseSub.map { it.node.entry.title } == listOf("Chapter 1", "Section 1.1", "Section 1.2", "Chapter 2") &&
+                parentKeys == setOf(ch1.key, ch1.children[1].key) &&
+                flattenOutlineTree(nested, parentKeys).map { it.node.index } == listOf(0, 4),
+            "default=${expandedRows.map { it.node.index }}; collapse root=${collapseParent.map { it.node.index }}; collapse section=${collapseSub.map { it.node.index }}; parents=$parentKeys",
+        )
+
+        val dupEntries = listOf(
+            OutlineDrawerEntry("Root", 0, id = "r"),
+            OutlineDrawerEntry("Child", 1, id = "x"),
+            OutlineDrawerEntry("Child", 1, id = "x"),
+            OutlineDrawerEntry("Root", 0, id = "r"),
+            OutlineDrawerEntry("Child", 1, id = "x"),
+            OutlineDrawerEntry("Plain", 0),
+            OutlineDrawerEntry("Plain", 0),
+        )
+        val dupTree1 = buildOutlineTree(dupEntries)
+        val dupTree2 = buildOutlineTree(dupEntries)
+        val dupFlat = flattenOutlineTree(dupTree1)
+        val dupKeys = dupFlat.map { it.node.key }
+        check.check(
+            "outline.drawer.keys.duplicate_id",
+            dupTree1.map { it.key } == listOf("r", "r#1", "Plain", "Plain#1") &&
+                dupTree1[0].children.map { it.key } == listOf("r/x", "r/x#1") &&
+                dupTree1[1].children.map { it.key } == listOf("r#1/x") &&
+                dupKeys.size == dupEntries.size && dupKeys.toSet().size == dupEntries.size &&
+                dupKeys == listOf("r", "r/x", "r/x#1", "r#1", "r#1/x", "Plain", "Plain#1") &&
+                dupFlat.map { it.node.index } == dupEntries.indices.toList() &&
+                dupTree1.map { it.key } == dupTree2.map { it.key } &&
+                dupTree1[0].children.map { it.key } == dupTree2[0].children.map { it.key },
+            "keys=$dupKeys; duplicate siblings get #n and parent path prefixes; rebuild stable",
+        )
 }

@@ -27,7 +27,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,8 +60,9 @@ const val OUTLINE_DRAWER_INDENT_STEP_DP = 16
 /**
  * Shared Desktop outline drawer overlay (PDF / Word / Markdown):
  * dimmed scrim + right-side 320dp drawer with "Outline" header, Bootstrap Icon list/close
- * controls and a lazy list of indented entries. Empty state is "No outline". Clicking an entry
- * calls [onSelect] (callers jump and close); clicking the scrim or pressing Esc calls [onDismiss].
+ * controls and a lazy hierarchical list of entries with expand/collapse chevrons and a compact
+ * "Collapse all" / "Expand all" toggle. Empty state is "No outline". Clicking an entry calls
+ * [onSelect] (callers jump and close); clicking the scrim or pressing Esc calls [onDismiss].
  * Must be placed last inside a full-size Box so it layers above the preview/editor content.
  */
 @Composable
@@ -78,6 +82,11 @@ fun DocumentOutlineDrawer(
     LaunchedEffect(Unit) {
         runCatching { focusRequester.requestFocus() }
     }
+    val tree = remember(entries) { buildOutlineTree(entries) }
+    val parentKeys = remember(tree) { collectOutlineParentKeys(tree) }
+    var collapsedKeys by remember(entries) { mutableStateOf(emptySet<String>()) }
+    val allCollapsed = parentKeys.isNotEmpty() && collapsedKeys.containsAll(parentKeys)
+    val visibleRows = remember(tree, collapsedKeys) { flattenOutlineTree(tree, collapsedKeys) }
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -135,6 +144,27 @@ fun DocumentOutlineDrawer(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
+                    if (parentKeys.isNotEmpty()) {
+                        val toggleLabel = if (allCollapsed) "Expand all" else "Collapse all"
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(role = Role.Button) {
+                                    collapsedKeys = if (allCollapsed) emptySet() else parentKeys
+                                }
+                                .semantics { contentDescription = toggleLabel }
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                toggleLabel,
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                color = InkBlue,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                     Box(
                         modifier = Modifier
                             .size(30.dp)
@@ -185,11 +215,19 @@ fun DocumentOutlineDrawer(
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(vertical = 6.dp),
                     ) {
-                        itemsIndexed(entries) { index, entry ->
+                        itemsIndexed(visibleRows, key = { _, row -> row.node.key }) { _, row ->
+                            val node = row.node
                             OutlineDrawerRow(
-                                entry = entry,
-                                selected = selectedIndex == index,
-                                onClick = { onSelect(index) },
+                                entry = node.entry,
+                                depth = row.depth,
+                                hasChildren = row.hasChildren,
+                                expanded = row.expanded,
+                                selected = selectedIndex == node.index,
+                                onClick = { onSelect(node.index) },
+                                onToggle = { key ->
+                                    collapsedKeys = if (key in collapsedKeys) collapsedKeys - key else collapsedKeys + key
+                                },
+                                nodeKey = node.key,
                             )
                         }
                     }
@@ -202,10 +240,16 @@ fun DocumentOutlineDrawer(
 @Composable
 private fun OutlineDrawerRow(
     entry: OutlineDrawerEntry,
+    depth: Int,
+    hasChildren: Boolean,
+    expanded: Boolean,
     selected: Boolean,
     onClick: () -> Unit,
+    onToggle: (String) -> Unit,
+    nodeKey: String,
 ) {
-    val indent = (entry.level.coerceIn(0, OUTLINE_DRAWER_MAX_INDENT) * OUTLINE_DRAWER_INDENT_STEP_DP).dp
+    val indent = (depth.coerceIn(0, OUTLINE_DRAWER_MAX_INDENT) * OUTLINE_DRAWER_INDENT_STEP_DP).dp
+    val iconTint = if (selected) InkBlue else Color(0xFF94A3B8)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -215,17 +259,32 @@ private fun OutlineDrawerRow(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
-        BiIcon(
-            Bi.CHEVRON_RIGHT,
-            contentDescription = null,
-            tint = if (selected) InkBlue else Color(0xFF94A3B8),
-            size = 11.sp,
-        )
+        if (hasChildren) {
+            Box(
+                modifier = Modifier
+                    .size(18.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .clickable(role = Role.Button) { onToggle(nodeKey) }
+                    .semantics {
+                        contentDescription = if (expanded) "Collapse ${entry.title}" else "Expand ${entry.title}"
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                BiIcon(
+                    if (expanded) Bi.CHEVRON_DOWN else Bi.CHEVRON_RIGHT,
+                    contentDescription = null,
+                    tint = iconTint,
+                    size = 11.sp,
+                )
+            }
+        } else {
+            Spacer(Modifier.size(18.dp))
+        }
         Text(
             entry.title,
             modifier = Modifier.weight(1f),
             style = MaterialTheme.typography.bodyMedium,
-            fontWeight = if (entry.level == 0 || selected) FontWeight.SemiBold else FontWeight.Normal,
+            fontWeight = if (depth == 0 || selected) FontWeight.SemiBold else FontWeight.Normal,
             color = if (selected) InkBlue else InkSlate,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,

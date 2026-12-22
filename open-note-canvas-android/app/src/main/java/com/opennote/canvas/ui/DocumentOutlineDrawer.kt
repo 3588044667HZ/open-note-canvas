@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -27,7 +28,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -36,6 +40,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.opennote.canvas.library.OutlineEntry
+import com.opennote.canvas.library.OutlineRow
+import com.opennote.canvas.library.OutlineTree
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -43,9 +49,10 @@ import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * Shared outline drawer overlay: translucent scrim + right-side drawer (~min(82% width, 320dp)),
- * "Outline" header with a close button, level-indented entries, loading and "No outline" states.
- * Back and scrim taps dismiss it. Compose it last in the preview/reader root Box so it covers the
- * whole preview and intercepts Back first.
+ * "Outline" header with a close button, a hierarchical tree built from the flat [entries] with
+ * per-parent expand/collapse chevrons and a Collapse all / Expand all toggle, loading and
+ * "No outline" states. All parents start expanded. Back and scrim taps dismiss it. Compose it
+ * last in the preview/reader root Box so it covers the whole preview and intercepts Back first.
  */
 @Composable
 fun DocumentOutlineDrawer(
@@ -59,6 +66,11 @@ fun DocumentOutlineDrawer(
     BackHandler { onDismiss() }
     val scrimInteraction = remember { MutableInteractionSource() }
     val drawerInteraction = remember { MutableInteractionSource() }
+    val tree = remember(entries) { OutlineTree.build(entries) }
+    val collapsibleKeys = remember(tree) { OutlineTree.collapsibleKeys(tree) }
+    var collapsed by remember(entries) { mutableStateOf(emptySet<String>()) }
+    val visibleRows = remember(tree, collapsed) { OutlineTree.flatten(tree, collapsed) }
+    val allCollapsed = collapsibleKeys.isNotEmpty() && collapsed.containsAll(collapsibleKeys)
 
     BoxWithConstraints(modifier.fillMaxSize()) {
         val drawerWidth = minOf(maxWidth * 0.82f, 320.dp)
@@ -108,6 +120,21 @@ fun DocumentOutlineDrawer(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
+                    if (collapsibleKeys.isNotEmpty()) {
+                        TextButton(
+                            onClick = {
+                                collapsed = if (allCollapsed) emptySet() else collapsibleKeys
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.height(36.dp),
+                        ) {
+                            Text(
+                                text = if (allCollapsed) "Expand all" else "Collapse all",
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                            )
+                        }
+                    }
                     TextButton(
                         onClick = onDismiss,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
@@ -139,11 +166,18 @@ fun DocumentOutlineDrawer(
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                         contentPadding = PaddingValues(vertical = 6.dp),
                     ) {
-                        items(entries, key = { it.id }) { entry ->
+                        items(visibleRows, key = { it.key }) { row ->
                             OutlineDrawerRow(
-                                entry = entry,
-                                selected = entry.id == currentId,
-                                onClick = { onSelect(entry) },
+                                row = row,
+                                selected = row.entry.id == currentId,
+                                onToggle = {
+                                    collapsed = if (row.key in collapsed) {
+                                        collapsed - row.key
+                                    } else {
+                                        collapsed + row.key
+                                    }
+                                },
+                                onClick = { onSelect(row.entry) },
                             )
                         }
                     }
@@ -155,11 +189,13 @@ fun DocumentOutlineDrawer(
 
 @Composable
 private fun OutlineDrawerRow(
-    entry: OutlineEntry,
+    row: OutlineRow,
     selected: Boolean,
+    onToggle: () -> Unit,
     onClick: () -> Unit,
 ) {
-    val indentDp = (entry.level - 1).coerceIn(0, 5) * 14
+    val entry = row.entry
+    val indentDp = row.depth.coerceIn(0, 12) * 14
     Row(
         Modifier
             .fillMaxWidth()
@@ -179,6 +215,26 @@ private fun OutlineDrawerRow(
                     .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(2.dp)),
             )
             Spacer(Modifier.width(6.dp))
+        }
+        if (row.hasChildren) {
+            Box(
+                Modifier
+                    .size(24.dp)
+                    .clickable(
+                        onClickLabel = if (row.collapsed) "Expand ${entry.title}" else "Collapse ${entry.title}",
+                        onClick = onToggle,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                BiIcon(
+                    icon = if (row.collapsed) Bi.CHEVRON_RIGHT else Bi.CHEVRON_DOWN,
+                    contentDescription = if (row.collapsed) "Expand ${entry.title}" else "Collapse ${entry.title}",
+                    size = 12.sp,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        } else {
+            Spacer(Modifier.width(24.dp))
         }
         Text(
             text = entry.title,

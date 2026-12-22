@@ -15,6 +15,7 @@ import com.tom_roush.pdfbox.pdmodel.interactive.annotation.PDAnnotationText
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDDocumentOutline
 import com.tom_roush.pdfbox.pdmodel.interactive.documentnavigation.outline.PDOutlineItem
 import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.util.Calendar
@@ -35,16 +36,28 @@ object PdfAnnotatedExporter {
 
     fun export(context: Context, inputPdf: File, annotations: List<LibraryAnnotation>, output: OutputStream) {
         PdfBoxResources.ensureInitialized(context)
-        exportDocument(inputPdf, annotations, output)
+        exportDocument(inputPdf, annotations, output, PdfBoxMemory.cacheBaseDir(context))
     }
 
-    internal fun exportDocument(inputPdf: File, annotations: List<LibraryAnnotation>, output: OutputStream) {
+    internal fun exportDocument(
+        inputPdf: File,
+        annotations: List<LibraryAnnotation>,
+        output: OutputStream,
+        tempBaseDir: File = PdfBoxMemory.defaultBaseDir(),
+    ) {
         if (!inputPdf.isFile || inputPdf.length() <= 0L) throw IOException("PDF file is not available")
-        PDDocument.load(inputPdf).use { doc ->
-            drawPageOverlays(doc, annotations)
-            addBookmarks(doc, annotations)
-            doc.save(output)
-            output.flush()
+        val tempDir = PdfBoxMemory.newTempDir(tempBaseDir)
+        try {
+            FileInputStream(inputPdf).use { input ->
+                PDDocument.load(input, PdfBoxMemory.memorySetting(tempDir)).use { doc ->
+                    drawPageOverlays(doc, annotations)
+                    addBookmarks(doc, annotations)
+                    doc.save(output)
+                    output.flush()
+                }
+            }
+        } finally {
+            PdfBoxMemory.deleteRecursively(tempDir)
         }
     }
 

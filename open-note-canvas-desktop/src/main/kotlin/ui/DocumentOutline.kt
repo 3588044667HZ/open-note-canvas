@@ -10,6 +10,26 @@ data class OutlineDrawerEntry(
     val title: String,
     val level: Int = 0,
     val hint: String? = null,
+    val id: String? = null,
+)
+
+/** One node in the outline hierarchy built from flat [OutlineDrawerEntry] rows. */
+data class OutlineTreeNode(
+    val entry: OutlineDrawerEntry,
+    val index: Int,
+    val depth: Int,
+    val key: String,
+    val children: List<OutlineTreeNode>,
+) {
+    val hasChildren: Boolean get() = children.isNotEmpty()
+}
+
+/** One currently visible row after applying collapse state to an outline tree. */
+data class OutlineVisibleRow(
+    val node: OutlineTreeNode,
+    val depth: Int,
+    val hasChildren: Boolean,
+    val expanded: Boolean,
 )
 
 /**
@@ -255,3 +275,103 @@ fun markdownOutlineDrawerEntries(entries: List<MarkdownOutlineEntry>): List<Outl
 
 fun wordOutlineDrawerEntries(entries: List<WordOutlineEntry>): List<OutlineDrawerEntry> =
     entries.map { OutlineDrawerEntry(title = it.title, level = it.indent) }
+
+private class MutableOutlineNode(
+    val entry: OutlineDrawerEntry,
+    val index: Int,
+    val level: Int,
+    val depth: Int,
+    val key: String,
+) {
+    val children = ArrayList<MutableOutlineNode>()
+
+    fun freeze(): OutlineTreeNode = OutlineTreeNode(
+        entry = entry,
+        index = index,
+        depth = depth,
+        key = key,
+        children = children.map { it.freeze() },
+    )
+}
+
+private fun escapeOutlineKeyPart(raw: String): String =
+    raw.replace("\\", "\\\\").replace("/", "\\/").replace("#", "\\#")
+
+/**
+ * Builds an ordered outline hierarchy from flat entries. A stack finds the nearest preceding
+ * shallower node as parent, so multiple roots, skipped levels and outlines starting at a deeper
+ * level are all supported. Levels are clamped to `0..OUTLINE_DRAWER_MAX_INDENT`.
+ *
+ * Keys are stable paths: each segment is derived from [OutlineDrawerEntry.id] (falling back to
+ * title), disambiguated with `#n` for duplicate siblings and prefixed by the parent path.
+ */
+fun buildOutlineTree(entries: List<OutlineDrawerEntry>): List<OutlineTreeNode> {
+    val roots = ArrayList<MutableOutlineNode>()
+    val stack = ArrayList<MutableOutlineNode>()
+    val siblingCounts = HashMap<String, MutableMap<String, Int>>()
+    entries.forEachIndexed { index, entry ->
+        val level = entry.level.coerceIn(0, OUTLINE_DRAWER_MAX_INDENT)
+        while (stack.isNotEmpty() && stack.last().level >= level) {
+            stack.removeAt(stack.lastIndex)
+        }
+        val parent = stack.lastOrNull()
+        val scope = parent?.key ?: ""
+        val base = escapeOutlineKeyPart(entry.id?.takeIf { it.isNotBlank() } ?: entry.title)
+        val counts = siblingCounts.getOrPut(scope) { HashMap() }
+        val occurrence = counts.getOrDefault(base, 0)
+        counts[base] = occurrence + 1
+        val segment = if (occurrence == 0) base else "$base#$occurrence"
+        val key = if (parent == null) segment else "${parent.key}/$segment"
+        val node = MutableOutlineNode(
+            entry = entry,
+            index = index,
+            level = level,
+            depth = stack.size,
+            key = key,
+        )
+        if (parent == null) roots.add(node) else parent.children.add(node)
+        stack.add(node)
+    }
+    return roots.map { it.freeze() }
+}
+
+/** Keys of every node that has children; used by "Collapse all" / "Expand all". */
+fun collectOutlineParentKeys(nodes: List<OutlineTreeNode>): Set<String> {
+    val out = LinkedHashSet<String>()
+    fun visit(list: List<OutlineTreeNode>) {
+        for (node in list) {
+            if (node.hasChildren) out.add(node.key)
+            visit(node.children)
+        }
+    }
+    visit(nodes)
+    return out
+}
+
+/**
+ * Flattens the tree in depth-first order, omitting descendants of nodes whose key is in
+ * [collapsedKeys]. Each row keeps its original flat [OutlineTreeNode.index] for selection callbacks.
+ */
+fun flattenOutlineTree(
+    nodes: List<OutlineTreeNode>,
+    collapsedKeys: Set<String> = emptySet(),
+): List<OutlineVisibleRow> {
+    val out = ArrayList<OutlineVisibleRow>()
+    fun visit(list: List<OutlineTreeNode>) {
+        for (node in list) {
+            val hasChildren = node.hasChildren
+            val expanded = hasChildren && node.key !in collapsedKeys
+            out.add(
+                OutlineVisibleRow(
+                    node = node,
+                    depth = node.depth,
+                    hasChildren = hasChildren,
+                    expanded = expanded,
+                ),
+            )
+            if (expanded) visit(node.children)
+        }
+    }
+    visit(nodes)
+    return out
+}

@@ -18,15 +18,17 @@ import com.opennote.canvas.core.LibraryFile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
@@ -122,9 +124,14 @@ class PdfReaderState(
 
     private var session: PdfSession? = null
     private var textLayer: PdfTextLayer? = null
-    private var textLayerJob: Deferred<PdfTextLayer?>? = null
+    private var textLayerOpenJob: Job? = null
+    private var layerCloseJob: Job? = null
+    private val pdfBoxMutex = Mutex()
     private val textMutex = Mutex()
-    private val pageTextCache = HashMap<Int, List<TextFragment>>()
+    private var postFirstRenderStarted = false
+    private var pdfFileForLayer: File? = null
+    private val pageTextCache = BoundedLruCache<Int, List<TextFragment>>(MAX_PAGE_TEXT_CACHE)
+    private val thumbSemaphore = Semaphore(MAX_CONCURRENT_THUMBNAILS)
 
     private var loadJob: Job? = null
     private var renderJob: Job? = null
@@ -173,19 +180,25 @@ class PdfReaderState(
         thumbInFlight.clear()
         renderJob?.cancel()
         renderSeq++
-        val gen = ++loadSeq
+        ++loadSeq
         val oldSession = session
         session = null
         if (oldSession != null) {
             CoroutineScope(io).launch { runCatching { oldSession.close() } }
         }
-        textLayerJob?.cancel()
-        textLayerJob = null
+        textLayerOpenJob?.cancel()
+        textLayerOpenJob = null
         val oldLayer = textLayer
         textLayer = null
         if (oldLayer != null) {
-            CoroutineScope(io).launch { runCatching { oldLayer.close() } }
+            val prevClose = layerCloseJob
+            layerCloseJob = CoroutineScope(io).launch {
+                runCatching { prevClose?.join() }
+                pdfBoxMutex.withLock { runCatching { oldLayer.close() } }
+            }
         }
+        postFirstRenderStarted = false
+        pdfFileForLayer = null
         pageTextCache.clear()
         history.clear()
 
@@ -212,9 +225,7 @@ class PdfReaderState(
                     return@launch
                 }
 
-                // Text layer extraction is independent from rendering; failures degrade gracefully.
-                val layerDeferred = scope.async(io) { PdfTextLayer.open(context, pdfFile) }
-                textLayerJob = layerDeferred
+                pdfFileForLayer = pdfFile
 
                 val opened = withContext(io) { PdfSession.open(pdfFile, deleteOnClose = false) }
                 val count = withContext(io) { opened.pageCount }
@@ -223,6 +234,8 @@ class PdfReaderState(
                     throw IOException("PDF has no displayable pages")
                 }
                 session = opened
+                val attachedLayer = withContext(io) { opened.openTextLayer() }
+                textLayer = attachedLayer
                 val startPage = PdfProgressRules.resolveInitialPage(resumePage, count)
                 resumePage = startPage
                 val size = withContext(io) { opened.pageSize(startPage) }
@@ -241,24 +254,24 @@ class PdfReaderState(
                         zoom = 1f,
                         panX = 0f,
                         panY = 0f,
+                        textLayerStatus = if (attachedLayer != null) TextLayerStatus.READY else TextLayerStatus.LOADING,
                         outlineLoading = true,
                     )
                 }
                 notifyPageChanged(startPage, count)
                 if (viewportW > 0 && viewportH > 0) renderCurrent()
                 refreshAnnotations()
-                preloadCurrentPageText()
-                startOutlineLoad(pdfFile, gen)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: CloudUnauthorizedException) {
                 // 401 already unpaired and reset Cloud Library (which disposes this reader).
             } catch (e: Throwable) {
                 if (closed) return@launch
-                textLayerJob?.cancel()
-                textLayerJob = null
+                textLayerOpenJob?.cancel()
+                textLayerOpenJob = null
                 outlineJob?.cancel()
                 outlineJob = null
+                pdfFileForLayer = null
                 val openedSession = session
                 session = null
                 val openedLayer = textLayer
@@ -327,6 +340,7 @@ class PdfReaderState(
                         pageError = null,
                     )
                 }
+                scheduleDeferredPdfBoxLoad()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -335,9 +349,26 @@ class PdfReaderState(
                     is OutOfMemoryError -> "Out of memory while rendering this page"
                     else -> e.toLibraryMessage().ifBlank { "Page render failed" }
                 }
-                update { it.copy(pageLoading = false, pageError = message, bitmap = null) }
+                update {
+                    it.copy(
+                        pageLoading = false,
+                        pageError = message,
+                        bitmap = null,
+                        outlineLoading = if (postFirstRenderStarted) it.outlineLoading else false,
+                    )
+                }
             }
         }
+    }
+
+    private fun scheduleDeferredPdfBoxLoad() {
+        if (closed || postFirstRenderStarted) return
+        if (ui.loading || ui.error != null) return
+        if (pdfFileForLayer == null) return
+        postFirstRenderStarted = true
+        val gen = loadSeq
+        preloadCurrentPageText()
+        startOutlineLoad(gen)
     }
 
     fun retryPage() {
@@ -372,7 +403,7 @@ class PdfReaderState(
             )
         }
         renderCurrent()
-        preloadCurrentPageText()
+        if (postFirstRenderStarted) preloadCurrentPageText()
         notifyPageChanged(target, count)
     }
 
@@ -425,11 +456,18 @@ class PdfReaderState(
 
     // ---------- outline / thumbnails ----------
 
-    private fun startOutlineLoad(pdfFile: File, gen: Int) {
+    private fun startOutlineLoad(gen: Int) {
         outlineJob?.cancel()
+        if (closed || gen != loadSeq) return
         outlineJob = scope.launch {
-            val entries = withContext(io) {
-                runCatching { PdfOutline.load(context, pdfFile) }.getOrDefault(emptyList())
+            update { it.copy(outlineLoading = true) }
+            val entries = try {
+                val layer = ensureTextLayer()
+                if (layer == null) emptyList() else withContext(io) { layer.outline() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                emptyList()
             }
             if (closed || gen != loadSeq) return@launch
             update {
@@ -454,8 +492,15 @@ class PdfReaderState(
         val job = scope.launch {
             try {
                 val bmp = withContext(io) {
-                    runCatching { s.renderThumbnail(index, PdfSession.THUMB_WIDTH_PX, PdfSession.THUMB_HEIGHT_PX) }
-                        .getOrNull()
+                    try {
+                        thumbSemaphore.withPermit {
+                            s.renderThumbnail(index, PdfSession.THUMB_WIDTH_PX, PdfSession.THUMB_HEIGHT_PX)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Throwable) {
+                        null
+                    }
                 }
                 if (closed || gen != loadSeq) return@launch
                 update { state ->
@@ -1177,33 +1222,104 @@ class PdfReaderState(
 
     // ---------- text layer ----------
 
+    private fun launchTextLayerOpen(file: File, gen: Int) {
+        if (closed || gen != loadSeq) return
+        if (textLayerOpenJob?.isActive == true) return
+        val prevClose = layerCloseJob
+        textLayerOpenJob = scope.launch {
+            val opened = try {
+                runCatching { prevClose?.join() }
+                pdfBoxMutex.lock()
+                try {
+                    if (closed || gen != loadSeq) {
+                        null
+                    } else {
+                        val layer = withContext(NonCancellable + io) {
+                            if (closed || gen != loadSeq) {
+                                null
+                            } else {
+                                try {
+                                    PdfTextLayer.open(context, file)
+                                } catch (_: Throwable) {
+                                    null
+                                }
+                            }
+                        }
+                        if (layer != null &&
+                            (closed || gen != loadSeq || !currentCoroutineContext().isActive)
+                        ) {
+                            withContext(NonCancellable + io) { runCatching { layer.close() } }
+                            null
+                        } else {
+                            layer
+                        }
+                    }
+                } finally {
+                    pdfBoxMutex.unlock()
+                }
+            } catch (_: CancellationException) {
+                null
+            } catch (_: Throwable) {
+                null
+            }
+            if (closed || gen != loadSeq) {
+                if (opened != null) {
+                    withContext(NonCancellable + io) { runCatching { opened.close() } }
+                }
+                return@launch
+            }
+            if (opened == null) {
+                update {
+                    it.copy(
+                        textLayerStatus = TextLayerStatus.UNAVAILABLE,
+                        textFragments = emptyList(),
+                        outlineLoading = false,
+                    )
+                }
+            } else {
+                val existing = textLayer
+                if (existing == null) {
+                    textLayer = opened
+                    update { it.copy(textLayerStatus = TextLayerStatus.READY) }
+                } else {
+                    withContext(NonCancellable + io) { runCatching { opened.close() } }
+                }
+            }
+        }
+    }
+
     private suspend fun ensureTextLayer(): PdfTextLayer? {
+        if (closed) return null
         textLayer?.let { return it }
-        val deferred = textLayerJob ?: return null
-        val opened = try {
-            deferred.await()
+        if (ui.textLayerStatus == TextLayerStatus.UNAVAILABLE) return null
+        val file = pdfFileForLayer ?: return null
+        val gen = loadSeq
+        if (textLayerOpenJob?.isActive != true) {
+            launchTextLayerOpen(file, gen)
+        }
+        try {
+            textLayerOpenJob?.join()
         } catch (e: CancellationException) {
             throw e
         } catch (_: Throwable) {
-            null
-        }
-        if (opened == null) {
-            update { it.copy(textLayerStatus = TextLayerStatus.UNAVAILABLE) }
             return null
         }
-        if (textLayer == null) {
-            textLayer = opened
-            update { it.copy(textLayerStatus = TextLayerStatus.READY) }
-        }
+        if (closed || gen != loadSeq) return null
         return textLayer
     }
 
     private suspend fun pageFragments(layer: PdfTextLayer, pageIndex: Int): List<TextFragment> =
         textMutex.withLock {
-            pageTextCache[pageIndex]?.let { return@withLock it }
-            val page = withContext(io) { layer.page(pageIndex) }
+            pageTextCache.get(pageIndex)?.let { return@withLock it }
+            val page = withContext(io) {
+                try {
+                    layer.page(pageIndex)
+                } catch (_: Throwable) {
+                    null
+                }
+            }
             val fragments = page?.fragments ?: emptyList()
-            pageTextCache[pageIndex] = fragments
+            pageTextCache.put(pageIndex, fragments)
             fragments
         }
 
@@ -1225,7 +1341,7 @@ class PdfReaderState(
         }
     }
 
-    /** Releases PdfRenderer/PFD and PdfBox document; cached PDF files are kept; cancels every coroutine. */
+    /** Releases the PDFium/PdfRenderer session and text layer; cached PDF files are kept; cancels every coroutine. */
     fun close() {
         if (closed) return
         closed = true
@@ -1235,7 +1351,8 @@ class PdfReaderState(
         renderJob?.cancel()
         annotationsJob?.cancel()
         pageTextJob?.cancel()
-        textLayerJob?.cancel()
+        textLayerOpenJob?.cancel()
+        textLayerOpenJob = null
         exportJob?.cancel()
         exportJob = null
         outlineJob?.cancel()
@@ -1249,8 +1366,10 @@ class PdfReaderState(
         session = null
         val tl = textLayer
         textLayer = null
-        CoroutineScope(Dispatchers.IO).launch {
-            runCatching { tl?.close() }
+        val prevClose = layerCloseJob
+        layerCloseJob = CoroutineScope(Dispatchers.IO).launch {
+            runCatching { prevClose?.join() }
+            pdfBoxMutex.withLock { runCatching { tl?.close() } }
             runCatching { s?.close() }
         }
     }
@@ -1258,6 +1377,8 @@ class PdfReaderState(
     companion object {
         const val MISMATCH_MESSAGE = "File content has changed. Go back and refresh."
         const val EXPORT_SUBDIR = "MyCloudLibrary"
-        const val MAX_THUMBNAILS = 48
+        const val MAX_THUMBNAILS = 24
+        const val MAX_PAGE_TEXT_CACHE = 10
+        const val MAX_CONCURRENT_THUMBNAILS = 2
     }
 }
