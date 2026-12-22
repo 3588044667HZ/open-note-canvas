@@ -185,6 +185,14 @@ class CloudLibraryState(
     private var uploadWorkerJob: Job? = null
     private var downloadJob: Job? = null
 
+    private val previewCache: LibraryPreviewCache by lazy {
+        LibraryPreviewCache(File(context.cacheDir, LibraryPreviewCache.CACHE_DIR_NAME))
+    }
+
+    init {
+        scope.launch(io) { runCatching { previewCache.cleanup() } }
+    }
+
     private fun update(transform: (CloudLibraryUiState) -> CloudLibraryUiState) {
         ui = transform(ui)
     }
@@ -1414,27 +1422,25 @@ class CloudLibraryState(
         CloudTextPreview(decodeLibraryText(res.bytes), res.truncated)
     }
 
-    /** PDF preview/reader: download with token into cacheDir/library-preview/ (deleted on close). */
+    /** PDF preview/reader: persistent cache under cacheDir/library-cache/ keyed by updatedAt. */
     suspend fun preparePdfPreview(
         file: LibraryFile,
         onProgress: ((Long, Long) -> Unit)? = null,
     ): File = withContext(io) {
-        val dir = File(context.cacheDir, PREVIEW_CACHE_DIR)
-        dir.mkdirs()
-        cleanupOldPreviewFiles(dir)
-        val safeId = file.id.replace(Regex("[^A-Za-z0-9_-]"), "_")
-        val dest = File(dir, "${safeId}_${System.currentTimeMillis()}.pdf")
-        try {
-            downloadToFile(file.id, dest, onProgress)
-            if (dest.length() <= 0L) throw IOException("PDF file is empty")
-        } catch (e: CancellationException) {
-            runCatching { dest.delete() }
-            throw e
-        } catch (e: Exception) {
-            runCatching { dest.delete() }
-            throw e
+        cleanupOldPreviewFiles(File(context.cacheDir, PREVIEW_CACHE_DIR))
+        previewCache.getOrProduce(
+            file = file,
+            kind = CACHE_KIND_PDF,
+            pipeline = CACHE_PIPELINE_PDF,
+            ext = "pdf",
+            onHit = {
+                val total = file.size.takeIf { it > 0L } ?: 1L
+                onProgress?.invoke(total, total)
+            },
+        ) { work ->
+            downloadToFile(file.id, work, onProgress)
+            if (work.length() <= 0L) throw IOException("PDF file is empty")
         }
-        dest
     }
 
     // ---------- reader (annotations) helpers ----------
@@ -1493,108 +1499,70 @@ class CloudLibraryState(
     }
 
     /**
-     * Word (.docx) preview: reject >50MB before downloading, then download into
-     * cacheDir/library-preview/ (deleted on close/retry). Calls /open (failures ignored).
-     * If word/document.xml contains OMML, preprocesses into a sibling *_math.docx with
-     * linearized formula text and serves that file instead (original removed; falls back
-     * to the original on any failure).
+     * Word (.docx) preview: reject >50MB, reuse cacheDir/library-cache/ when the server updatedAt
+     * (plus sha256/size guards) still matches, otherwise download + optionally linearize OMML with
+     * [DocxMath.preprocessDocx] and commit the served .docx atomically.
      */
     suspend fun prepareWordPreview(file: LibraryFile): File = withContext(io) {
         if (file.size > MAX_WORD_PREVIEW_BYTES) throw IOException(WORD_TOO_LARGE_MESSAGE)
-        val dir = File(context.cacheDir, PREVIEW_CACHE_DIR)
-        dir.mkdirs()
-        cleanupOldPreviewFiles(dir)
-        val safeId = safePreviewFileId(file.id)
-        runCatching {
-            dir.listFiles()?.forEach { f ->
-                if (f.isFile && f.name.startsWith("${safeId}_") && f.name.endsWith(".docx")) f.delete()
+        cleanupOldPreviewFiles(File(context.cacheDir, PREVIEW_CACHE_DIR))
+        previewCache.getOrProduce(
+            file = file,
+            kind = CACHE_KIND_WORD,
+            pipeline = CACHE_PIPELINE_WORD,
+            ext = "docx",
+        ) { work ->
+            callOpenIgnoringErrors(file.id)
+            val raw = File(work.parentFile, "${work.name}.raw.part")
+            try {
+                downloadToFile(file.id, raw)
+                val len = raw.length()
+                if (len > MAX_WORD_PREVIEW_BYTES) throw IOException(WORD_TOO_LARGE_MESSAGE)
+                if (len <= 0L) throw IOException("Word document is empty")
+                val convertedOk = try {
+                    DocxMath.preprocessDocx(raw, work)
+                } catch (e: CancellationException) {
+                    runCatching { work.delete() }
+                    throw e
+                } catch (e: Exception) {
+                    false
+                }
+                if (!isActive) throw CancellationException("Word preview cancelled")
+                if (!(convertedOk && work.isFile && work.length() > 0L)) {
+                    runCatching { if (work.exists()) work.delete() }
+                    if (!raw.renameTo(work)) {
+                        raw.copyTo(work, overwrite = true)
+                    }
+                }
+            } finally {
+                runCatching { raw.delete() }
             }
-        }
-        val timestampMs = System.currentTimeMillis()
-        val dest = wordPreviewTargetFile(dir, file.id, timestampMs)
-        callOpenIgnoringErrors(file.id)
-        try {
-            downloadToFile(file.id, dest)
-            val len = dest.length()
-            if (len > MAX_WORD_PREVIEW_BYTES) {
-                runCatching { dest.delete() }
-                throw IOException(WORD_TOO_LARGE_MESSAGE)
-            }
-            if (len <= 0L) {
-                runCatching { dest.delete() }
-                throw IOException("Word document is empty")
-            }
-        } catch (e: CancellationException) {
-            runCatching { dest.delete() }
-            throw e
-        } catch (e: Exception) {
-            runCatching { dest.delete() }
-            throw e
-        }
-        val converted = wordMathPreviewTargetFile(dir, file.id, timestampMs)
-        val convertedOk = try {
-            DocxMath.preprocessDocx(dest, converted)
-        } catch (e: CancellationException) {
-            runCatching { converted.delete() }
-            throw e
-        } catch (e: Exception) {
-            false
-        }
-        if (!isActive) {
-            runCatching { converted.delete() }
-            runCatching { dest.delete() }
-            throw CancellationException("Word preview cancelled")
-        }
-        if (convertedOk && converted.isFile && converted.length() > 0L) {
-            runCatching { dest.delete() }
-            converted
-        } else {
-            runCatching { if (converted.exists()) converted.delete() }
-            dest
         }
     }
 
     /**
-     * PowerPoint (.pptx) preview: reject >50MB before downloading, then download into
-     * cacheDir/library-preview/ (deleted on close/retry). /open is already recorded by the outer
-     * openPreview(); this only fetches content with the session token.
+     * PowerPoint (.pptx) preview: reject >50MB, reuse cacheDir/library-cache/ when fresh, otherwise
+     * download with the session token and commit atomically. /open is recorded by openPreview().
      */
     suspend fun preparePptxPreview(file: LibraryFile): File = withContext(io) {
         if (file.size > MAX_PPTX_PREVIEW_BYTES) throw IOException(PPTX_TOO_LARGE_MESSAGE)
-        val dir = File(context.cacheDir, PREVIEW_CACHE_DIR)
-        dir.mkdirs()
-        cleanupOldPreviewFiles(dir)
-        val safeId = safePreviewFileId(file.id)
-        runCatching {
-            dir.listFiles()?.forEach { f ->
-                if (f.isFile && f.name.startsWith("${safeId}_") && f.name.endsWith(".pptx")) f.delete()
-            }
-        }
-        val dest = pptxPreviewTargetFile(dir, file.id, System.currentTimeMillis())
-        try {
+        cleanupOldPreviewFiles(File(context.cacheDir, PREVIEW_CACHE_DIR))
+        previewCache.getOrProduce(
+            file = file,
+            kind = CACHE_KIND_PPTX,
+            pipeline = CACHE_PIPELINE_PPTX,
+            ext = "pptx",
+        ) { work ->
             downloadToFile(
                 file.id,
-                dest,
+                work,
                 maxBytes = MAX_PPTX_PREVIEW_BYTES,
                 tooLargeMessage = PPTX_TOO_LARGE_MESSAGE,
             )
-            val len = dest.length()
-            if (len > MAX_PPTX_PREVIEW_BYTES) {
-                runCatching { dest.delete() }
-                throw IOException(PPTX_TOO_LARGE_MESSAGE)
-            }
-            if (len <= 0L) {
-                runCatching { dest.delete() }
-                throw IOException("Presentation is empty")
-            }
-        } catch (e: CancellationException) {
-            runCatching { dest.delete() }
-            throw e
-        } catch (e: Exception) {
-            runCatching { dest.delete() }
-            throw e
+            val len = work.length()
+            if (len > MAX_PPTX_PREVIEW_BYTES) throw IOException(PPTX_TOO_LARGE_MESSAGE)
+            if (len <= 0L) throw IOException("Presentation is empty")
         }
-        dest
     }
 
     private fun cleanupOldPreviewFiles(dir: File) {
@@ -1607,6 +1575,12 @@ class CloudLibraryState(
     companion object {
         const val DOWNLOAD_SUBDIR = "MyCloudLibrary"
         private const val PREVIEW_CACHE_DIR = "library-preview"
+        private const val CACHE_KIND_PDF = "pdf"
+        private const val CACHE_PIPELINE_PDF = "pdf-v1"
+        private const val CACHE_KIND_WORD = "word"
+        private const val CACHE_PIPELINE_WORD = "word-math-v1"
+        private const val CACHE_KIND_PPTX = "pptx"
+        private const val CACHE_PIPELINE_PPTX = "pptx-v1"
         private const val MAX_TEXT_PREVIEW_BYTES = 4 * 1024 * 1024
         private const val MAX_WORD_PREVIEW_BYTES = LibraryLimits.MAX_PREVIEW_BYTES
         private const val WORD_TOO_LARGE_MESSAGE = "Document is larger than 50MB; download it to view."

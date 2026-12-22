@@ -33,6 +33,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
 import com.opennote.canvas.core.LibraryFile
 import com.opennote.canvas.library.CloudLibraryState
+import com.opennote.canvas.library.OutlineEntry
 import com.opennote.canvas.library.toLibraryMessage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
@@ -49,6 +50,9 @@ private const val WORD_DOCX_MIME = "application/vnd.openxmlformats-officedocumen
 private const val ASSET_ROOT = "word-preview"
 private const val RENDER_TIMEOUT_MS = 120_000L
 
+/** A pending jump to a Word outline element; [nonce] lets repeated taps re-trigger scrolling. */
+data class WordOutlineScrollRequest(val id: String, val nonce: Int = 0)
+
 private sealed interface WordPreviewPhase {
     data object Downloading : WordPreviewPhase
     data object Rendering : WordPreviewPhase
@@ -56,17 +60,12 @@ private sealed interface WordPreviewPhase {
     data class Error(val message: String) : WordPreviewPhase
 }
 
-/**
- * Holds the final .docx temp file served to the WebView (the OMML-preprocessed copy when
- * generated, otherwise the original download); deletes it on retry / file change / dispose.
- */
+/** Holds the cached .docx file served to the WebView; the LibraryPreviewCache owns its lifecycle. */
 private class WordTempFile {
     var file: File? = null
 
-    fun delete() {
-        val f = file
+    fun clear() {
         file = null
-        if (f != null) runCatching { f.delete() }
     }
 }
 
@@ -81,6 +80,8 @@ fun CloudWordPreviewContent(
     file: LibraryFile,
     state: CloudLibraryState,
     modifier: Modifier = Modifier,
+    onOutline: (List<OutlineEntry>) -> Unit = {},
+    scrollRequest: WordOutlineScrollRequest? = null,
 ) {
     var retry by remember(file.id) { mutableIntStateOf(0) }
     var phase by remember(file.id) { mutableStateOf<WordPreviewPhase>(WordPreviewPhase.Downloading) }
@@ -88,23 +89,24 @@ fun CloudWordPreviewContent(
     val holder = remember(file.id) { WordTempFile() }
 
     DisposableEffect(file.id, retry) {
-        onDispose { holder.delete() }
+        onDispose { holder.clear() }
     }
 
     LaunchedEffect(file.id, retry) {
         phase = WordPreviewPhase.Downloading
         docxFile = null
-        holder.delete()
+        holder.clear()
+        onOutline(emptyList())
         try {
             val f = state.prepareWordPreview(file)
             holder.file = f
             docxFile = f
             phase = WordPreviewPhase.Rendering
         } catch (e: CancellationException) {
-            holder.delete()
+            holder.clear()
             throw e
         } catch (e: Exception) {
-            holder.delete()
+            holder.clear()
             phase = WordPreviewPhase.Error(e.toLibraryMessage().ifBlank { "Failed to load Word document" })
         }
     }
@@ -113,13 +115,13 @@ fun CloudWordPreviewContent(
         if (phase == WordPreviewPhase.Rendering) {
             delay(RENDER_TIMEOUT_MS)
             if (phase == WordPreviewPhase.Rendering) {
-                holder.delete()
+                holder.clear()
                 phase = WordPreviewPhase.Error("Rendering timed out. Retry or download the document.")
             }
         }
     }
 
-    Box(modifier.fillMaxWidth().background(Color(0xFFE8EAED))) {
+    Box(modifier.fillMaxWidth().background(Color(0xFFEFE8D4))) {
         when (val p = phase) {
             WordPreviewPhase.Downloading -> CloudLoadingBox(Modifier.fillMaxSize(), hint = "Downloading document...")
             is WordPreviewPhase.Error -> CloudErrorBox(Modifier.fillMaxSize(), p.message) {
@@ -133,6 +135,8 @@ fun CloudWordPreviewContent(
                         WordWebView(
                             docxFile = f,
                             modifier = Modifier.fillMaxSize(),
+                            onOutline = onOutline,
+                            scrollRequest = scrollRequest,
                             onReady = { sections ->
                                 phase = if (sections > 0) {
                                     WordPreviewPhase.Ready
@@ -168,11 +172,14 @@ private fun WordWebView(
     docxFile: File,
     onReady: (Int) -> Unit,
     onError: (String) -> Unit,
+    onOutline: (List<OutlineEntry>) -> Unit,
+    scrollRequest: WordOutlineScrollRequest?,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val readyState = rememberUpdatedState(onReady)
     val errorState = rememberUpdatedState(onError)
+    val outlineState = rememberUpdatedState(onOutline)
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
     val webView = remember(docxFile.absolutePath) {
@@ -190,6 +197,7 @@ private fun WordWebView(
                 builtInZoomControls = true
                 displayZoomControls = false
                 setSupportZoom(true)
+                textZoom = 100
                 useWideViewPort = true
                 loadWithOverviewMode = true
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
@@ -207,11 +215,18 @@ private fun WordWebView(
                     mainHandler = mainHandler,
                     onReady = { sections -> readyState.value(sections) },
                     onError = { message -> errorState.value(message) },
+                    onOutline = { items -> outlineState.value(items) },
                 ),
                 "AndroidWordPreview",
             )
             loadUrl(WORD_PREVIEW_URL)
         }
+    }
+
+    LaunchedEffect(webView, scrollRequest) {
+        val request = scrollRequest ?: return@LaunchedEffect
+        val script = WordOutlineJson.scrollScript(request.id) ?: return@LaunchedEffect
+        webView.evaluateJavascript(script, null)
     }
 
     DisposableEffect(webView) {
@@ -228,11 +243,12 @@ private fun WordWebView(
     AndroidView(factory = { webView }, modifier = modifier)
 }
 
-/** Minimal JS bridge exposing only onReady / onError, posted back to the main thread. */
+/** Minimal JS bridge exposing only onReady / onOutline / onError, posted back to the main thread. */
 class WordPreviewBridge(
     private val mainHandler: Handler,
     private val onReady: (Int) -> Unit,
     private val onError: (String) -> Unit,
+    private val onOutline: (List<OutlineEntry>) -> Unit = {},
 ) {
     @JavascriptInterface
     fun onReady(json: String?) {
@@ -244,6 +260,12 @@ class WordPreviewBridge(
     fun onError(message: String?) {
         val msg = message?.takeIf { it.isNotBlank() } ?: "Failed to render Word document"
         mainHandler.post { onError(msg) }
+    }
+
+    @JavascriptInterface
+    fun onOutline(json: String?) {
+        val items = WordOutlineJson.parse(json)
+        mainHandler.post { onOutline(items) }
     }
 }
 

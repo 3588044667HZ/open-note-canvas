@@ -53,6 +53,9 @@ data class CloudDownloadState(
 class CloudLibraryController(val app: AppController) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
+    /** Persistent preview cache under the app data directory (`<home>/library-cache`). */
+    val previewCache: LibraryPreviewCache = LibraryPreviewCache(app.paths.libraryCacheDir)
+
     private val streamHttp: HttpClient = HttpClient(CIO) {
         install(HttpTimeout) {
             requestTimeoutMillis = 600_000
@@ -422,11 +425,14 @@ class CloudLibraryController(val app: AppController) {
         fileId: String,
         download: Boolean,
         dest: File,
+        maxBytes: Long? = null,
+        tooLargeMessage: String? = null,
         onProgress: (Long, Long) -> Unit,
     ) {
         dest.parentFile?.mkdirs()
         val response = LibraryApi.content(base, token, fileId, download = download, httpClient = streamHttp)
         val total = response.headers[HttpHeaders.ContentLength]?.toLongOrNull() ?: -1L
+        if (maxBytes != null && total > maxBytes) throw previewTooLarge(maxBytes, tooLargeMessage)
         val channel = response.bodyAsChannel()
         var written = 0L
         BufferedOutputStream(FileOutputStream(dest)).use { out ->
@@ -435,6 +441,7 @@ class CloudLibraryController(val app: AppController) {
                 val n = channel.readAvailable(buf, 0, buf.size)
                 if (n == -1) break
                 if (n > 0) {
+                    if (maxBytes != null && written + n > maxBytes) throw previewTooLarge(maxBytes, tooLargeMessage)
                     out.write(buf, 0, n)
                     written += n
                     onProgress(written, total)
@@ -443,16 +450,23 @@ class CloudLibraryController(val app: AppController) {
         }
     }
 
+    private fun previewTooLarge(maxBytes: Long, tooLargeMessage: String?): CloudPreviewTooLargeException =
+        CloudPreviewTooLargeException(
+            tooLargeMessage ?: "File is too large to preview online (over ${maxBytes / (1024 * 1024)} MB). Please download it instead.",
+        )
+
     /** Streams file content to [dest] (never buffers the whole file in memory). */
     suspend fun downloadToFile(
         fileId: String,
         dest: File,
         download: Boolean = true,
+        maxBytes: Long? = null,
+        tooLargeMessage: String? = null,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
     ) {
         withContext(Dispatchers.IO) {
             try {
-                withApi { b, t -> streamContentToFile(b, t, fileId, download, dest, onProgress) }
+                withApi { b, t -> streamContentToFile(b, t, fileId, download, dest, maxBytes, tooLargeMessage, onProgress) }
             } catch (e: Throwable) {
                 runCatching { if (dest.exists()) dest.delete() }
                 throw e
@@ -496,15 +510,22 @@ class CloudLibraryController(val app: AppController) {
         fileId: String,
         maxBytes: Long = com.opennote.canvas.core.LibraryLimits.MAX_PREVIEW_BYTES,
         onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ): ByteArray = fetchPreviewBytesBounded(fileId, maxBytes, truncate = false, onProgress = onProgress)
+
+    /**
+     * Streams preview bytes up to [maxBytes]. Strict mode throws [CloudPreviewTooLargeException]
+     * when the file exceeds the cap; with [truncate] the first [maxBytes] bytes are returned.
+     */
+    private suspend fun fetchPreviewBytesBounded(
+        fileId: String,
+        maxBytes: Long,
+        truncate: Boolean,
+        onProgress: (Long, Long) -> Unit,
     ): ByteArray = withContext(Dispatchers.IO) {
         withApi { b, t ->
             val response = LibraryApi.content(b, t, fileId, download = false, httpClient = streamHttp)
             val total = response.headers[HttpHeaders.ContentLength]?.toLongOrNull() ?: -1L
-            if (total > maxBytes) {
-                throw CloudPreviewTooLargeException(
-                    "File is too large to preview online (over ${maxBytes / (1024 * 1024)} MB). Please download it instead.",
-                )
-            }
+            if (!truncate && total > maxBytes) throw previewTooLarge(maxBytes, null)
             val channel = response.bodyAsChannel()
             val out = ByteArrayOutputStream()
             val buf = ByteArray(64 * 1024)
@@ -513,18 +534,106 @@ class CloudLibraryController(val app: AppController) {
                 val n = channel.readAvailable(buf, 0, buf.size)
                 if (n == -1) break
                 if (n > 0) {
-                    written += n
-                    if (written > maxBytes) {
-                        throw CloudPreviewTooLargeException(
-                            "File is too large to preview online (over ${maxBytes / (1024 * 1024)} MB). Please download it instead.",
-                        )
+                    val remaining = maxBytes - written
+                    if (n > remaining) {
+                        if (!truncate) throw previewTooLarge(maxBytes, null)
+                        if (remaining > 0L) {
+                            out.write(buf, 0, remaining.toInt())
+                            written += remaining
+                            onProgress(written, total)
+                        }
+                        break
                     }
                     out.write(buf, 0, n)
+                    written += n
                     onProgress(written, total)
                 }
             }
             out.toByteArray()
         }
+    }
+
+    /**
+     * Returns a persistent cached copy of a Cloud Library preview file, downloading it on miss.
+     * Cache freshness follows [com.opennote.canvas.core.LibraryCachePolicy.isFresh] using the
+     * server's `LibraryFile.updatedAt` (plus sha256/size guards, kind and pipeline version).
+     * A hit returns immediately without touching the network or deleting the cached file.
+     */
+    suspend fun cachedPreviewFile(
+        file: LibraryFile,
+        kind: String,
+        pipeline: String,
+        ext: String,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+        maxBytes: Long? = null,
+        tooLargeMessage: String? = null,
+    ): File = withContext(Dispatchers.IO) {
+        if (maxBytes != null && file.size > maxBytes) throw previewTooLarge(maxBytes, tooLargeMessage)
+        previewCache.getOrPutFile(file, kind, pipeline, ext) { part ->
+            recordOpenQuietly(file.id)
+            downloadToFile(
+                fileId = file.id,
+                dest = part,
+                download = false,
+                maxBytes = maxBytes,
+                tooLargeMessage = tooLargeMessage,
+                onProgress = onProgress,
+            )
+        }
+    }
+
+    /**
+     * Returns cached preview bytes (Word/PPTX/TXT/Markdown). Hits read the cached data file without
+     * any network call; misses fetch via the streaming preview endpoint (recording `/open`) and
+     * store the bytes atomically. [maxBytes] and truncation semantics match [fetchPreviewBytes].
+     */
+    suspend fun cachedPreviewBytes(
+        file: LibraryFile,
+        kind: String,
+        maxBytes: Int,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ): ByteArray = cachedPreviewBytesBounded(
+        file = file,
+        kind = kind,
+        maxBytes = maxBytes,
+        pipeline = previewPipelineFor(kind),
+        ext = previewExtFor(kind),
+        truncate = false,
+        onProgress = onProgress,
+    )
+
+    /** Extended variant of [cachedPreviewBytes] with explicit pipeline/ext and optional truncation. */
+    suspend fun cachedPreviewBytes(
+        file: LibraryFile,
+        kind: String,
+        maxBytes: Int,
+        pipeline: String,
+        ext: String,
+        truncate: Boolean = false,
+        onProgress: (Long, Long) -> Unit = { _, _ -> },
+    ): ByteArray = cachedPreviewBytesBounded(file, kind, maxBytes, pipeline, ext, truncate, onProgress)
+
+    private suspend fun cachedPreviewBytesBounded(
+        file: LibraryFile,
+        kind: String,
+        maxBytes: Int,
+        pipeline: String,
+        ext: String,
+        truncate: Boolean,
+        onProgress: (Long, Long) -> Unit,
+    ): ByteArray = withContext(Dispatchers.IO) {
+        val hit = previewCache.lookup(file, kind, pipeline, ext)
+        if (hit != null) {
+            val cached = runCatching { hit.readBytes() }.getOrNull()
+            if (cached != null && cached.isNotEmpty()) return@withContext cached
+            previewCache.invalidate(file.id)
+        }
+        recordOpenQuietly(file.id)
+        val bytes = fetchPreviewBytesBounded(file.id, maxBytes.toLong(), truncate, onProgress)
+        if (bytes.isNotEmpty()) {
+            runCatching { previewCache.storeBytes(file, kind, pipeline, ext, bytes) }
+        }
+        bytes
     }
 
     /** Downloads preview content (e.g. PDF) to a temp file; returns when fully written. */

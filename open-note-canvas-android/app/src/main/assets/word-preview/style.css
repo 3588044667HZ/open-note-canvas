@@ -3,14 +3,15 @@ html, body {
   padding: 0;
   width: 100%;
   min-height: 100%;
-  background: #e8eaed;
+  background: #EFE8D4;
   -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
 }
 
 body {
   overflow-x: hidden;
   font-family: -apple-system, "Segoe UI", Roboto, "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
-  color: #1f2328;
+  color: #352e25;
 }
 
 #content {
@@ -21,35 +22,113 @@ body {
 
 #content .docx-wrapper {
   display: block !important;
+  width: 100% !important;
+  box-sizing: border-box !important;
   background: transparent !important;
-  padding: 8px 0 !important;
+  padding: 8px 8px 0 8px !important;
   margin: 0 !important;
-  width: auto;
+  overflow: visible !important;
 }
 
 #content .docx-wrapper > section.docx {
-  margin: 0 auto 12px auto !important;
-  background: #ffffff !important;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28), 0 0 1px rgba(0, 0, 0, 0.18) !important;
-  max-width: none !important;
+  display: flex !important;
+  flex-flow: column nowrap !important;
+  box-sizing: border-box !important;
+  align-items: stretch !important;
+  color: #352e25;
+  border-radius: 10px !important;
+  overflow: visible !important;
   overflow-wrap: anywhere;
-  word-break: break-word;
-  box-sizing: border-box;
-  color: #1f2328;
 }
 
-#content .docx-wrapper > section.docx:last-child {
+#content section.docx > article,
+#content section.docx > header,
+#content section.docx > footer {
+  min-width: 0 !important;
+  max-width: 100% !important;
+  width: 100% !important;
+  box-sizing: border-box !important;
+}
+
+#content section.docx > article {
+  column-count: 1 !important;
+}
+
+#content section.docx > header,
+#content section.docx > footer {
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+  min-height: 0 !important;
+}
+
+#content section.docx > header {
+  border-bottom: 1px solid rgba(31, 35, 40, 0.10);
+  padding-bottom: 4px;
   margin-bottom: 8px !important;
 }
 
-#content section.docx table {
+#content section.docx > footer {
+  border-top: 1px solid rgba(31, 35, 40, 0.10);
+  margin-top: 14px !important;
+  padding-top: 6px;
+}
+
+#content section.docx > article > * {
   max-width: 100% !important;
+  box-sizing: border-box !important;
+}
+
+#content section.docx .docx-lazy-chunk {
+  display: block;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 420px;
+}
+
+#content section.docx .docx-lazy-chunk > * {
+  max-width: 100% !important;
+  box-sizing: border-box !important;
+}
+
+#content section.docx table {
+  max-width: 100%;
+  box-sizing: border-box;
 }
 
 #content section.docx table td,
 #content section.docx table th {
   overflow-wrap: anywhere;
-  word-break: break-word;
+  word-break: normal;
+  box-sizing: border-box;
+  padding: 4px 6px;
+}
+
+#content section.docx table p {
+  margin: 0 !important;
+  min-height: 1em;
+}
+
+#content section.docx .docx-table-scroll {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  margin: 8px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  touch-action: pan-x pan-y;
+  padding-bottom: 2px;
+  box-sizing: border-box;
+  background: linear-gradient(to left, rgba(31, 35, 40, 0.14), rgba(31, 35, 40, 0) 16px) right center / 16px 100% no-repeat;
+}
+
+#content section.docx .docx-table-scroll.at-end {
+  background: none;
+}
+
+#content section.docx .docx-table-scroll > table {
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
 }
 
 #content section.docx img {
@@ -57,10 +136,53 @@ body {
   height: auto !important;
 }
 
+#content section.docx svg {
+  max-width: 100% !important;
+  height: auto !important;
+}
+
+#content section.docx pre {
+  white-space: pre-wrap !important;
+  overflow-wrap: anywhere;
+}
+
 #content section.docx a {
   color: inherit;
   text-decoration: underline;
   pointer-events: none;
+}
+
+#content section.docx a.docx-toc-line {
+  display: flex;
+  align-items: baseline;
+  width: 100%;
+  max-width: 100%;
+  gap: 4px;
+  text-decoration: none !important;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
+}
+
+#content section.docx .docx-toc-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+#content section.docx .docx-toc-leader {
+  flex: 1 1 auto;
+  min-width: 12px;
+  height: 0;
+  border-bottom: 1px dotted currentColor;
+  opacity: 0.65;
+  transform: translateY(-0.22em);
+  overflow: hidden;
+}
+
+#content section.docx .docx-toc-page {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  padding-left: 2px;
 }
 
 .status {
@@ -76,7 +198,7 @@ body {
   padding: 24px;
   box-sizing: border-box;
   text-align: center;
-  background: #e8eaed;
+  background: #EFE8D4;
   color: #4a5058;
   font-size: 15px;
   line-height: 1.5;

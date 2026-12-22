@@ -40,16 +40,22 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -63,10 +69,13 @@ import com.opennote.canvas.library.MarkdownEditorMode
 import com.opennote.canvas.library.MarkdownEditorPhase
 import com.opennote.canvas.library.MarkdownEditorState
 import com.opennote.canvas.library.MarkdownEditorUiState
+import com.opennote.canvas.library.MarkdownOutline
 import com.opennote.canvas.library.MarkdownTool
+import com.opennote.canvas.library.OutlineEntry
 import com.opennote.canvas.library.PreviewFullscreen
 import com.opennote.canvas.library.toLibraryMessage
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 private val EditorFullscreenControlBackground = Color(0xD9101418)
 
@@ -101,15 +110,28 @@ fun MarkdownEditorOverlay(
     }
     val editScroll = rememberScrollState()
     val previewListState = rememberLazyListState()
+    val editorFocus = remember { FocusRequester() }
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val editLineHeightPx = with(density) { 20.sp.toPx() }
+    val editTopPaddingPx = with(density) { 10.dp.toPx() }
     var dialog by remember { mutableStateOf<MarkdownEditorDialog?>(null) }
+    var outlineOpen by remember(file.id) { mutableStateOf(false) }
+    var previewScrollNonce by remember(file.id) { mutableIntStateOf(0) }
+    var previewScrollRequest by remember(file.id) { mutableStateOf<MarkdownScrollRequest?>(null) }
     val ui = editor.ui
+    val outlineEntries = remember(outlineOpen, editor.text) {
+        if (outlineOpen) MarkdownOutline.parse(editor.text) else emptyList()
+    }
 
     val closeEditor: () -> Unit = {
         restoreActivitySystemBars(activity)
         onClose()
     }
     val requestBack: () -> Unit = {
-        if (dialog != null) {
+        if (outlineOpen) {
+            outlineOpen = false
+        } else if (dialog != null) {
             dialog = null
         } else {
             val st = editor.ui
@@ -118,6 +140,26 @@ fun MarkdownEditorOverlay(
                 editor.dirty -> dialog = MarkdownEditorDialog.UNSAVED
                 else -> closeEditor()
             }
+        }
+    }
+    val selectOutlineEntry: (OutlineEntry) -> Unit = { entry ->
+        val headingIndex = outlineEntries.indexOfFirst { it.id == entry.id }
+        val mode = ui.mode
+        val phase = ui.phase
+        outlineOpen = false
+        if (mode == MarkdownEditorMode.EDIT && phase == MarkdownEditorPhase.READY) {
+            val text = editor.text
+            val offset = (entry.offset ?: 0).coerceIn(0, text.length)
+            editor.onTextChange(TextFieldValue(text, selection = TextRange(offset)))
+            runCatching { editorFocus.requestFocus() }
+            val line = entry.line ?: 0
+            scope.launch {
+                val target = ((line - 1).coerceAtLeast(0) * editLineHeightPx + editTopPaddingPx).toInt()
+                editScroll.animateScrollTo(target.coerceIn(0, editScroll.maxValue))
+            }
+        } else if (mode == MarkdownEditorMode.PREVIEW && headingIndex >= 0) {
+            previewScrollNonce++
+            previewScrollRequest = MarkdownScrollRequest(headingIndex = headingIndex, nonce = previewScrollNonce)
         }
     }
 
@@ -165,6 +207,7 @@ fun MarkdownEditorOverlay(
                             ui = ui,
                             onBack = { requestBack() },
                             onFullscreen = { editor.setFullscreen(true) },
+                            onOutline = { outlineOpen = true },
                         )
                     } else {
                         Spacer(Modifier.fillMaxWidth().statusBarsPadding().height(52.dp))
@@ -189,11 +232,26 @@ fun MarkdownEditorOverlay(
                         state = state,
                         editScroll = editScroll,
                         previewListState = previewListState,
+                        editorFocus = editorFocus,
+                        previewScrollRequest = previewScrollRequest,
+                        onPreviewScrollHandled = { previewScrollRequest = null },
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                     )
                 }
                 if (PreviewFullscreen.floatingControlsVisible(ui.fullscreen)) {
-                    MarkdownFullscreenControls(editor = editor, ui = ui)
+                    MarkdownFullscreenControls(
+                        editor = editor,
+                        ui = ui,
+                        onOutline = { outlineOpen = true },
+                    )
+                }
+                if (outlineOpen) {
+                    DocumentOutlineDrawer(
+                        entries = outlineEntries,
+                        loading = ui.phase == MarkdownEditorPhase.LOADING,
+                        onDismiss = { outlineOpen = false },
+                        onSelect = selectOutlineEntry,
+                    )
                 }
             }
         }
@@ -269,6 +327,7 @@ private fun MarkdownEditorTopBar(
     ui: MarkdownEditorUiState,
     onBack: () -> Unit,
     onFullscreen: () -> Unit,
+    onOutline: () -> Unit,
 ) {
     Column(
         Modifier
@@ -336,6 +395,17 @@ private fun MarkdownEditorTopBar(
                 selected = ui.mode == MarkdownEditorMode.PREVIEW,
                 enabled = ui.ready,
             ) { editor.setMode(MarkdownEditorMode.PREVIEW) }
+            Spacer(Modifier.width(4.dp))
+            TextButton(
+                onClick = onOutline,
+                enabled = ui.ready,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                modifier = Modifier.height(30.dp),
+            ) {
+                BiIcon(Bi.LIST_NESTED, contentDescription = "Outline", size = 15.sp)
+                Spacer(Modifier.width(3.dp))
+                Text("Outline", fontSize = 12.sp, maxLines = 1)
+            }
             Spacer(Modifier.width(8.dp))
             Text(
                 text = editorStatusText(ui, editor.dirty, editor.text.length),
@@ -394,6 +464,7 @@ private fun EditorModeTab(
 private fun MarkdownFullscreenControls(
     editor: MarkdownEditorState,
     ui: MarkdownEditorUiState,
+    onOutline: () -> Unit,
 ) {
     val controlColors = ButtonDefaults.textButtonColors(
         contentColor = Color.White,
@@ -478,6 +549,22 @@ private fun MarkdownFullscreenControls(
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                     modifier = Modifier.height(36.dp),
                 ) { Text(if (ui.saving) "Saving…" else "Save", fontSize = 12.sp, maxLines = 1) }
+                TextButton(
+                    onClick = onOutline,
+                    enabled = ui.ready,
+                    colors = controlColors,
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                    modifier = Modifier.height(36.dp),
+                ) {
+                    BiIcon(
+                        icon = Bi.LIST_NESTED,
+                        contentDescription = "Outline",
+                        tint = if (ui.ready) Color.White else Color.White.copy(alpha = 0.38f),
+                        size = 15.sp,
+                    )
+                    Spacer(Modifier.width(3.dp))
+                    Text("Outline", fontSize = 12.sp, maxLines = 1)
+                }
             }
         }
     }
@@ -545,6 +632,9 @@ private fun MarkdownEditorBody(
     state: CloudLibraryState,
     editScroll: androidx.compose.foundation.ScrollState,
     previewListState: LazyListState,
+    editorFocus: FocusRequester,
+    previewScrollRequest: MarkdownScrollRequest?,
+    onPreviewScrollHandled: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Box(modifier) {
@@ -572,16 +662,19 @@ private fun MarkdownEditorBody(
                             .fillMaxSize()
                             .background(MaterialTheme.colorScheme.surface)
                             .verticalScroll(editScroll)
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
                     ) {
                         BasicTextField(
                             value = editor.value,
                             onValueChange = { editor.onTextChange(it) },
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 320.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 320.dp)
+                                .focusRequester(editorFocus),
                             textStyle = TextStyle(
                                 fontFamily = FontFamily.Monospace,
-                                fontSize = 14.sp,
-                                lineHeight = 21.sp,
+                                fontSize = 13.5.sp,
+                                lineHeight = 20.sp,
                                 color = MaterialTheme.colorScheme.onSurface,
                             ),
                             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
@@ -592,6 +685,8 @@ private fun MarkdownEditorBody(
                     markdown = editor.text,
                     modifier = Modifier.fillMaxSize(),
                     state = previewListState,
+                    scrollRequest = previewScrollRequest,
+                    onScrollRequestHandled = onPreviewScrollHandled,
                 )
             }
         }

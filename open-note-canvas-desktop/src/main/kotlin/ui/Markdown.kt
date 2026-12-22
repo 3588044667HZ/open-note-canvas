@@ -2,6 +2,7 @@ package ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,6 +13,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -56,14 +59,12 @@ fun isSafeHttpUrl(url: String): Boolean {
 
 /** Lightweight, safe, read-only Markdown parser. Raw HTML is never interpreted; it is shown literally. */
 object MdParser {
-    private val headingRe = Regex("""^ {0,3}(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$""")
     private val hrRe = Regex("""^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$""")
     private val listRe = Regex("""^([ \t]*)([-*+]|\d+[.)])[ \t]+(.*)$""")
     private val quoteRe = Regex("""^ {0,3}>[ \t]?(.*)$""")
 
     private fun fenceMarker(trimmed: String): Pair<String, String>? = when {
-        trimmed.startsWith("```") -> "```" to trimmed.drop(3).trim()
-        trimmed.startsWith("~~~") -> "~~~" to trimmed.drop(3).trim()
+        markdownFenceMarker(trimmed) != null -> markdownFenceMarker(trimmed)!! to trimmed.drop(3).trim()
         else -> null
     }
 
@@ -102,9 +103,9 @@ object MdParser {
                 i++
                 continue
             }
-            val heading = headingRe.find(line)
+            val heading = parseMarkdownAtxHeading(line)
             if (heading != null) {
-                blocks.add(MdBlock.Heading(heading.groupValues[1].length, heading.groupValues[2].trim()))
+                if (heading.title.isNotEmpty()) blocks.add(MdBlock.Heading(heading.level, heading.title))
                 i++
                 continue
             }
@@ -154,11 +155,20 @@ object MdParser {
                 continue
             }
             val para = mutableListOf<String>()
+            var setextLevel: Int? = null
             while (i < n) {
                 val cur = lines[i]
                 val t = cur.trim()
                 if (t.isEmpty()) break
-                if (fenceMarker(t) != null || hrRe.matches(cur) || headingRe.containsMatchIn(cur) ||
+                if (para.isNotEmpty()) {
+                    val setext = markdownSetextUnderlineLevel(cur)
+                    if (setext != null) {
+                        setextLevel = setext
+                        i++
+                        break
+                    }
+                }
+                if (fenceMarker(t) != null || hrRe.matches(cur) || parseMarkdownAtxHeading(cur) != null ||
                     quoteRe.containsMatchIn(cur) || listRe.containsMatchIn(cur)
                 ) break
                 para.add(t)
@@ -166,6 +176,9 @@ object MdParser {
             }
             if (para.isEmpty()) {
                 i++
+            } else if (setextLevel != null) {
+                val title = para.joinToString("\n").trim()
+                if (title.isNotEmpty()) blocks.add(MdBlock.Heading(setextLevel, title))
             } else {
                 blocks.add(MdBlock.Paragraph(para.joinToString("\n")))
             }
@@ -349,14 +362,24 @@ object MdParser {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun MarkdownView(markdown: String, modifier: Modifier = Modifier, horizontalPadding: Dp = 0.dp) {
+fun MarkdownView(
+    markdown: String,
+    modifier: Modifier = Modifier,
+    horizontalPadding: Dp = 0.dp,
+    headingRequesters: List<BringIntoViewRequester>? = null,
+) {
     val blocks = remember(markdown) { MdParser.parse(markdown) }
+    val headingOrdinals = remember(blocks) {
+        var next = 0
+        IntArray(blocks.size) { idx -> if (blocks[idx] is MdBlock.Heading) next++ else -1 }
+    }
     Column(
         modifier = modifier,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        blocks.forEach { block ->
+        blocks.forEachIndexed { blockIdx, block ->
             when (block) {
                 is MdBlock.Heading -> {
                     val size = when (block.level) {
@@ -368,13 +391,17 @@ fun MarkdownView(markdown: String, modifier: Modifier = Modifier, horizontalPadd
                         else -> 14.sp
                     }
                     val inline = remember(block.text) { MdParser.parseInline(block.text) }
+                    val requester = headingRequesters?.getOrNull(headingOrdinals[blockIdx])
                     Text(
                         text = inline.text,
                         fontSize = size,
                         fontWeight = FontWeight.Bold,
                         color = InkSlate,
                         lineHeight = (size.value * 1.35f).sp,
-                        modifier = Modifier.padding(start = horizontalPadding).padding(top = if (block.level <= 2) 8.dp else 2.dp),
+                        modifier = Modifier
+                            .padding(start = horizontalPadding)
+                            .padding(top = if (block.level <= 2) 8.dp else 2.dp)
+                            .then(if (requester != null) Modifier.bringIntoViewRequester(requester) else Modifier),
                     )
                 }
                 is MdBlock.Paragraph -> {

@@ -1029,7 +1029,6 @@ class AppState(context: Context) {
         pdfImportFileId = file.id
         pdfImportProgress = "Downloading PDF..."
         scope.launch {
-            var tempPdf: File? = null
             var tempDir: File? = null
             var createdNotebookId: String? = null
             val lastPct = AtomicInteger(-1)
@@ -1044,7 +1043,6 @@ class AppState(context: Context) {
                         }
                     }
                 }
-                tempPdf = pdf
 
                 pdfImportProgress = "Rendering pages..."
                 val baseMillis = System.currentTimeMillis()
@@ -1122,7 +1120,6 @@ class AppState(context: Context) {
                 pdfImporting = false
                 pdfImportFileId = null
                 pdfImportProgress = null
-                tempPdf?.let { f -> runCatching { f.delete() } }
                 tempDir?.let { d ->
                     runCatching { d.listFiles()?.forEach { it.delete() } }
                     runCatching { d.delete() }

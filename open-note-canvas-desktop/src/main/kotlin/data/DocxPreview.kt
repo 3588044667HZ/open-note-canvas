@@ -49,6 +49,7 @@ sealed interface DocxBlock {
         val spacingAfterTwips: Int = 0,
         val listPrefix: String? = null,
         val images: List<DocxImage> = emptyList(),
+        val isTocEntry: Boolean = false,
     ) : DocxBlock {
         val text: String get() = runs.joinToString("") { it.text }
         val isEmpty: Boolean get() = runs.none { it.text.isNotBlank() } && images.isEmpty()
@@ -92,6 +93,7 @@ object DocxPreview {
     const val EMPTY_MESSAGE: String = "(Empty document)"
 
     private val headingRe = Regex("""(?:heading|标题|標題)\s*([1-6])""", RegexOption.IGNORE_CASE)
+    private val tocStyleRe = Regex("""(?:^|\s)(?:toc|目录|目錄)\s*[1-9](?:\s|$)""", RegexOption.IGNORE_CASE)
     private val mathTextRe = Regex("""<m:t(?:\s[^>]*)?>(.*?)</m:t>""", RegexOption.DOT_MATCHES_ALL)
     private val xmlEntityRe = Regex("""&(#x[0-9a-fA-F]+|#[0-9]+|lt|gt|amp|quot|apos);""")
 
@@ -243,6 +245,7 @@ object DocxPreview {
         val ilvl = runCatching { p.numIlvl?.toInt() }.getOrNull() ?: 0
         val numFmt = runCatching { p.numFmt }.getOrNull()
         val styleKey = listOfNotNull(styleId, sName).joinToString(" ").lowercase()
+        val tocEntryStyle = !inTable && tocStyleRe.containsMatchIn(styleKey)
         val listPrefix = if (inTable) null else numberer.prefixFor(numId, ilvl, numFmt, styleKey)
         val listIndent = if (listPrefix != null && rawIndent == 0) numberer.indentTwips(numId, ilvl) else 0
 
@@ -255,6 +258,7 @@ object DocxPreview {
             spacingAfterTwips = runCatching { p.spacingAfter }.getOrDefault(0).coerceAtLeast(0),
             listPrefix = listPrefix,
             images = images,
+            isTocEntry = tocEntryStyle,
         )
     }
 

@@ -222,6 +222,7 @@ fun PdfAnnotationReaderDialog(
 private class ReaderChromeState {
     var panelOpen by mutableStateOf(true)
     var panelTab by mutableStateOf(ReaderPanelTab.ANNOTATIONS)
+    var outlineDrawerOpen by mutableStateOf(false)
 }
 
 private fun clearFullscreenWindow(window: java.awt.Window?) {
@@ -300,7 +301,15 @@ private fun PdfReaderContent(
                 if (ev.type == KeyEventType.KeyDown) {
                     when {
                         ev.key == Key.Escape && fullscreen -> {
-                            onToggleFullscreen()
+                            if (chrome.outlineDrawerOpen) {
+                                chrome.outlineDrawerOpen = false
+                            } else {
+                                onToggleFullscreen()
+                            }
+                            true
+                        }
+                        ev.key == Key.Escape && chrome.outlineDrawerOpen -> {
+                            chrome.outlineDrawerOpen = false
                             true
                         }
                         ev.key == Key.F11 -> {
@@ -327,17 +336,18 @@ private fun PdfReaderContent(
             },
         color = Color.White,
     ) {
-        if (fullscreen) {
-            Box(Modifier.fillMaxSize().background(CanvasBg)) {
-                ReaderStageHost(
-                    state = state,
-                    onDismiss = onDismiss,
-                    onNoteClick = { x, y -> noteDraft = NoteDraft(state.pageIndex, x, y) },
-                    fullscreen = true,
-                )
-                ReaderFullscreenOverlay(state = state, onExitFullscreen = onToggleFullscreen)
-            }
-        } else {
+        Box(Modifier.fillMaxSize()) {
+            if (fullscreen) {
+                Box(Modifier.fillMaxSize().background(CanvasBg)) {
+                    ReaderStageHost(
+                        state = state,
+                        onDismiss = onDismiss,
+                        onNoteClick = { x, y -> noteDraft = NoteDraft(state.pageIndex, x, y) },
+                        fullscreen = true,
+                    )
+                    ReaderFullscreenOverlay(state = state, onExitFullscreen = onToggleFullscreen)
+                }
+            } else {
             Column(Modifier.fillMaxSize()) {
             // ---------------------------------------------------- title bar
             Row(
@@ -361,6 +371,11 @@ private fun PdfReaderContent(
                         style = MaterialTheme.typography.bodySmall,
                         color = MutedText,
                     )
+                }
+                OutlinedButton(onClick = { chrome.outlineDrawerOpen = true }) {
+                    BiIcon(Bi.LIST, contentDescription = null, tint = InkBlue, size = 15.sp)
+                    Spacer(Modifier.width(5.dp))
+                    Text("Outline")
                 }
                 OutlinedButton(onClick = { state.undo() }, enabled = state.canUndo) {
                     Text("Undo")
@@ -585,6 +600,21 @@ private fun PdfReaderContent(
                     )
                 }
             }
+            }
+            }
+            if (chrome.outlineDrawerOpen) {
+                val outlineRows = flattenPdfOutline(state.outline)
+                DocumentOutlineDrawer(
+                    entries = pdfOutlineDrawerEntries(state.outline),
+                    loading = state.outlineLoading,
+                    emptyHint = "This PDF has no built-in table of contents.",
+                    selectedIndex = outlineRows.indexOfFirst { it.entry.pageIndex == state.pageIndex }.takeIf { it >= 0 },
+                    onSelect = { index ->
+                        chrome.outlineDrawerOpen = false
+                        outlineRows.getOrNull(index)?.let { row -> state.goToPage(row.entry.pageIndex) }
+                    },
+                    onDismiss = { chrome.outlineDrawerOpen = false },
+                )
             }
         }
     }

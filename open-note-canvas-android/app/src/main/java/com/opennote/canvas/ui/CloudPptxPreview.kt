@@ -128,14 +128,12 @@ private sealed interface PptxPreviewPhase {
     data class Error(val message: String) : PptxPreviewPhase
 }
 
-/** Holds the downloaded .pptx temp file; deletes it on retry / file change / dispose. */
+/** Holds the cached .pptx file served to the WebView; the LibraryPreviewCache owns its lifecycle. */
 private class PptxTempFile {
     var file: File? = null
 
-    fun delete() {
-        val f = file
+    fun clear() {
         file = null
-        if (f != null) runCatching { f.delete() }
     }
 }
 
@@ -156,23 +154,23 @@ fun CloudPptxPreviewContent(
     val holder = remember(file.id) { PptxTempFile() }
 
     DisposableEffect(file.id, retry) {
-        onDispose { holder.delete() }
+        onDispose { holder.clear() }
     }
 
     LaunchedEffect(file.id, retry) {
         phase = PptxPreviewPhase.Downloading
         pptxFile = null
-        holder.delete()
+        holder.clear()
         try {
             val f = state.preparePptxPreview(file)
             holder.file = f
             pptxFile = f
             phase = PptxPreviewPhase.Rendering
         } catch (e: CancellationException) {
-            holder.delete()
+            holder.clear()
             throw e
         } catch (e: Exception) {
-            holder.delete()
+            holder.clear()
             phase = PptxPreviewPhase.Error(e.toLibraryMessage().ifBlank { "Failed to load presentation" })
         }
     }
@@ -181,13 +179,13 @@ fun CloudPptxPreviewContent(
         if (phase == PptxPreviewPhase.Rendering) {
             delay(PPTX_RENDER_TIMEOUT_MS)
             if (phase == PptxPreviewPhase.Rendering) {
-                holder.delete()
+                holder.clear()
                 phase = PptxPreviewPhase.Error("Rendering timed out. Retry or download the presentation.")
             }
         }
     }
 
-    Box(modifier.fillMaxWidth().background(Color(0xFFE8EAED))) {
+    Box(modifier.fillMaxWidth().background(Color(0xFFEFE8D4))) {
         when (val p = phase) {
             PptxPreviewPhase.Downloading -> CloudLoadingBox(Modifier.fillMaxSize(), hint = "Downloading presentation...")
             is PptxPreviewPhase.Error -> CloudErrorBox(Modifier.fillMaxSize(), p.message) {

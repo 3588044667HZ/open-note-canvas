@@ -44,11 +44,13 @@ class AppPaths(val home: File) {
     val pdfPagesFile = File(home, "pdf-pages.json")
     val activityFile = File(home, "recent.json")
     val tmpDir = File(home, "tmp")
+    val libraryCacheDir = File(home, "library-cache")
 
     fun ensure() {
         home.mkdirs()
         assetsDir.mkdirs()
         tmpDir.mkdirs()
+        libraryCacheDir.mkdirs()
     }
 
     fun assetFile(sha: String): File = File(assetsDir, sha)

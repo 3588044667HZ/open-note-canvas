@@ -27,7 +27,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -43,8 +45,12 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.opennote.canvas.library.MarkdownOutline
 
 internal const val CLOUD_MD_URL_TAG = "library_md_url"
+
+/** Request to scroll the read-only Markdown preview to the heading with ordinal [headingIndex]. */
+data class MarkdownScrollRequest(val headingIndex: Int, val nonce: Int = 0)
 
 /** Lightweight read-only Markdown block. */
 sealed interface CloudMdBlock {
@@ -183,7 +189,6 @@ private fun findClosing(s: String, openIndex: Int, open: Char, close: Char): Int
     return -1
 }
 
-private val HEADING_RE = Regex("^(#{1,6})\\s+(.*)$")
 private val HR_RE = Regex("^([-*_])(\\s*\\1){2,}$")
 private val UL_RE = Regex("^(\\s*)([-*+])\\s+(.*)$")
 private val OL_RE = Regex("^(\\s*)(\\d+)[.)]\\s+(.*)$")
@@ -224,14 +229,32 @@ internal fun parseCloudMarkdown(source: String, linkColor: Color): List<CloudMdB
             i++
             continue
         }
-        val heading = HEADING_RE.find(trimmed)
+        val heading = MarkdownOutline.parseAtxHeading(line)
         if (heading != null) {
             flushParagraph()
-            val level = heading.groupValues[1].length
-            val content = heading.groupValues[2].trim().trimEnd('#').trim()
-            blocks.add(CloudMdBlock.Heading(level, parseCloudMarkdownInline(content, linkColor)))
+            blocks.add(
+                CloudMdBlock.Heading(
+                    heading.first,
+                    parseCloudMarkdownInline(heading.second, linkColor),
+                ),
+            )
             i++
             continue
+        }
+        if (para.isNotEmpty()) {
+            val setextLevel = MarkdownOutline.parseSetextLevel(line)
+            if (setextLevel != null) {
+                val content = para.joinToString(" ").trim()
+                para.clear()
+                blocks.add(
+                    CloudMdBlock.Heading(
+                        setextLevel,
+                        parseCloudMarkdownInline(content, linkColor),
+                    ),
+                )
+                i++
+                continue
+            }
         }
         if (HR_RE.matches(trimmed)) {
             flushParagraph()
@@ -285,20 +308,58 @@ fun CloudMarkdownView(
     modifier: Modifier = Modifier,
     truncated: Boolean = false,
     state: LazyListState = rememberLazyListState(),
+    scrollRequest: MarkdownScrollRequest? = null,
+    onScrollRequestHandled: () -> Unit = {},
 ) {
     val linkColor = MaterialTheme.colorScheme.primary
     val blocks = remember(markdown, linkColor) { parseCloudMarkdown(markdown, linkColor) }
+    val headingBlockIndexes = remember(blocks) {
+        blocks.mapIndexedNotNull { index, block ->
+            if (block is CloudMdBlock.Heading && block.text.text.isNotBlank()) index else null
+        }
+    }
+    val handledState = rememberUpdatedState(onScrollRequestHandled)
+    LaunchedEffect(scrollRequest, headingBlockIndexes, truncated, markdown.isBlank()) {
+        val request = scrollRequest ?: return@LaunchedEffect
+        if (!markdown.isBlank()) {
+            val blockIndex = headingBlockIndexes.getOrNull(request.headingIndex)
+            if (blockIndex != null) {
+                state.scrollToItem(blockIndex + if (truncated) 1 else 0)
+            }
+        }
+        handledState.value()
+    }
     if (markdown.isBlank()) {
         Box(modifier, contentAlignment = Alignment.Center) {
             Text("Empty document", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         return
     }
+    val typography = MaterialTheme.typography
+    val bodyStyle = typography.bodyMedium.copy(
+        fontSize = 13.5.sp,
+        lineHeight = 21.sp,
+        color = MaterialTheme.colorScheme.onSurface,
+    )
+    val bodyMutedStyle = bodyStyle.copy(color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val codeStyle = typography.bodyMedium.copy(
+        fontSize = 12.sp,
+        lineHeight = 18.sp,
+        color = MaterialTheme.colorScheme.onSurface,
+    )
+    val headingStyles = listOf(
+        typography.titleLarge.copy(fontSize = 20.sp, lineHeight = 27.sp, fontWeight = FontWeight.Bold),
+        typography.titleMedium.copy(fontSize = 17.5.sp, lineHeight = 24.sp, fontWeight = FontWeight.Bold),
+        typography.titleSmall.copy(fontSize = 15.5.sp, lineHeight = 22.sp, fontWeight = FontWeight.Bold),
+        typography.titleSmall.copy(fontSize = 14.5.sp, lineHeight = 21.sp, fontWeight = FontWeight.Bold),
+        typography.titleSmall.copy(fontSize = 13.5.sp, lineHeight = 21.sp, fontWeight = FontWeight.Bold),
+        typography.titleSmall.copy(fontSize = 13.5.sp, lineHeight = 21.sp, fontWeight = FontWeight.Bold),
+    )
     LazyColumn(
-        modifier = modifier,
+        modifier = modifier.background(MaterialTheme.colorScheme.surface),
         state = state,
-        contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (truncated) {
             item {
@@ -312,20 +373,11 @@ fun CloudMarkdownView(
         itemsIndexed(blocks) { _, block ->
             when (block) {
                 is CloudMdBlock.Heading -> {
-                    val style = when (block.level) {
-                        1 -> MaterialTheme.typography.headlineMedium
-                        2 -> MaterialTheme.typography.headlineSmall
-                        3 -> MaterialTheme.typography.titleLarge
-                        4 -> MaterialTheme.typography.titleMedium
-                        else -> MaterialTheme.typography.titleSmall
-                    }
-                    InlineCloudMarkdownText(block.text, style.copy(fontWeight = FontWeight.Bold))
+                    val style = headingStyles[(block.level - 1).coerceIn(0, headingStyles.lastIndex)]
+                    InlineCloudMarkdownText(block.text, style)
                 }
                 is CloudMdBlock.Paragraph -> {
-                    InlineCloudMarkdownText(
-                        block.text,
-                        MaterialTheme.typography.bodyLarge.copy(lineHeight = 24.sp),
-                    )
+                    InlineCloudMarkdownText(block.text, bodyStyle)
                 }
                 is CloudMdBlock.CodeBlock -> {
                     Surface(
@@ -337,11 +389,11 @@ fun CloudMarkdownView(
                             Text(
                                 text = block.code.ifEmpty { " " },
                                 fontFamily = FontFamily.Monospace,
-                                style = MaterialTheme.typography.bodyMedium,
+                                style = codeStyle,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .horizontalScroll(rememberScrollState())
-                                    .padding(12.dp),
+                                    .padding(10.dp),
                             )
                         }
                     }
@@ -359,27 +411,25 @@ fun CloudMarkdownView(
                         Spacer(Modifier.width(10.dp))
                         InlineCloudMarkdownText(
                             block.text,
-                            MaterialTheme.typography.bodyLarge.copy(
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            ),
+                            bodyMutedStyle,
                         )
                     }
                 }
                 is CloudMdBlock.ListItem -> {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(start = (block.depth * 16).dp),
+                        modifier = Modifier.fillMaxWidth().padding(start = (block.depth * 14).dp),
                     ) {
                         Text(
                             text = block.marker,
-                            style = MaterialTheme.typography.bodyLarge,
-                            modifier = Modifier.width(24.dp),
+                            style = bodyStyle,
+                            modifier = Modifier.width(20.dp),
                         )
                         Box(Modifier.weight(1f)) {
-                            InlineCloudMarkdownText(block.text, MaterialTheme.typography.bodyLarge)
+                            InlineCloudMarkdownText(block.text, bodyStyle)
                         }
                     }
                 }
-                CloudMdBlock.Divider -> HorizontalDivider(Modifier.padding(vertical = 4.dp))
+                CloudMdBlock.Divider -> HorizontalDivider(Modifier.padding(vertical = 2.dp))
             }
         }
     }

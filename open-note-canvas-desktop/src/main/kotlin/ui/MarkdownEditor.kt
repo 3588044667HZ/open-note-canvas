@@ -1,6 +1,7 @@
 package ui
 
 import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -19,6 +21,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -53,12 +56,18 @@ import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogWindow
@@ -119,6 +128,7 @@ class MarkdownEditorState(
     var baseline by mutableStateOf("")
         private set
     var mode by mutableStateOf(initialMode)
+    var outlineOpen by mutableStateOf(false)
     var loading by mutableStateOf(true)
         private set
     var loadError by mutableStateOf<String?>(null)
@@ -169,6 +179,14 @@ class MarkdownEditorState(
 
     fun selectMode(newMode: MarkdownEditorMode) {
         mode = newMode
+    }
+
+    /** Moves the editor cursor/selection to the heading title of an outline entry. */
+    fun moveCursorToOutline(entry: MarkdownOutlineEntry) {
+        val length = textFieldValue.text.length
+        val start = entry.titleStartOffset.coerceIn(0, length)
+        val end = entry.titleEndOffset.coerceIn(start, length)
+        textFieldValue = textFieldValue.copy(selection = TextRange(start, end))
     }
 
     fun applyToolbar(action: MdToolbarAction) {
@@ -441,6 +459,10 @@ fun MarkdownEditorDialog(
                 }
                 ev.key == Key.Escape -> {
                     when {
+                        state.outlineOpen -> {
+                            state.outlineOpen = false
+                            true
+                        }
                         isFullscreen -> {
                             exitFullscreen()
                             true
@@ -667,6 +689,33 @@ private fun MarkdownEditorContent(
     LaunchedEffect(fullscreen) {
         runCatching { focusRoot.requestFocus() }
     }
+    val outline = remember(state.text) { MarkdownOutline.parse(state.text) }
+    val textMeasurer = rememberTextMeasurer()
+    val density = LocalDensity.current
+    var editorViewport by remember { mutableStateOf(IntSize.Zero) }
+    var previewJumpIndex by remember { mutableStateOf<Int?>(null) }
+    var previewJumpSerial by remember { mutableStateOf(0) }
+
+    fun jumpEditorTo(entry: MarkdownOutlineEntry) {
+        state.moveCursorToOutline(entry)
+        runCatching { editorFocus.requestFocus() }
+        val text = state.text
+        val widthPx = (editorViewport.width - with(density) { 36.dp.toPx() }.toInt()).coerceAtLeast(64)
+        val layout = runCatching {
+            textMeasurer.measure(
+                text = AnnotatedString(text),
+                style = MarkdownEditorTextStyle,
+                softWrap = true,
+                constraints = Constraints(maxWidth = widthPx),
+            )
+        }.getOrNull() ?: return
+        val line = layout.getLineForOffset(entry.titleStartOffset.coerceIn(0, text.length))
+        val contentTop = with(density) { 14.dp.toPx() } + layout.getLineTop(line)
+        val viewportHeight = editorViewport.height.coerceAtLeast(1)
+        val target = (contentTop - viewportHeight * 0.3f).toInt().coerceAtLeast(0)
+        state.scope.launch { runCatching { state.editorScroll.animateScrollTo(target) } }
+    }
+
     Surface(
         modifier = Modifier
             .fillMaxSize()
@@ -675,81 +724,106 @@ private fun MarkdownEditorContent(
             .onPreviewKeyEvent { onKey(it) },
         color = Color.White,
     ) {
-        Column(Modifier.fillMaxSize()) {
-            if (state.readOnlyPreview) {
-                MarkdownReadOnlyPreview(state, fullscreen, onRequestClose, onToggleFullscreen)
-            } else {
-                MarkdownEditorHeader(
-                    state = state,
-                    fullscreen = fullscreen,
-                    onRequestClose = onRequestClose,
-                    onToggleFullscreen = onToggleFullscreen,
-                )
-                HorizontalDivider(color = PanelBorder)
-                when {
-                    state.loading -> {
-                        Column(
-                            Modifier.fillMaxSize(),
-                            verticalArrangement = Arrangement.Center,
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            CircularProgressIndicator()
-                            Spacer(Modifier.height(12.dp))
-                            Text("Loading Markdown…", color = MutedText, style = MaterialTheme.typography.bodyMedium)
-                        }
-                    }
-                    state.tooLarge -> MarkdownTooLargeBody(state, onRequestClose)
-                    state.loadError != null -> {
-                        Column(
-                            Modifier.fillMaxSize().padding(24.dp),
-                            verticalArrangement = Arrangement.Center,
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            Text("Could not open Markdown file", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = DangerRed)
-                            Spacer(Modifier.height(8.dp))
-                            Text(state.loadError ?: "", color = MutedText, style = MaterialTheme.typography.bodyMedium)
-                            Spacer(Modifier.height(16.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Button(onClick = { state.retryLoad() }) { Text("Retry") }
-                                OutlinedButton(onClick = onRequestClose) { Text("Close") }
+        Box(Modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize()) {
+                if (state.readOnlyPreview) {
+                    MarkdownReadOnlyPreview(state, fullscreen, onRequestClose, onToggleFullscreen)
+                } else {
+                    MarkdownEditorHeader(
+                        state = state,
+                        fullscreen = fullscreen,
+                        onRequestClose = onRequestClose,
+                        onToggleFullscreen = onToggleFullscreen,
+                    )
+                    HorizontalDivider(color = PanelBorder)
+                    when {
+                        state.loading -> {
+                            Column(
+                                Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.Center,
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                CircularProgressIndicator()
+                                Spacer(Modifier.height(12.dp))
+                                Text("Loading Markdown…", color = MutedText, style = MaterialTheme.typography.bodyMedium)
                             }
                         }
-                    }
-                    else -> {
-                        MarkdownEditorBanners(state, onReloadLatest = onReloadLatest)
-                        if (state.mode != MarkdownEditorMode.PREVIEW) {
-                            MarkdownFormatToolbar(state = state, onApplied = { runCatching { editorFocus.requestFocus() } })
-                            HorizontalDivider(color = PanelBorder)
+                        state.tooLarge -> MarkdownTooLargeBody(state, onRequestClose)
+                        state.loadError != null -> {
+                            Column(
+                                Modifier.fillMaxSize().padding(24.dp),
+                                verticalArrangement = Arrangement.Center,
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Text("Could not open Markdown file", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = DangerRed)
+                                Spacer(Modifier.height(8.dp))
+                                Text(state.loadError ?: "", color = MutedText, style = MaterialTheme.typography.bodyMedium)
+                                Spacer(Modifier.height(16.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Button(onClick = { state.retryLoad() }) { Text("Retry") }
+                                    OutlinedButton(onClick = onRequestClose) { Text("Close") }
+                                }
+                            }
                         }
-                        Box(Modifier.weight(1f).fillMaxWidth()) {
-                            when (state.mode) {
-                                MarkdownEditorMode.EDIT -> MarkdownTextEditor(
-                                    state = state,
-                                    modifier = Modifier.fillMaxSize(),
-                                    focusRequester = editorFocus,
-                                )
-                                MarkdownEditorMode.SPLIT -> Row(Modifier.fillMaxSize()) {
-                                    MarkdownTextEditor(
+                        else -> {
+                            MarkdownEditorBanners(state, onReloadLatest = onReloadLatest)
+                            if (state.mode != MarkdownEditorMode.PREVIEW) {
+                                MarkdownFormatToolbar(state = state, onApplied = { runCatching { editorFocus.requestFocus() } })
+                                HorizontalDivider(color = PanelBorder)
+                            }
+                            Box(Modifier.weight(1f).fillMaxWidth()) {
+                                when (state.mode) {
+                                    MarkdownEditorMode.EDIT -> MarkdownTextEditor(
                                         state = state,
-                                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                                        modifier = Modifier.fillMaxSize(),
                                         focusRequester = editorFocus,
+                                        onViewportSize = { editorViewport = it },
                                     )
-                                    Box(Modifier.width(1.dp).fillMaxHeight().background(PanelBorder))
-                                    MarkdownPreviewPane(
+                                    MarkdownEditorMode.SPLIT -> Row(Modifier.fillMaxSize()) {
+                                        MarkdownTextEditor(
+                                            state = state,
+                                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                                            focusRequester = editorFocus,
+                                            onViewportSize = { editorViewport = it },
+                                        )
+                                        Box(Modifier.width(1.dp).fillMaxHeight().background(PanelBorder))
+                                        MarkdownPreviewPane(
+                                            state = state,
+                                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                                            jumpIndex = previewJumpIndex,
+                                            jumpSerial = previewJumpSerial,
+                                        )
+                                    }
+                                    MarkdownEditorMode.PREVIEW -> MarkdownPreviewPane(
                                         state = state,
-                                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                                        modifier = Modifier.fillMaxSize(),
+                                        jumpIndex = previewJumpIndex,
+                                        jumpSerial = previewJumpSerial,
                                     )
                                 }
-                                MarkdownEditorMode.PREVIEW -> MarkdownPreviewPane(
-                                    state = state,
-                                    modifier = Modifier.fillMaxSize(),
-                                )
                             }
+                            HorizontalDivider(color = PanelBorder)
+                            MarkdownEditorStatusBar(state)
                         }
-                        HorizontalDivider(color = PanelBorder)
-                        MarkdownEditorStatusBar(state)
                     }
                 }
+            }
+            if (state.outlineOpen && !state.readOnlyPreview) {
+                DocumentOutlineDrawer(
+                    entries = markdownOutlineDrawerEntries(outline),
+                    emptyHint = "Headings (#, ##, …) from the current draft will appear here.",
+                    onSelect = { index ->
+                        state.outlineOpen = false
+                        val entry = outline.getOrNull(index) ?: return@DocumentOutlineDrawer
+                        if (state.mode == MarkdownEditorMode.PREVIEW) {
+                            previewJumpIndex = index
+                            previewJumpSerial += 1
+                        } else {
+                            jumpEditorTo(entry)
+                        }
+                    },
+                    onDismiss = { state.outlineOpen = false },
+                )
             }
         }
     }
@@ -805,6 +879,14 @@ private fun MarkdownEditorHeader(
                 MarkdownEditorMode.values().forEach { m ->
                     ModeChip(label = m.label, selected = state.mode == m) { state.selectMode(m) }
                 }
+            }
+            OutlinedButton(
+                onClick = { state.outlineOpen = true },
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            ) {
+                BiIcon(Bi.LIST, contentDescription = null, tint = InkBlue, size = 15.sp)
+                Spacer(Modifier.width(5.dp))
+                Text("Outline", maxLines = 1)
             }
             Spacer(Modifier.width(2.dp))
             Button(
@@ -949,31 +1031,47 @@ private fun MarkdownTextEditor(
     state: MarkdownEditorState,
     modifier: Modifier,
     focusRequester: FocusRequester,
+    onViewportSize: ((IntSize) -> Unit)? = null,
 ) {
     BasicTextField(
         value = state.textFieldValue,
         onValueChange = { state.updateText(it) },
         modifier = modifier
+            .then(if (onViewportSize != null) Modifier.onSizeChanged(onViewportSize) else Modifier)
             .background(Color.White)
             .focusRequester(focusRequester)
             .verticalScroll(state.editorScroll)
             .padding(horizontal = 18.dp, vertical = 14.dp),
-        textStyle = TextStyle(
-            fontFamily = FontFamily.Monospace,
-            fontSize = 14.sp,
-            lineHeight = 22.sp,
-            color = InkSlate,
-        ),
+        textStyle = MarkdownEditorTextStyle,
         cursorBrush = SolidColor(InkBlue),
     )
 }
 
+private val MarkdownEditorTextStyle = TextStyle(
+    fontFamily = FontFamily.Monospace,
+    fontSize = 14.sp,
+    lineHeight = 22.sp,
+    color = InkSlate,
+)
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MarkdownPreviewPane(
     state: MarkdownEditorState,
     modifier: Modifier,
+    jumpIndex: Int? = null,
+    jumpSerial: Int = 0,
 ) {
     val content = state.text
+    val headingRequesters = remember(content) {
+        List(MarkdownOutline.parse(content).size) { BringIntoViewRequester() }
+    }
+    LaunchedEffect(jumpSerial) {
+        if (jumpSerial > 0) {
+            val requester = headingRequesters.getOrNull(jumpIndex ?: -1)
+            if (requester != null) runCatching { requester.bringIntoView() }
+        }
+    }
     SelectionContainer(modifier = modifier.background(Color.White)) {
         if (content.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -986,7 +1084,7 @@ private fun MarkdownPreviewPane(
                     .verticalScroll(state.previewScroll)
                     .padding(horizontal = 24.dp, vertical = 16.dp),
             ) {
-                MarkdownView(content, Modifier.fillMaxWidth())
+                MarkdownView(content, Modifier.fillMaxWidth(), headingRequesters = headingRequesters)
             }
         }
     }

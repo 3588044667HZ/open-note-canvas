@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="Theme.OpenNoteCanvas" parent="android:Theme.Material.Light.NoActionBar">
-        <item name="android:windowBackground">#FFF7F5F0</item>
-        <item name="android:statusBarColor">#FF1F3A5F</item>
-        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowBackground">#FFFEF7E2</item>
+        <item name="android:statusBarColor">#FFFEF7E2</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:navigationBarColor">#FFFEF7E2</item>
+        <item name="android:windowLightNavigationBar">true</item>
     </style>
 </resources>

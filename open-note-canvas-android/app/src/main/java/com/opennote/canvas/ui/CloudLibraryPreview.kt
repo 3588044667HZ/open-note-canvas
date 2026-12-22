@@ -48,6 +48,7 @@ import com.opennote.canvas.core.LibraryFile
 import com.opennote.canvas.core.effectivePreviewKind
 import com.opennote.canvas.library.CloudLibraryState
 import com.opennote.canvas.library.CloudTextPreview
+import com.opennote.canvas.library.OutlineEntry
 import com.opennote.canvas.library.PreviewFullscreen
 import com.opennote.canvas.library.toLibraryMessage
 import kotlinx.coroutines.CancellationException
@@ -110,6 +111,11 @@ private fun CloudDocumentPreviewDialog(
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
     var fullscreen by rememberSaveable(file.id) { mutableStateOf(false) }
+    val kind = file.effectivePreviewKind
+    var wordOutline by remember(file.id) { mutableStateOf<List<OutlineEntry>>(emptyList()) }
+    var outlineOpen by remember(file.id) { mutableStateOf(false) }
+    var wordScrollNonce by remember(file.id) { mutableIntStateOf(0) }
+    var wordScrollRequest by remember(file.id) { mutableStateOf<WordOutlineScrollRequest?>(null) }
     val closePreview = {
         restoreActivitySystemBars(activity)
         onClose()
@@ -129,7 +135,7 @@ private fun CloudDocumentPreviewDialog(
         val dialogActivity = remember(dialogView, activity) {
             dialogView.context.findActivity() ?: activity
         }
-        BackHandler(enabled = PreviewFullscreen.backHandlerEnabled(fullscreen)) {
+        BackHandler(enabled = PreviewFullscreen.backHandlerEnabled(fullscreen) && !outlineOpen) {
             fullscreen = false
         }
         DisposableEffect(fullscreen, dialogView, dialogActivity) {
@@ -137,7 +143,6 @@ private fun CloudDocumentPreviewDialog(
             applySystemBars(controllers, fullscreen)
             onDispose { restoreSystemBars(controllers) }
         }
-        val kind = file.effectivePreviewKind
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = previewSurfaceColor(kind, fullscreen),
@@ -160,15 +165,32 @@ private fun CloudDocumentPreviewDialog(
                         onClose = closePreview,
                         onFullscreen = { fullscreen = true },
                         onDownload = { state.download(file) },
+                        onOutline = if (kind == "word") ({ outlineOpen = true }) else null,
                     )
                     CloudPreviewBody(
                         file = file,
                         state = state,
                         modifier = Modifier.weight(1f).fillMaxWidth(),
+                        onWordOutline = { wordOutline = it },
+                        wordScrollRequest = wordScrollRequest,
                     )
                 }
                 if (PreviewFullscreen.floatingControlsVisible(fullscreen)) {
-                    PreviewFullscreenControls(onExitFullscreen = { fullscreen = false })
+                    PreviewFullscreenControls(
+                        onExitFullscreen = { fullscreen = false },
+                        onOutline = if (kind == "word") ({ outlineOpen = true }) else null,
+                    )
+                }
+                if (outlineOpen && kind == "word") {
+                    DocumentOutlineDrawer(
+                        entries = wordOutline,
+                        onDismiss = { outlineOpen = false },
+                        onSelect = { entry ->
+                            wordScrollNonce++
+                            wordScrollRequest = WordOutlineScrollRequest(entry.id, wordScrollNonce)
+                            outlineOpen = false
+                        },
+                    )
                 }
             }
         }
@@ -188,6 +210,7 @@ private fun CloudPreviewTopBarSlot(
     onClose: () -> Unit,
     onFullscreen: () -> Unit,
     onDownload: () -> Unit,
+    onOutline: (() -> Unit)? = null,
 ) {
     if (!PreviewFullscreen.topBarVisible(fullscreen)) return
     Row(
@@ -209,6 +232,16 @@ private fun CloudPreviewTopBarSlot(
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
+        if (onOutline != null) {
+            TextButton(
+                onClick = onOutline,
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                modifier = Modifier.height(34.dp),
+            ) {
+                BiIcon(Bi.LIST, contentDescription = "Outline", size = 15.sp)
+                Text("Outline", fontSize = 11.sp, maxLines = 1)
+            }
+        }
         if (PreviewFullscreen.fullscreenToggleVisible(fullscreen)) {
             TextButton(
                 onClick = onFullscreen,
@@ -229,10 +262,18 @@ private fun CloudPreviewBody(
     file: LibraryFile,
     state: CloudLibraryState,
     modifier: Modifier = Modifier,
+    onWordOutline: (List<OutlineEntry>) -> Unit = {},
+    wordScrollRequest: WordOutlineScrollRequest? = null,
 ) {
     when (file.effectivePreviewKind) {
         "text" -> TextDocumentPreview(file, state, modifier = modifier)
-        "word" -> CloudWordPreviewContent(file, state, modifier)
+        "word" -> CloudWordPreviewContent(
+            file = file,
+            state = state,
+            modifier = modifier,
+            onOutline = onWordOutline,
+            scrollRequest = wordScrollRequest,
+        )
         "pptx" -> CloudPptxPreviewContent(file, state, modifier)
         else -> Box(modifier, contentAlignment = Alignment.Center) {
             Text("Preview is not supported for this file type", color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -245,7 +286,10 @@ private fun CloudPreviewBody(
  * preview content underneath; only the Exit fullscreen button consumes clicks.
  */
 @Composable
-private fun PreviewFullscreenControls(onExitFullscreen: () -> Unit) {
+private fun PreviewFullscreenControls(
+    onExitFullscreen: () -> Unit,
+    onOutline: (() -> Unit)? = null,
+) {
     val controlColors = ButtonDefaults.textButtonColors(
         contentColor = Color.White,
         disabledContentColor = Color.White.copy(alpha = 0.38f),
@@ -262,12 +306,28 @@ private fun PreviewFullscreenControls(onExitFullscreen: () -> Unit) {
             tonalElevation = 0.dp,
             shadowElevation = 2.dp,
         ) {
-            TextButton(
-                onClick = onExitFullscreen,
-                colors = controlColors,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                modifier = Modifier.height(36.dp),
-            ) { Text("Exit fullscreen", fontSize = 12.sp, maxLines = 1) }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 2.dp),
+            ) {
+                TextButton(
+                    onClick = onExitFullscreen,
+                    colors = controlColors,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    modifier = Modifier.height(36.dp),
+                ) { Text("Exit fullscreen", fontSize = 12.sp, maxLines = 1) }
+                if (onOutline != null) {
+                    TextButton(
+                        onClick = onOutline,
+                        colors = controlColors,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier.height(36.dp),
+                    ) {
+                        BiIcon(Bi.LIST, contentDescription = "Outline", tint = Color.White, size = 15.sp)
+                        Text("Outline", fontSize = 12.sp, maxLines = 1)
+                    }
+                }
+            }
         }
     }
 }

@@ -74,6 +74,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.roundToLong
 
+private fun editorToolIcon(tool: EditorTool): String = when (tool) {
+    EditorTool.HAND -> Bi.HAND_INDEX
+    EditorTool.PEN -> Bi.PEN_FILL
+    EditorTool.TEXT -> Bi.TYPE
+    EditorTool.STICKY -> Bi.STICKY
+    EditorTool.SHAPE -> Bi.BOUNDING_BOX
+    EditorTool.TABLE -> Bi.TABLE
+    EditorTool.LIST -> Bi.LIST_UL
+    EditorTool.TODO -> Bi.UI_CHECKS
+    EditorTool.SELECT -> Bi.CURSOR
+    EditorTool.ERASE -> Bi.ERASER_FILL
+}
+
 @Composable
 fun EditorScreen(
     controller: AppController,
@@ -150,7 +163,7 @@ fun EditorScreen(
             modifier = Modifier.fillMaxWidth().background(Color.White).horizontalScroll(rememberScrollState()).padding(horizontal = 10.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ToolbarButton(label = "Back to library", accent = true, onClick = onBack)
+            ToolbarButton(label = "Library", icon = Bi.CHEVRON_LEFT, accent = true, onClick = onBack)
             Text(
                 "${notebook.title.ifBlank { "Notebook" }}  /  ${page.title.ifBlank { "Page" }}",
                 fontWeight = FontWeight.SemiBold,
@@ -159,13 +172,13 @@ fun EditorScreen(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.padding(horizontal = 8.dp),
             )
-            ToolbarButton(label = "Rename page") {
+            ToolbarButton(label = "Rename", icon = Bi.PENCIL) {
                 prompt = PromptSpec("Rename page", "Page title", page.title, "Rename") { title ->
                     controller.scope.launch { controller.renamePage(canvasId, pageId, title) }
                 }
             }
-            ToolbarButton(label = "+ Add page", onClick = addPageAndOpen)
-            ToolbarButton(label = "Delete page") {
+            ToolbarButton(label = "Add page", icon = Bi.PLUS_LG, onClick = addPageAndOpen)
+            ToolbarButton(label = "Delete", icon = Bi.TRASH) {
                 confirm = ConfirmSpec(
                     title = "Delete page?",
                     text = "“${page.title.ifBlank { "Untitled" }}” will be soft-deleted locally and synced.",
@@ -179,7 +192,7 @@ fun EditorScreen(
                 )
             }
             Spacer(Modifier.width(14.dp))
-            ToolbarButton(label = "Insert image") {
+            ToolbarButton(label = "Image", icon = Bi.IMAGE) {
                 val file = FilePick.openFile("Insert image", listOf("png", "jpg", "jpeg", "gif", "bmp", "webp"))
                 if (file != null) {
                     controller.scope.launch {
@@ -189,27 +202,28 @@ fun EditorScreen(
                     }
                 }
             }
-            ToolbarButton(label = "Insert PDF") {
+            ToolbarButton(label = "PDF", icon = Bi.FILE_EARMARK_PDF) {
                 val file = FilePick.openFile("Insert PDF as page background", listOf("pdf"))
                 if (file != null) controller.scope.launch { controller.importPdfBackground(canvasId, pageId, file) }
             }
-            ToolbarButton(label = "Export PDF") {
+            ToolbarButton(label = "Export PDF", icon = Bi.FILE_EARMARK_ARROW_DOWN) {
                 val dest = FilePick.saveFile("Export notebook as PDF", "${safeName(notebook.title)}-${dateStamp()}.pdf", listOf("pdf"))
                 if (dest != null) controller.scope.launch { controller.exportNotebookPdf(canvasId, dest) }
             }
-            ToolbarButton(label = "Export ZIP") {
+            ToolbarButton(label = "Export ZIP", icon = Bi.FILE_EARMARK_ZIP) {
                 val dest = FilePick.saveFile("Export notebook as ZIP", "${safeName(notebook.title)}-${dateStamp()}.zip", listOf("zip"))
                 if (dest != null) controller.scope.launch { controller.exportLibraryZip(dest, canvasId) }
             }
-            ToolbarButton(label = "Import ZIP") {
+            ToolbarButton(label = "Import ZIP", icon = Bi.FILE_EARMARK_ARROW_UP) {
                 val src = FilePick.openFile("Import library ZIP", listOf("zip"))
                 if (src != null) controller.scope.launch { controller.importLibraryZip(src) }
             }
-            ToolbarButton(label = if (controller.status.syncing) "Syncing…" else "Sync", accent = true, enabled = !controller.status.syncing) {
+            ToolbarButton(label = if (controller.status.syncing) "Syncing…" else "Sync", icon = Bi.ARROW_REPEAT, accent = true, enabled = !controller.status.syncing) {
                 controller.scope.launch { controller.syncNow() }
             }
             ToolbarButton(
-                label = if (inspectorVisible) "Hide Inspector" else "Show Inspector",
+                label = "Inspector",
+                icon = Bi.LAYOUT_SIDEBAR_INSET_REVERSE,
                 selected = inspectorVisible,
                 onClick = { inspectorVisible = !inspectorVisible },
             )
@@ -222,7 +236,7 @@ fun EditorScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             for (t in EditorTool.entries) {
-                ToolbarButton(label = t.label, selected = vs.tool == t) { vs.tool = t }
+                ToolbarButton(label = t.label, icon = editorToolIcon(t), selected = vs.tool == t) { vs.tool = t }
             }
             Spacer(Modifier.width(10.dp))
             when (vs.tool) {
@@ -237,7 +251,7 @@ fun EditorScreen(
                     }
                     Spacer(Modifier.width(6.dp))
                     Box {
-                        ToolbarButton(label = "Shape: ${shapeLabel(vs.shapeKind)} ▾") { vs.shapePickerOpen = true }
+                        ToolbarButton(label = "Shape: ${shapeLabel(vs.shapeKind)}", icon = Bi.BOUNDING_BOX) { vs.shapePickerOpen = true }
                         DropdownMenu(
                             expanded = vs.shapePickerOpen,
                             onDismissRequest = { vs.shapePickerOpen = false },
@@ -303,14 +317,14 @@ fun EditorScreen(
                     modifier = Modifier.align(Alignment.BottomEnd).padding(12.dp).background(Color.White, RoundedCornerShape(8.dp)).padding(4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    ToolbarButton(label = "−") {
+                    ToolbarButton(label = "", icon = Bi.ZOOM_OUT, contentDescription = "Zoom out") {
                         vs.scale = (vs.scale / 1.15f).coerceIn(0.1f, 12f)
                     }
                     Text("${(vs.scale * 100).toInt()}%", modifier = Modifier.padding(horizontal = 6.dp), style = MaterialTheme.typography.labelMedium, color = InkSlate)
-                    ToolbarButton(label = "+") {
+                    ToolbarButton(label = "", icon = Bi.ZOOM_IN, contentDescription = "Zoom in") {
                         vs.scale = (vs.scale * 1.15f).coerceIn(0.1f, 12f)
                     }
-                    ToolbarButton(label = "Reset view") {
+                    ToolbarButton(label = "Reset", icon = Bi.ARROWS_ANGLE_CONTRACT) {
                         vs.scale = 1f
                         vs.offset = Offset.Zero
                     }
@@ -351,7 +365,7 @@ private fun PageSidebar(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text("Pages", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f), color = InkSlate)
-            ToolbarButton(label = "+ Add", onClick = onAddPage)
+            ToolbarButton(label = "Add", icon = Bi.PLUS_LG, onClick = onAddPage)
         }
         HorizontalDivider(color = PanelBorder)
         LazyColumn(Modifier.fillMaxSize()) {
@@ -413,7 +427,7 @@ private fun InspectorPanel(
                 color = InkSlate,
                 modifier = Modifier.weight(1f),
             )
-            ToolbarButton(label = "Hide", onClick = onHide)
+            ToolbarButton(label = "Hide", icon = Bi.LAYOUT_SIDEBAR_INSET, onClick = onHide)
         }
         Spacer(Modifier.height(8.dp))
         if (selected == null) {
@@ -449,16 +463,16 @@ private fun PageInspector(controller: AppController, canvasId: String, pageId: S
             Text("page ${link.pageIndex + 1} / ${link.pageCount}", style = MaterialTheme.typography.bodySmall, color = MutedText)
             Spacer(Modifier.height(4.dp))
             Row {
-                ToolbarButton(label = "< Prev", enabled = link.pageIndex > 0) {
+                ToolbarButton(label = "Prev", icon = Bi.CHEVRON_LEFT, enabled = link.pageIndex > 0) {
                     controller.scope.launch { controller.changePdfPage(canvasId, pageId, link.pageIndex - 1) }
                 }
-                ToolbarButton(label = "Next >", enabled = link.pageIndex < link.pageCount - 1) {
+                ToolbarButton(label = "Next", icon = Bi.CHEVRON_RIGHT, enabled = link.pageIndex < link.pageCount - 1) {
                     controller.scope.launch { controller.changePdfPage(canvasId, pageId, link.pageIndex + 1) }
                 }
             }
         }
         Spacer(Modifier.height(6.dp))
-        ToolbarButton(label = "Clear background") {
+        ToolbarButton(label = "Clear background", icon = Bi.X_CIRCLE) {
             controller.scope.launch { controller.clearPageBackground(canvasId, pageId) }
         }
     }
@@ -491,7 +505,7 @@ private fun ObjectInspector(
     }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("Selected: $kindLabel", fontWeight = FontWeight.SemiBold, color = InkSlate, modifier = Modifier.weight(1f))
-        ToolbarButton(label = "Deselect", onClick = onDeselect)
+        ToolbarButton(label = "", icon = Bi.X_LG, contentDescription = "Deselect", onClick = onDeselect)
     }
     Spacer(Modifier.height(8.dp))
 
@@ -530,7 +544,7 @@ private fun ObjectInspector(
     Spacer(Modifier.height(12.dp))
     Text("rev clock ${obj.revision.clock} · device ${obj.revision.deviceId.take(14)}", style = MaterialTheme.typography.labelSmall, color = MutedText)
     Spacer(Modifier.height(8.dp))
-    ToolbarButton(label = "Delete object") {
+    ToolbarButton(label = "Delete object", icon = Bi.TRASH) {
         controller.deleteObject(canvasId, pageId, obj)
         onDeselect()
     }
@@ -612,24 +626,24 @@ private fun TextObjectEditor(controller: AppController, canvasId: String, pageId
     )
     Spacer(Modifier.height(6.dp))
     Row(verticalAlignment = Alignment.CenterVertically) {
-        ToolbarButton(label = "Bold", selected = payload.bold) {
+        ToolbarButton(label = "", icon = Bi.TYPE_BOLD, contentDescription = "Bold", selected = payload.bold) {
             persistNow(payload.copy(bold = !payload.bold))
         }
-        ToolbarButton(label = "Italic", selected = payload.italic) {
+        ToolbarButton(label = "", icon = Bi.TYPE_ITALIC, contentDescription = "Italic", selected = payload.italic) {
             persistNow(payload.copy(italic = !payload.italic))
         }
-        ToolbarButton(label = "Underline", selected = payload.underline) {
+        ToolbarButton(label = "", icon = Bi.TYPE_UNDERLINE, contentDescription = "Underline", selected = payload.underline) {
             persistNow(payload.copy(underline = !payload.underline))
         }
     }
     Spacer(Modifier.height(2.dp))
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("Font size", style = MaterialTheme.typography.labelMedium, color = MutedText, modifier = Modifier.padding(end = 6.dp))
-        ToolbarButton(label = "−") {
+        ToolbarButton(label = "", icon = Bi.DASH, contentDescription = "Decrease font size") {
             persistNow(payload.copy(fontSize = (payload.fontSize - 2.0).coerceIn(8.0, 72.0)))
         }
         Text("${payload.fontSize.toInt()}", style = MaterialTheme.typography.labelMedium, color = InkSlate)
-        ToolbarButton(label = "+") {
+        ToolbarButton(label = "", icon = Bi.PLUS, contentDescription = "Increase font size") {
             persistNow(payload.copy(fontSize = (payload.fontSize + 2.0).coerceIn(8.0, 72.0)))
         }
     }
@@ -637,7 +651,7 @@ private fun TextObjectEditor(controller: AppController, canvasId: String, pageId
     Text("Highlight", style = MaterialTheme.typography.labelMedium, color = MutedText)
     Spacer(Modifier.height(4.dp))
     Row(verticalAlignment = Alignment.CenterVertically) {
-        ToolbarButton(label = "None", selected = payload.highlight.isEmpty()) {
+        ToolbarButton(label = "None", icon = Bi.X_CIRCLE, selected = payload.highlight.isEmpty()) {
             persistNow(payload.copy(highlight = ""))
         }
         for (hex in UiPalette.highlightColors) {
@@ -720,10 +734,10 @@ private fun TableObjectEditor(controller: AppController, canvasId: String, pageI
     Text("Table · ${base.rows} × ${base.cols}", style = MaterialTheme.typography.labelMedium, color = MutedText)
     Spacer(Modifier.height(4.dp))
     Row {
-        ToolbarButton(label = "+ Row") {
+        ToolbarButton(label = "Row", icon = Bi.PLUS_LG, contentDescription = "Add row") {
             persist(base.copy(rows = base.rows + 1, rowHeights = base.rowHeights + 42.0))
         }
-        ToolbarButton(label = "- Row", enabled = base.rows > 1) {
+        ToolbarButton(label = "Row", icon = Bi.DASH, contentDescription = "Remove row", enabled = base.rows > 1) {
             val newRows = base.rows - 1
             persist(
                 base.copy(
@@ -735,10 +749,10 @@ private fun TableObjectEditor(controller: AppController, canvasId: String, pageI
         }
     }
     Row {
-        ToolbarButton(label = "+ Column") {
+        ToolbarButton(label = "Column", icon = Bi.PLUS_LG, contentDescription = "Add column") {
             persist(base.copy(cols = base.cols + 1, columns = base.columns + TableColumn()))
         }
-        ToolbarButton(label = "- Column", enabled = base.cols > 1) {
+        ToolbarButton(label = "Column", icon = Bi.DASH, contentDescription = "Remove column", enabled = base.cols > 1) {
             val newCols = base.cols - 1
             persist(
                 base.copy(
@@ -865,25 +879,25 @@ private fun ListObjectEditor(controller: AppController, canvasId: String, pageId
     Text("List style", style = MaterialTheme.typography.labelMedium, color = MutedText)
     Spacer(Modifier.height(4.dp))
     Row(verticalAlignment = Alignment.CenterVertically) {
-        ToolbarButton(label = "Bullet", selected = listStyle == "bullet") {
+        ToolbarButton(label = "", icon = Bi.LIST_UL, contentDescription = "Bullet list", selected = listStyle == "bullet") {
             applyPayload(buildPayload("bullet", itemsText, fontSize, checked), immediate = true)
         }
-        ToolbarButton(label = "Numbered", selected = listStyle == "numbered") {
+        ToolbarButton(label = "", icon = Bi.LIST_OL, contentDescription = "Numbered list", selected = listStyle == "numbered") {
             applyPayload(buildPayload("numbered", itemsText, fontSize, checked), immediate = true)
         }
-        ToolbarButton(label = "Checklist", selected = listStyle == "checklist") {
+        ToolbarButton(label = "", icon = Bi.CHECK2_SQUARE, contentDescription = "Checklist", selected = listStyle == "checklist") {
             applyPayload(buildPayload("checklist", itemsText, fontSize, checked), immediate = true)
         }
     }
     Spacer(Modifier.height(4.dp))
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text("Font size", style = MaterialTheme.typography.labelMedium, color = MutedText, modifier = Modifier.padding(end = 6.dp))
-        ToolbarButton(label = "−") {
+        ToolbarButton(label = "", icon = Bi.DASH, contentDescription = "Decrease font size") {
             val next = (fontSize - 2.0).coerceIn(8.0, 48.0)
             applyPayload(buildPayload(listStyle, itemsText, next, checked), immediate = true)
         }
         Text("${fontSize.toInt()}", style = MaterialTheme.typography.labelMedium, color = InkSlate)
-        ToolbarButton(label = "+") {
+        ToolbarButton(label = "", icon = Bi.PLUS, contentDescription = "Increase font size") {
             val next = (fontSize + 2.0).coerceIn(8.0, 48.0)
             applyPayload(buildPayload(listStyle, itemsText, next, checked), immediate = true)
         }

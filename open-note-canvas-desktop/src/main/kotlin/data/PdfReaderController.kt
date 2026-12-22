@@ -77,7 +77,6 @@ class PdfReaderController(
 
     private var pdfDoc: PdfDocument? = null
     private var textLayer: PdfTextLayer? = null
-    private var tmpFile: File? = null
 
     var loadState by mutableStateOf(ReaderLoadState.LOADING)
     var loadProgress by mutableStateOf<String?>(null)
@@ -194,8 +193,6 @@ class PdfReaderController(
         runCatching { pdfDoc?.close() }
         pdfDoc = null
         textLayer = null
-        runCatching { if (tmpFile?.exists() == true) tmpFile?.delete() }
-        tmpFile = null
     }
 
     private suspend fun doLoad() {
@@ -224,27 +221,28 @@ class PdfReaderController(
         releaseDocument()
 
         var openedDoc: PdfDocument? = null
-        var createdTmp: File? = null
         try {
-            cloud.recordOpenQuietly(file.id)
             loadProgress = "Downloading PDF…"
-            val dir = cloud.app.paths.tmpDir.apply { mkdirs() }
-            val tmp = File.createTempFile("onc-library-reader-", ".pdf", dir)
-            createdTmp = tmp
-            tmpFile = tmp
             var lastTick = 0L
-            cloud.downloadPreviewTemp(file.id, tmp) { done, total ->
-                val now = System.currentTimeMillis()
-                if (now - lastTick >= 80 || (total > 0 && done >= total)) {
-                    lastTick = now
-                    val txt = if (total > 0) "Downloading PDF… ${done * 100 / total}%" else "Downloading PDF… ${formatCloudSize(done)}"
-                    scope.launch { loadProgress = txt }
-                }
-            }
+            // Cache hits return immediately without touching the network or deleting the cached file;
+            // misses download atomically into the persistent cache and record "/open".
+            val cached = cloud.cachedPreviewFile(
+                file = file,
+                kind = "pdf",
+                pipeline = PREVIEW_PIPELINE_PDF,
+                ext = PREVIEW_EXT_PDF,
+                onProgress = { done, total ->
+                    val now = System.currentTimeMillis()
+                    if (now - lastTick >= 80 || (total > 0 && done >= total)) {
+                        lastTick = now
+                        val txt = if (total > 0) "Downloading PDF… ${done * 100 / total}%" else "Downloading PDF… ${formatCloudSize(done)}"
+                        scope.launch { loadProgress = txt }
+                    }
+                },
+            )
             loadProgress = "Opening PDF…"
-            val doc = PdfDocument.open(tmp, keepFile = false)
+            val doc = PdfDocument.open(cached, keepFile = true)
             openedDoc = doc
-            tmpFile = null
             val layer = PdfTextLayer(doc)
             runCatching { layer.prepare() }
             pdfDoc = doc
@@ -265,13 +263,10 @@ class PdfReaderController(
         } catch (e: CancellationException) {
             if (loadState != ReaderLoadState.READY) {
                 runCatching { openedDoc?.close() }
-                runCatching { createdTmp?.delete() }
             }
             throw e
         } catch (e: Throwable) {
             runCatching { openedDoc?.close() }
-            runCatching { if (createdTmp?.exists() == true) createdTmp?.delete() }
-            tmpFile = null
             pdfDoc = null
             textLayer = null
             loadError = cloud.handleApiError(e)

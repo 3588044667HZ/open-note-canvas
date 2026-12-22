@@ -198,7 +198,6 @@ class PdfReaderState(
         )
 
         loadJob = scope.launch {
-            var downloadedFile: File? = null
             try {
                 var lastEmit = 0L
                 val pdfFile = downloadPdf { written, total ->
@@ -209,9 +208,7 @@ class PdfReaderState(
                         scope.launch { update { if (it.loading) it.copy(loadProgress = progress) else it } }
                     }
                 }
-                downloadedFile = pdfFile
                 if (closed) {
-                    withContext(NonCancellable + io) { runCatching { pdfFile.delete() } }
                     return@launch
                 }
 
@@ -219,7 +216,7 @@ class PdfReaderState(
                 val layerDeferred = scope.async(io) { PdfTextLayer.open(context, pdfFile) }
                 textLayerJob = layerDeferred
 
-                val opened = withContext(io) { PdfSession.open(pdfFile) }
+                val opened = withContext(io) { PdfSession.open(pdfFile, deleteOnClose = false) }
                 val count = withContext(io) { opened.pageCount }
                 if (count <= 0) {
                     withContext(io) { opened.close() }
@@ -253,10 +250,6 @@ class PdfReaderState(
                 preloadCurrentPageText()
                 startOutlineLoad(pdfFile, gen)
             } catch (e: CancellationException) {
-                val f = downloadedFile
-                if (f != null && session == null) {
-                    withContext(NonCancellable + io) { runCatching { f.delete() } }
-                }
                 throw e
             } catch (_: CloudUnauthorizedException) {
                 // 401 already unpaired and reset Cloud Library (which disposes this reader).
@@ -270,15 +263,10 @@ class PdfReaderState(
                 session = null
                 val openedLayer = textLayer
                 textLayer = null
-                val file = downloadedFile
                 withContext(NonCancellable) {
                     withContext(io) {
                         runCatching { openedLayer?.close() }
-                        if (openedSession != null) {
-                            runCatching { openedSession.close() }
-                        } else if (file != null) {
-                            runCatching { file.delete() }
-                        }
+                        runCatching { openedSession?.close() }
                     }
                 }
                 val message = when (e) {
@@ -1237,7 +1225,7 @@ class PdfReaderState(
         }
     }
 
-    /** Releases PdfRenderer/PFD/temp file and PdfBox document; cancels every coroutine. */
+    /** Releases PdfRenderer/PFD and PdfBox document; cached PDF files are kept; cancels every coroutine. */
     fun close() {
         if (closed) return
         closed = true

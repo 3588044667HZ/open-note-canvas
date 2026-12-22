@@ -30,8 +30,11 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.dp
 import com.opennote.canvas.core.CanvasObject
 import com.opennote.canvas.core.CanvasPage
 import com.opennote.canvas.core.ObjectKind
@@ -105,8 +108,49 @@ class CanvasTransform {
     var scale by mutableFloatStateOf(1f)
     var offset by mutableStateOf(Offset.Zero)
     var viewportCenter: Offset = Offset(640f, 360f)
+    private var viewportWidth: Float = 0f
+    private var viewportHeight: Float = 0f
+    private var fitPaddingPx: Float = 0f
+    private var hasViewport: Boolean = false
+    private var initialFitDone: Boolean = false
 
     fun screenToWorld(p: Offset): Offset = Offset((p.x - offset.x) / scale, (p.y - offset.y) / scale)
+
+    fun attachViewport(width: Float, height: Float, fitPaddingPx: Float = 0f) {
+        if (width <= 0f || height <= 0f) return
+        viewportWidth = width
+        viewportHeight = height
+        this.fitPaddingPx = fitPaddingPx.coerceAtLeast(0f)
+        viewportCenter = Offset(width / 2f, height / 2f)
+        hasViewport = true
+        if (!initialFitDone) {
+            initialFitDone = true
+            fitToViewport()
+        }
+    }
+
+    fun syncViewportSize(width: Float, height: Float) {
+        if (width <= 0f || height <= 0f) return
+        viewportWidth = width
+        viewportHeight = height
+        viewportCenter = Offset(width / 2f, height / 2f)
+        hasViewport = true
+    }
+
+    fun fitToViewport() {
+        if (!hasViewport) return
+        val w = viewportWidth
+        val h = viewportHeight
+        if (w <= 0f || h <= 0f) return
+        val p = fitPaddingPx
+        val next = minOf((w - 2f * p) / PAGE_WORLD_W, (h - 2f * p) / PAGE_WORLD_H)
+            .coerceIn(0.2f, 4f)
+        scale = next
+        offset = Offset(
+            (w - PAGE_WORLD_W * next) / 2f,
+            (h - PAGE_WORLD_H * next) / 2f,
+        )
+    }
 
     fun applyZoom(factor: Float, pivot: Offset) {
         val old = scale
@@ -119,8 +163,12 @@ class CanvasTransform {
     fun zoomBy(factor: Float) = applyZoom(factor, viewportCenter)
 
     fun reset() {
-        scale = 1f
-        offset = Offset.Zero
+        if (hasViewport) {
+            fitToViewport()
+        } else {
+            scale = 1f
+            offset = Offset.Zero
+        }
     }
 }
 
@@ -185,6 +233,8 @@ fun CanvasView(
     val livePoints = remember { mutableStateListOf<InkPoint>() }
     var liveShape by remember { mutableStateOf<LiveShape?>(null) }
     var dragPreview by remember { mutableStateOf<DragPreview?>(null) }
+    val density = LocalDensity.current
+    val fitPaddingPx = remember(density) { with(density) { 12.dp.toPx() } }
 
     val assetShas = remember(page.id, page.backgroundAssetId, page.objects) {
         buildList {
@@ -200,7 +250,10 @@ fun CanvasView(
         modifier = modifier
             .fillMaxSize()
             .clipToBounds()
-            .background(Color(0xFFE7E3DA))
+            .background(Color(0xFFEFE8D4))
+            .onSizeChanged { size ->
+                transform.attachViewport(size.width.toFloat(), size.height.toFloat(), fitPaddingPx)
+            }
             .pointerInput(page.id, tool) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -359,7 +412,7 @@ fun CanvasView(
             val objects = objectsState.value
             val sc = transform.scale
             val off = transform.offset
-            transform.viewportCenter = Offset(size.width / 2f, size.height / 2f)
+            transform.syncViewportSize(size.width, size.height)
 
             fun sx(wx: Float): Float = wx * sc + off.x
             fun sy(wy: Float): Float = wy * sc + off.y
@@ -380,7 +433,7 @@ fun CanvasView(
                     dstSize = IntSize(pageRectScreen.width.roundToInt().coerceAtLeast(1), pageRectScreen.height.roundToInt().coerceAtLeast(1)),
                 )
                 drawRect(
-                    color = Color(0xFF9CA3AF),
+                    color = Color(0xFFB8AD98),
                     topLeft = Offset(off.x, off.y),
                     size = pageRectScreen,
                     style = Stroke(1.5f),
@@ -392,19 +445,19 @@ fun CanvasView(
                     size = pageRectScreen,
                 )
                 drawRect(
-                    color = Color(0xFF9CA3AF),
+                    color = Color(0xFFB8AD98),
                     topLeft = Offset(off.x, off.y),
                     size = pageRectScreen,
                     style = Stroke(1.5f),
                 )
             } else {
                 drawRect(
-                    color = Color(0xFFFCFBF8),
+                    color = Color(0xFFFFFCF3),
                     topLeft = Offset(off.x, off.y),
                     size = pageRectScreen,
                 )
                 drawRect(
-                    color = Color(0xFFCFC9BD),
+                    color = Color(0xFFD8CFBD),
                     topLeft = Offset(off.x, off.y),
                     size = pageRectScreen,
                     style = Stroke(1.5f),
@@ -519,8 +572,8 @@ fun CanvasView(
                         if (bmp != null) {
                             drawImage(image = bmp.asImageBitmap(), dstOffset = dstOffset, dstSize = dstSize)
                         } else {
-                            drawRect(Color(0xFFE0E7FF), topLeft = Offset(dstOffset.x.toFloat(), dstOffset.y.toFloat()), size = Size(dstSize.width.toFloat(), dstSize.height.toFloat()))
-                            drawRect(Color(0xFF6366F1), topLeft = Offset(dstOffset.x.toFloat(), dstOffset.y.toFloat()), size = Size(dstSize.width.toFloat(), dstSize.height.toFloat()), style = Stroke(2f))
+                            drawRect(Color(0xFFD6EDE4), topLeft = Offset(dstOffset.x.toFloat(), dstOffset.y.toFloat()), size = Size(dstSize.width.toFloat(), dstSize.height.toFloat()))
+                            drawRect(Color(0xFF1F6A58), topLeft = Offset(dstOffset.x.toFloat(), dstOffset.y.toFloat()), size = Size(dstSize.width.toFloat(), dstSize.height.toFloat()), style = Stroke(2f))
                         }
                     }
                     else -> {
@@ -533,7 +586,7 @@ fun CanvasView(
                     val r = obj.rect
                     if (r != null) {
                         drawRect(
-                            color = Color(0xFF2563EB),
+                            color = Color(0xFF1F6A58),
                             topLeft = Offset(sx(r.x + ddx) - 4f, sy(r.y + ddy) - 4f),
                             size = Size(r.w * sc + 8f, r.h * sc + 8f),
                             style = Stroke(width = 2f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 6f), 0f)),
@@ -584,7 +637,7 @@ fun CanvasView(
             if (objects.isEmpty() && bgSha.isNullOrBlank() && livePoints.isEmpty() && liveShape == null) {
                 val paint = android.graphics.Paint().apply {
                     isAntiAlias = true
-                    setColor(0xFF9CA3AF.toInt())
+                    setColor(0xFF8A7F6F.toInt())
                     textAlign = android.graphics.Paint.Align.CENTER
                     textSize = 30f
                 }

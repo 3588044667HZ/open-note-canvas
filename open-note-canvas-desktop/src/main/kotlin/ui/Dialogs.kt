@@ -24,8 +24,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import data.parseHexColor
 import java.io.File
 import javax.swing.JFileChooser
@@ -97,6 +100,8 @@ fun ToolbarButton(
     selected: Boolean = false,
     enabled: Boolean = true,
     accent: Boolean = false,
+    icon: String? = null,
+    contentDescription: String = label,
     onClick: () -> Unit,
 ) {
     val bg = when {
@@ -116,10 +121,24 @@ fun ToolbarButton(
             .then(
                 if (selected) Modifier else Modifier.background(Color.White, RoundedCornerShape(6.dp))
             )
+            .then(
+                if (contentDescription.isNotBlank()) {
+                    Modifier.semantics { this.contentDescription = contentDescription }
+                } else {
+                    Modifier
+                }
+            )
             .clickable(enabled = enabled) { onClick() }
-            .padding(horizontal = 10.dp, vertical = 6.dp),
+            .padding(horizontal = if (label.isBlank()) 7.dp else 10.dp, vertical = 6.dp),
     ) {
-        Text(label, color = fg, style = MaterialTheme.typography.labelLarge, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            if (icon != null) {
+                BiIcon(icon = icon, contentDescription = null, tint = fg, size = 15.sp)
+            }
+            if (label.isNotBlank()) {
+                Text(label, color = fg, style = MaterialTheme.typography.labelLarge, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+            }
+        }
     }
 }
 

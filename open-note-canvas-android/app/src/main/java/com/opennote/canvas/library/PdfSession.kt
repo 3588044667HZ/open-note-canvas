@@ -25,6 +25,7 @@ class PdfSession private constructor(
     private val pfd: ParcelFileDescriptor,
     private val renderer: PdfRenderer,
     private val file: File,
+    private val deleteOnClose: Boolean,
 ) {
     private val lock = Any()
     private var closed = false
@@ -125,7 +126,7 @@ class PdfSession private constructor(
             closed = true
             runCatching { renderer.close() }
             runCatching { pfd.close() }
-            runCatching { file.delete() }
+            if (deleteOnClose) runCatching { file.delete() }
         }
     }
 
@@ -139,11 +140,11 @@ class PdfSession private constructor(
         private const val MAX_PIXELS_THUMB = 300_000f
         private const val MAX_SIDE_THUMB = 512f
 
-        fun open(file: File): PdfSession {
+        fun open(file: File, deleteOnClose: Boolean = true): PdfSession {
             val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
             try {
                 val renderer = PdfRenderer(pfd)
-                return PdfSession(pfd, renderer, file)
+                return PdfSession(pfd, renderer, file, deleteOnClose)
             } catch (e: Exception) {
                 runCatching { pfd.close() }
                 throw e

@@ -71,12 +71,17 @@ import data.CloudPreviewTooLargeException
 import data.DocxDocument
 import data.DocxParseException
 import data.DocxPreview
+import data.MAX_TEXT_PREVIEW_BYTES
+import data.PREVIEW_EXT_PDF
+import data.PREVIEW_PIPELINE_PDF
 import data.PdfDocument
 import data.PptxDocument
 import data.PptxParseException
 import data.PptxPreview
 import data.decodeTextBytes
 import data.formatCloudSize
+import data.previewExtFor
+import data.previewPipelineFor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -130,7 +135,6 @@ class CloudPreviewState(
     var loading by mutableStateOf(true)
     var error by mutableStateOf<String?>(null)
     var pdfDoc by mutableStateOf<PdfDocument?>(null)
-    var tmpFile by mutableStateOf<File?>(null)
     var pageCount by mutableStateOf(0)
     var pageIndex by mutableStateOf(0)
     var bitmap by mutableStateOf<ImageBitmap?>(null)
@@ -144,6 +148,7 @@ class CloudPreviewState(
     var downloadStatus by mutableStateOf<String?>(null)
     var loadProgress by mutableStateOf<String?>(null)
     var reloadKey by mutableStateOf(0)
+    var outlineOpen by mutableStateOf(false)
 
     val vScroll = ScrollState(0)
     val hScroll = ScrollState(0)
@@ -171,25 +176,25 @@ class CloudPreviewState(
         pptxDoc = null
         slideIndex = 0
         downloadStatus = null
+        outlineOpen = false
         try {
             if ((kind == "word" || kind == "pptx") && file.size > LibraryLimits.MAX_PREVIEW_BYTES) {
                 error = if (kind == "pptx") PptxPreview.TOO_LARGE_MESSAGE else DocxPreview.TOO_LARGE_MESSAGE
             } else {
-                // Record "/open" before previewing; failures never block preview.
-                controller.recordOpenQuietly(file.id)
+                // Cache hits return immediately (offline-safe); misses record "/open" inside the controller.
                 when (kind) {
                     "pdf" -> {
-                        val dir = controller.app.paths.tmpDir.apply { mkdirs() }
-                        val tmp = File.createTempFile("onc-library-preview-", ".pdf", dir)
-                        tmpFile = tmp
-                        withContext(Dispatchers.IO) {
-                            controller.downloadPreviewTemp(file.id, tmp) { done, total ->
+                        val cached = controller.cachedPreviewFile(
+                            file = file,
+                            kind = "pdf",
+                            pipeline = PREVIEW_PIPELINE_PDF,
+                            ext = PREVIEW_EXT_PDF,
+                            onProgress = { done, total ->
                                 val msg = if (total > 0) "Downloading PDF… ${done * 100 / total}%" else "Downloading PDF… ${formatCloudSize(done)}"
                                 scope.launch { loadProgress = msg }
-                            }
-                        }
-                        val doc = PdfDocument.open(tmp, keepFile = false)
-                        tmpFile = null
+                            },
+                        )
+                        val doc = PdfDocument.open(cached, keepFile = true)
                         pdfDoc = doc
                         pageCount = doc.pageCount
                         pageIndex = 0
@@ -197,7 +202,14 @@ class CloudPreviewState(
                     "text", "markdown" -> {
                         loadProgress = "Reading content…"
                         val text = withContext(Dispatchers.IO) {
-                            val bytes = controller.fetchPreviewBytes(file.id)
+                            val bytes = controller.cachedPreviewBytes(
+                                file = file,
+                                kind = kind,
+                                maxBytes = MAX_TEXT_PREVIEW_BYTES,
+                                pipeline = previewPipelineFor(kind),
+                                ext = previewExtFor(kind),
+                                truncate = true,
+                            )
                             decodeTextBytes(bytes)
                         }
                         if (kind == "markdown") markdownContent = text else textContent = text
@@ -205,9 +217,10 @@ class CloudPreviewState(
                     "word" -> {
                         loadProgress = "Downloading Word document…"
                         val bytes = withContext(Dispatchers.IO) {
-                            controller.fetchPreviewBytes(
-                                fileId = file.id,
-                                maxBytes = LibraryLimits.MAX_PREVIEW_BYTES,
+                            controller.cachedPreviewBytes(
+                                file = file,
+                                kind = "word",
+                                maxBytes = LibraryLimits.MAX_PREVIEW_BYTES.toInt(),
                             ) { done, total ->
                                 val msg = if (total > 0) {
                                     "Downloading Word document… ${done * 100 / total}%"
@@ -223,9 +236,10 @@ class CloudPreviewState(
                     "pptx" -> {
                         loadProgress = "Downloading presentation…"
                         val bytes = withContext(Dispatchers.IO) {
-                            controller.fetchPreviewBytes(
-                                fileId = file.id,
-                                maxBytes = LibraryLimits.MAX_PREVIEW_BYTES,
+                            controller.cachedPreviewBytes(
+                                file = file,
+                                kind = "pptx",
+                                maxBytes = LibraryLimits.MAX_PREVIEW_BYTES.toInt(),
                             ) { done, total ->
                                 val msg = if (total > 0) {
                                     "Downloading presentation… ${done * 100 / total}%"
@@ -254,8 +268,6 @@ class CloudPreviewState(
         } catch (e: CancellationException) {
             throw e
         } catch (e: Throwable) {
-            runCatching { tmpFile?.delete() }
-            tmpFile = null
             error = when {
                 e is CloudPreviewTooLargeException -> e.message ?: "File is too large to preview"
                 kind == "word" && e is DocxParseException -> e.message ?: "Could not parse Word document"
@@ -293,8 +305,6 @@ class CloudPreviewState(
         scope.cancel()
         runCatching { pdfDoc?.close() }
         pdfDoc = null
-        runCatching { tmpFile?.delete() }
-        tmpFile = null
     }
 }
 
@@ -450,7 +460,7 @@ private fun CloudPreviewContent(
                 if (ev.type == KeyEventType.KeyDown) {
                     when {
                         ev.key == Key.Escape -> {
-                            onToggleFullscreen()
+                            if (state.outlineOpen) state.outlineOpen = false else onToggleFullscreen()
                             true
                         }
                         ev.key == Key.F11 -> {
@@ -468,12 +478,13 @@ private fun CloudPreviewContent(
     }
 
     Surface(modifier = Modifier.fillMaxSize().then(fullscreenKeyModifier), color = Color.White) {
-        if (fullscreen) {
-            Box(Modifier.fillMaxSize()) {
-                CloudPreviewBody(state = state, fullscreen = true, onDismiss = onDismiss)
-                CloudPreviewFullscreenOverlay(state = state, onExitFullscreen = onToggleFullscreen)
-            }
-        } else {
+        Box(Modifier.fillMaxSize()) {
+            if (fullscreen) {
+                Box(Modifier.fillMaxSize()) {
+                    CloudPreviewBody(state = state, fullscreen = true, onDismiss = onDismiss)
+                    CloudPreviewFullscreenOverlay(state = state, onExitFullscreen = onToggleFullscreen)
+                }
+            } else {
             Column(Modifier.fillMaxSize()) {
                 Row(
                     modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
@@ -531,6 +542,13 @@ private fun CloudPreviewContent(
                             enabled = total > 0 && state.slideIndex < total - 1 && !state.loading,
                         ) { Text("Next") }
                     }
+                    if (kind == "word" && state.error == null) {
+                        OutlinedButton(onClick = { state.outlineOpen = true }) {
+                            BiIcon(Bi.LIST, contentDescription = null, tint = InkBlue, size = 15.sp)
+                            Spacer(Modifier.width(5.dp))
+                            Text("Outline", maxLines = 1)
+                        }
+                    }
                     Spacer(Modifier.width(4.dp))
                     OutlinedButton(onClick = { state.startPreviewDownload() }, enabled = !state.downloading) {
                         Text(if (state.downloading) "Downloading…" else "Download")
@@ -545,6 +563,24 @@ private fun CloudPreviewContent(
                     }
                 }
                 CloudPreviewBody(state = state, fullscreen = false, onDismiss = onDismiss)
+            }
+        }
+            if (kind == "word" && state.outlineOpen) {
+                val doc = state.docxDoc
+                val entries = remember(doc) { doc?.let { buildWordOutline(it.blocks) }.orEmpty() }
+                DocumentOutlineDrawer(
+                    entries = wordOutlineDrawerEntries(entries),
+                    loading = state.loading,
+                    loadingText = "Parsing Word document…",
+                    emptyHint = "Headings (levels 1–6) from this Word document will appear here.",
+                    onSelect = { index ->
+                        state.outlineOpen = false
+                        entries.getOrNull(index)?.let { entry ->
+                            state.scope.launch { runCatching { state.wordListState.scrollToItem(entry.blockIndex) } }
+                        }
+                    },
+                    onDismiss = { state.outlineOpen = false },
+                )
             }
         }
     }
@@ -571,6 +607,10 @@ private fun CloudPreviewFullscreenOverlay(
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             PreviewChip("Exit fullscreen", onClick = onExitFullscreen)
+            if (state.kind == "word") {
+                PreviewToolDivider()
+                PreviewChip("Outline", icon = Bi.LIST, onClick = { state.outlineOpen = true })
+            }
             if (chrome.showSlideNav) {
                 PreviewToolDivider()
                 PreviewChip("‹ Prev", enabled = chrome.canPrev) {
@@ -595,17 +635,22 @@ private fun CloudPreviewFullscreenOverlay(
 private fun PreviewChip(
     label: String,
     enabled: Boolean = true,
+    icon: String? = null,
     onClick: () -> Unit,
 ) {
-    Box(
+    Row(
         modifier = Modifier
             .clip(RoundedCornerShape(8.dp))
             .background(Color.White)
             .border(1.dp, PanelBorder, RoundedCornerShape(8.dp))
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 7.dp),
-        contentAlignment = Alignment.Center,
+        verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (icon != null) {
+            BiIcon(icon, contentDescription = null, tint = if (enabled) InkSlate else Color(0xFFCBD5E1), size = 13.sp)
+            if (label.isNotEmpty()) Spacer(Modifier.width(5.dp))
+        }
         Text(
             label,
             color = if (enabled) InkSlate else Color(0xFFCBD5E1),
