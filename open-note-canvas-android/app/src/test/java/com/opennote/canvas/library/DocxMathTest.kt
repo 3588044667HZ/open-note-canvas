@@ -529,6 +529,7 @@ class DocxMathTest {
 
             val xml = String(outZip["word/document.xml"]!!, Charsets.UTF_8)
             assertFalse("converted XML must not contain oMath", xml.contains("oMath"))
+            assertTrue(xml.contains("X⊕Y"))
             assertTrue(xml.contains("p∨(q∧r)"))
             assertTrue(xml.contains("(p↔r)∧(¬q∨s)"))
             assertTrue(xml.contains("¬(p∨(q→(r∧¬p)))→(r∨¬s)"))

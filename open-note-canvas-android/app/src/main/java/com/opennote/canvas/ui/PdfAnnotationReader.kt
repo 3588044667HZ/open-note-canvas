@@ -100,9 +100,12 @@ import com.opennote.canvas.library.PdfAnnotationDefaults
 import com.opennote.canvas.library.PdfAnnotationGeometry
 import com.opennote.canvas.library.PdfAnnotationInfo
 import com.opennote.canvas.library.PdfAnnotationPalette
+import com.opennote.canvas.library.PdfBoxMemory
+import com.opennote.canvas.library.PdfEditPlan
 import com.opennote.canvas.library.PdfFullscreen
 import com.opennote.canvas.library.PdfOutline
 import com.opennote.canvas.library.PdfOutlineRow
+import com.opennote.canvas.library.PdfPageEditor
 import com.opennote.canvas.library.PdfPanelTab
 import com.opennote.canvas.library.PdfReaderState
 import com.opennote.canvas.library.PdfReaderTool
@@ -110,6 +113,11 @@ import com.opennote.canvas.library.PdfReaderUiState
 import com.opennote.canvas.library.PdfViewport
 import com.opennote.canvas.library.PdfZoom
 import com.opennote.canvas.library.TextLayerStatus
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.IOException
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -159,9 +167,16 @@ fun PdfAnnotationReaderOverlay(
     val ui = reader.ui
     var fullscreen by rememberSaveable(file.id) { mutableStateOf(false) }
     var outlineOpen by remember(file.id) { mutableStateOf(false) }
+    var editPagesOpen by remember(file.id) { mutableStateOf(false) }
     var notePoint by remember(file.id) { mutableStateOf<NormPoint?>(null) }
     var editingNote by remember(file.id) { mutableStateOf<LibraryAnnotation?>(null) }
     var confirmClear by remember { mutableStateOf(false) }
+    LaunchedEffect(ui.pageEditNotice) {
+        if (ui.pageEditNotice != null) {
+            delay(4000L)
+            reader.clearPageEditNotice()
+        }
+    }
     val outlineEntries = remember(ui.outline) {
         PdfOutline.flatten(ui.outline, emptySet()).map { row ->
             OutlineEntry(
@@ -216,9 +231,17 @@ fun PdfAnnotationReaderOverlay(
                             pdfImporting = pdfImporting,
                             onFullscreen = { fullscreen = true },
                             onOutline = { outlineOpen = true },
+                            onEdit = {
+                                reader.setPanelOpen(false)
+                                outlineOpen = false
+                                editPagesOpen = true
+                            },
                         )
                         if (ui.exporting) {
                             LinearProgressIndicator(Modifier.fillMaxWidth())
+                        }
+                        ui.pageEditNotice?.let { msg ->
+                            NoticeBanner(text = msg)
                         }
                         ui.exportNotice?.let { msg ->
                             NoticeBanner(text = msg)
@@ -310,6 +333,23 @@ fun PdfAnnotationReaderOverlay(
                         },
                     )
                 }
+                if (editPagesOpen) {
+                    PdfPageEditSheet(
+                        pageCount = ui.pageCount,
+                        originalFileName = file.name,
+                        onRenderThumbnail = { originalIndex ->
+                            reader.renderEditThumbnail(originalIndex)
+                        },
+                        onSaveCopy = { plan ->
+                            savePageEditedCopy(context, reader, state, file, plan)
+                        },
+                        onClose = { editPagesOpen = false },
+                        onSaved = { created ->
+                            editPagesOpen = false
+                            reader.onPageEditSaved(created.name)
+                        },
+                    )
+                }
             }
         }
 
@@ -389,6 +429,7 @@ private fun ReaderTopBar(
     pdfImporting: Boolean = false,
     onFullscreen: () -> Unit = {},
     onOutline: () -> Unit = {},
+    onEdit: () -> Unit = {},
 ) {
     val file = reader.file
     val bookmarked = ui.annotations.any {
@@ -480,6 +521,16 @@ private fun ReaderTopBar(
                 ) {
                     BiIcon(Bi.LIST_NESTED, contentDescription = "Outline", size = 15.sp)
                     Text("Outline", fontSize = 12.sp, maxLines = 1)
+                }
+                TextButton(
+                    onClick = onEdit,
+                    enabled = ready && reader.sourcePdfFile() != null && !ui.exporting,
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                    modifier = Modifier.height(34.dp),
+                ) {
+                    BiIcon(Bi.PENCIL_SQUARE, contentDescription = "Edit pages", size = 14.sp)
+                    Spacer(Modifier.width(3.dp))
+                    Text("Edit", fontSize = 12.sp, maxLines = 1)
                 }
                 Spacer(Modifier.width(6.dp))
                 TextButton(
@@ -1543,4 +1594,36 @@ private fun NoteInputDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
+}
+
+/**
+ * Applies [plan] to the reader's cached source PDF with PdfBox into a temporary file under
+ * cacheDir/pdf-edit-*, uploads it as a NEW Cloud Library copy via [CloudLibraryState], and always
+ * removes the temporary output (success or failure). The original PDF and annotations are not
+ * modified; failures are rethrown so the edit sheet can keep the plan and offer retry.
+ */
+private suspend fun savePageEditedCopy(
+    context: Context,
+    reader: PdfReaderState,
+    state: CloudLibraryState,
+    file: LibraryFile,
+    plan: PdfEditPlan,
+): LibraryFile {
+    val source = reader.sourcePdfFile() ?: throw IOException("PDF is not ready yet")
+    val baseDir = File(context.cacheDir, "pdf-edit")
+    val workDir = File(baseDir, "edit-${System.currentTimeMillis()}-${System.nanoTime()}")
+    if (!workDir.mkdirs() && !workDir.isDirectory) throw IOException("Cannot create temp folder")
+    val output = File(workDir, "edited.pdf")
+    try {
+        return withContext(Dispatchers.IO) {
+            output.outputStream().use { out ->
+                PdfPageEditor.apply(context, source, plan, out)
+            }
+            if (!output.isFile || output.length() <= 0L) throw IOException("Edited PDF is empty")
+            state.saveEditedPdfCopy(file, output)
+        }
+    } finally {
+        runCatching { PdfBoxMemory.deleteRecursively(workDir) }
+        runCatching { if (baseDir.isDirectory && baseDir.list()?.isEmpty() == true) baseDir.delete() }
+    }
 }

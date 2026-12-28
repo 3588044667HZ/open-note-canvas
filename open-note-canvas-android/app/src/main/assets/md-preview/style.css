@@ -1,0 +1,216 @@
+:root {
+  --md-bg: #fdf8ee;
+  --md-fg: #2a2218;
+  --md-muted: #7a6f60;
+  --md-primary: #8a5a2b;
+  --md-code-bg: #efe8d4;
+  --md-divider: #d9d0bc;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--md-bg);
+}
+
+body {
+  color: var(--md-fg);
+  font-family: -apple-system, "Noto Sans", "Roboto", "Segoe UI", sans-serif;
+  font-size: 13.5px;
+  line-height: 21px;
+  -webkit-text-size-adjust: 100%;
+  word-wrap: break-word;
+  overflow-wrap: anywhere;
+}
+
+#content {
+  box-sizing: border-box;
+  padding: 14px 16px 28px;
+}
+
+#content > :first-child {
+  margin-top: 0;
+}
+
+p {
+  margin: 0 0 8px;
+}
+
+h1,
+h2,
+h3,
+h4,
+h5,
+h6 {
+  margin: 14px 0 6px;
+  font-weight: 700;
+  line-height: 1.35;
+  scroll-margin-top: 14px;
+}
+
+h1 {
+  font-size: 20px;
+  line-height: 27px;
+}
+
+h2 {
+  font-size: 17.5px;
+  line-height: 24px;
+}
+
+h3 {
+  font-size: 15.5px;
+  line-height: 22px;
+}
+
+h4 {
+  font-size: 14.5px;
+  line-height: 21px;
+}
+
+h5,
+h6 {
+  font-size: 13.5px;
+  line-height: 21px;
+}
+
+code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--md-code-bg);
+  font-family: ui-monospace, "Roboto Mono", Menlo, Consolas, monospace;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+pre {
+  margin: 8px 0;
+  padding: 10px;
+  border-radius: 8px;
+  background: var(--md-code-bg);
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+pre code {
+  padding: 0;
+  background: transparent;
+  white-space: pre;
+  font-size: 12px;
+  line-height: 18px;
+}
+
+blockquote {
+  margin: 8px 0;
+  padding: 2px 0 2px 10px;
+  border-left: 3px solid var(--md-primary);
+  color: var(--md-muted);
+}
+
+blockquote > :last-child {
+  margin-bottom: 0;
+}
+
+ul,
+ol {
+  margin: 6px 0 8px;
+  padding-left: 22px;
+}
+
+li {
+  margin: 2px 0;
+}
+
+a {
+  color: var(--md-primary);
+  text-decoration: underline;
+}
+
+hr {
+  margin: 10px 0;
+  border: 0;
+  border-top: 1px solid var(--md-divider);
+}
+
+table {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  margin: 8px 0;
+  border-collapse: collapse;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+th,
+td {
+  min-width: 3.5em;
+  max-width: 18em;
+  padding: 5px 8px;
+  border: 1px solid var(--md-divider);
+  vertical-align: top;
+  overflow-wrap: break-word;
+}
+
+th {
+  background: var(--md-code-bg);
+  font-weight: 700;
+}
+
+img {
+  max-width: 100%;
+  height: auto;
+}
+
+img.md-image-error {
+  display: inline-block;
+  min-width: 48px;
+  min-height: 22px;
+  border: 1px dashed var(--md-divider);
+  border-radius: 4px;
+  background: var(--md-code-bg);
+  color: var(--md-muted);
+  font-size: 12px;
+  line-height: 20px;
+  overflow: hidden;
+}
+
+.md-truncated {
+  margin: 0 0 8px;
+  color: var(--md-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.md-math {
+  color: var(--md-fg);
+}
+
+.md-math-inline {
+  display: inline;
+}
+
+.md-math-display {
+  display: block;
+  max-width: 100%;
+  margin: 8px 0;
+  padding: 2px 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+}
+
+.md-math-display .katex-display {
+  margin: 0.4em 0;
+}
+
+.md-math .katex {
+  font-size: 1.05em;
+}
+
+.md-math-error {
+  padding: 0;
+  background: transparent;
+  color: #cc3333;
+}

@@ -637,6 +637,9 @@ private fun MarkdownEditorBody(
     onPreviewScrollHandled: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val attachmentResolver = remember(state) {
+        MarkdownAttachmentResolver { src -> state.resolveMarkdownAttachment(src) }
+    }
     Box(modifier) {
         when (ui.phase) {
             MarkdownEditorPhase.LOADING -> CloudLoadingBox(
@@ -687,6 +690,7 @@ private fun MarkdownEditorBody(
                     state = previewListState,
                     scrollRequest = previewScrollRequest,
                     onScrollRequestHandled = onPreviewScrollHandled,
+                    attachmentResolver = attachmentResolver,
                 )
             }
         }
@@ -806,6 +810,9 @@ private fun MarkdownTooLargeView(
                 markdown = s.data.text,
                 modifier = Modifier.weight(1f).fillMaxWidth(),
                 truncated = s.data.truncated,
+                attachmentResolver = MarkdownAttachmentResolver { src ->
+                    state.resolveMarkdownAttachment(src)
+                },
             )
         }
     }

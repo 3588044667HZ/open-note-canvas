@@ -3,6 +3,7 @@ package com.opennote.canvas.ui
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -30,6 +31,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -39,6 +41,7 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -112,6 +115,43 @@ internal fun toolIcon(tool: Tool): String = when (tool) {
 
 internal fun toolContentDescription(tool: Tool): String = tool.label
 
+internal enum class ToolGroup(
+    val title: String,
+    val defaultTool: Tool,
+    val tools: List<Tool>,
+) {
+    PEN("Pen", Tool.PEN, listOf(Tool.PEN, Tool.ERASER)),
+    SELECT("Select & Pan", Tool.SELECT, listOf(Tool.SELECT, Tool.PAN)),
+    SHAPE(
+        "Shapes",
+        Tool.RECT,
+        listOf(Tool.RECT, Tool.OVAL, Tool.LINE, Tool.ARROW, Tool.TRIANGLE, Tool.DIAMOND, Tool.STAR),
+    ),
+    CONTENT("Content", Tool.TEXT, listOf(Tool.TEXT, Tool.STICKY, Tool.TABLE, Tool.LIST, Tool.TODO)),
+}
+
+internal val toolGroups: List<ToolGroup> = ToolGroup.entries.toList()
+
+internal fun toolGroupOf(tool: Tool): ToolGroup = when (tool) {
+    Tool.PEN, Tool.ERASER -> ToolGroup.PEN
+    Tool.SELECT, Tool.PAN -> ToolGroup.SELECT
+    Tool.RECT, Tool.OVAL, Tool.LINE, Tool.ARROW, Tool.TRIANGLE, Tool.DIAMOND, Tool.STAR -> ToolGroup.SHAPE
+    Tool.TEXT, Tool.STICKY, Tool.TABLE, Tool.LIST, Tool.TODO -> ToolGroup.CONTENT
+}
+
+internal fun toolForGroup(
+    group: ToolGroup,
+    currentTool: Tool,
+    lastUsed: Map<ToolGroup, Tool> = emptyMap(),
+): Tool {
+    if (currentTool in group.tools) return currentTool
+    val remembered = lastUsed[group]
+    return if (remembered != null && remembered in group.tools) remembered else group.defaultTool
+}
+
+internal fun toolGroupContentDescription(group: ToolGroup, shownTool: Tool): String =
+    "${group.title} tools, current ${shownTool.label}"
+
 @Composable
 fun EditorScreen(app: AppState) {
     val page = app.currentPage ?: return
@@ -122,8 +162,11 @@ fun EditorScreen(app: AppState) {
     val screenWidthDp = configuration.screenWidthDp
     val isNarrow = screenWidthDp < 700
     val drawerWidth = minOf(screenWidthDp.dp * 0.82f, 300.dp)
+    val toolPanelWidth = minOf(264.dp, (screenWidthDp - 24).coerceAtLeast(180).dp)
 
     var tool by remember { mutableStateOf(Tool.PEN) }
+    val lastToolByGroup = remember { mutableStateMapOf<ToolGroup, Tool>() }
+    var openToolGroup by remember { mutableStateOf<ToolGroup?>(null) }
     var color by remember { mutableStateOf(InkPalette.colors[0].second) }
     var strokeWidth by remember { mutableStateOf(4f) }
     var showPages by remember(isNarrow) { mutableStateOf(!isNarrow) }
@@ -194,14 +237,42 @@ fun EditorScreen(app: AppState) {
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    for (t in Tool.entries) {
-                        ToolIconButton(
-                            icon = toolIcon(t),
-                            contentDescription = toolContentDescription(t),
-                            selected = tool == t,
-                        ) {
-                            tool = t
-                            if (t != Tool.SELECT) app.selectObject(null)
+                    for (group in toolGroups) {
+                        val activeGroup = toolGroupOf(tool) == group
+                        val shownTool = toolForGroup(group, tool, lastToolByGroup)
+                        Box {
+                            ToolGroupButton(
+                                icon = toolIcon(shownTool),
+                                contentDescription = toolGroupContentDescription(group, shownTool),
+                                selected = activeGroup,
+                                expanded = openToolGroup == group,
+                                onClick = {
+                                    openToolGroup = if (openToolGroup == group) null else group
+                                },
+                            )
+                            DropdownMenu(
+                                expanded = openToolGroup == group,
+                                onDismissRequest = {
+                                    if (openToolGroup == group) openToolGroup = null
+                                },
+                                modifier = Modifier.width(toolPanelWidth),
+                                shape = RoundedCornerShape(14.dp),
+                                containerColor = MaterialTheme.colorScheme.surface,
+                                tonalElevation = 0.dp,
+                                shadowElevation = 6.dp,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+                            ) {
+                                ToolGroupMenu(
+                                    group = group,
+                                    currentTool = tool,
+                                    onSelect = { t ->
+                                        tool = t
+                                        lastToolByGroup[group] = t
+                                        openToolGroup = null
+                                        if (t != Tool.SELECT) app.selectObject(null)
+                                    },
+                                )
+                            }
                         }
                     }
                 }
@@ -969,6 +1040,132 @@ private fun ToolIconButton(
         ) {
             BiIcon(icon = icon, contentDescription = null, tint = foreground, size = 18.sp)
         }
+    }
+}
+
+@Composable
+private fun ToolGroupButton(
+    icon: String,
+    contentDescription: String,
+    selected: Boolean,
+    expanded: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val background = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
+    val foreground = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+    Box(
+        modifier = modifier
+            .size(36.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .semantics(mergeDescendants = true) {
+                this.contentDescription = contentDescription
+                role = Role.Button
+                this.selected = selected
+            },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(background)
+                .border(
+                    width = if (expanded) 1.dp else 0.dp,
+                    color = if (expanded) MaterialTheme.colorScheme.primary else Color.Transparent,
+                    shape = RoundedCornerShape(10.dp),
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            BiIcon(
+                icon = icon,
+                contentDescription = null,
+                tint = foreground,
+                size = 18.sp,
+                modifier = Modifier.padding(bottom = 2.dp),
+            )
+            BiIcon(
+                icon = Bi.CHEVRON_DOWN,
+                contentDescription = null,
+                tint = foreground.copy(alpha = 0.75f),
+                size = 8.sp,
+                modifier = Modifier.align(Alignment.BottomEnd).padding(end = 2.dp, bottom = 1.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun ToolGroupMenu(
+    group: ToolGroup,
+    currentTool: Tool,
+    onSelect: (Tool) -> Unit,
+) {
+    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+        Text(
+            text = group.title,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 2.dp, bottom = 6.dp),
+        )
+        for (row in group.tools.chunked(4)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                for (t in row) {
+                    ToolMenuItem(
+                        tool = t,
+                        selected = t == currentTool,
+                        onClick = { onSelect(t) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ToolMenuItem(
+    tool: Tool,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val background = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
+    val foreground = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant
+    val borderColor = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+    Column(
+        modifier = Modifier
+            .width(58.dp)
+            .height(54.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(background)
+            .border(if (selected) 1.5.dp else 1.dp, borderColor, RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .semantics(mergeDescendants = true) {
+                contentDescription = toolContentDescription(tool)
+                role = Role.Button
+                this.selected = selected
+            }
+            .padding(vertical = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        BiIcon(icon = toolIcon(tool), contentDescription = null, tint = foreground, size = 18.sp)
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = tool.label,
+            style = MaterialTheme.typography.labelSmall,
+            fontSize = 11.sp,
+            lineHeight = 12.sp,
+            color = foreground,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

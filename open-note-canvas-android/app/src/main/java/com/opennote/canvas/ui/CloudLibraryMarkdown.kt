@@ -310,7 +310,20 @@ fun CloudMarkdownView(
     state: LazyListState = rememberLazyListState(),
     scrollRequest: MarkdownScrollRequest? = null,
     onScrollRequestHandled: () -> Unit = {},
+    attachmentResolver: MarkdownAttachmentResolver? = null,
 ) {
+    val usesWebPreview = remember(markdown) { requiresWebMarkdownPreview(markdown) }
+    if (usesWebPreview) {
+        MarkdownMathWebView(
+            markdown = markdown,
+            modifier = modifier,
+            truncated = truncated,
+            scrollRequest = scrollRequest,
+            onScrollRequestHandled = onScrollRequestHandled,
+            attachmentResolver = attachmentResolver,
+        )
+        return
+    }
     val linkColor = MaterialTheme.colorScheme.primary
     val blocks = remember(markdown, linkColor) { parseCloudMarkdown(markdown, linkColor) }
     val headingBlockIndexes = remember(blocks) {

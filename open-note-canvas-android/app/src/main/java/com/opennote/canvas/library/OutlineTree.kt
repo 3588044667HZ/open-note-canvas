@@ -120,4 +120,88 @@ object OutlineTree {
         walk(nodes)
         return out
     }
+
+    /**
+     * Returns the root-to-target key path for [targetKey] (including [targetKey] itself), or an
+     * empty list when no node has that key.
+     */
+    fun keyPath(nodes: List<OutlineNode>, targetKey: String): List<String> {
+        val path = ArrayList<String>()
+        fun walk(list: List<OutlineNode>): Boolean {
+            for (node in list) {
+                path.add(node.key)
+                if (node.key == targetKey) return true
+                if (node.hasChildren && walk(node.children)) return true
+                path.removeAt(path.size - 1)
+            }
+            return false
+        }
+        return if (walk(nodes)) path.toList() else emptyList()
+    }
+
+    /** Ancestor keys of [targetKey] from root down, excluding [targetKey] itself. */
+    fun ancestorKeys(nodes: List<OutlineNode>, targetKey: String): Set<String> {
+        val path = keyPath(nodes, targetKey)
+        if (path.size <= 1) return emptySet()
+        return LinkedHashSet(path.dropLast(1))
+    }
+
+    /** Root-to-target key paths for every node whose entry id equals [entryId]. */
+    fun keyPathsForEntryId(nodes: List<OutlineNode>, entryId: String?): List<List<String>> {
+        if (entryId == null) return emptyList()
+        val out = ArrayList<List<String>>()
+        val path = ArrayList<String>()
+        fun walk(list: List<OutlineNode>) {
+            for (node in list) {
+                path.add(node.key)
+                if (node.entry.id == entryId) out.add(path.toList())
+                if (node.hasChildren) walk(node.children)
+                path.removeAt(path.size - 1)
+            }
+        }
+        walk(nodes)
+        return out
+    }
+
+    /**
+     * All ancestor keys of entries with [entryId]. Duplicate ids contribute every matching node's
+     * ancestors; missing ids and null return an empty set.
+     */
+    fun ancestorKeysForEntryId(nodes: List<OutlineNode>, entryId: String?): Set<String> {
+        val out = LinkedHashSet<String>()
+        for (path in keyPathsForEntryId(nodes, entryId)) {
+            if (path.size > 1) out.addAll(path.dropLast(1))
+        }
+        return out
+    }
+
+    /** Removes all ancestors of [currentKey] from [collapsed], keeping unrelated collapsed keys. */
+    fun expandToKey(nodes: List<OutlineNode>, collapsed: Set<String>, currentKey: String?): Set<String> {
+        if (currentKey == null || collapsed.isEmpty()) return collapsed
+        val ancestors = ancestorKeys(nodes, currentKey)
+        if (ancestors.isEmpty()) return collapsed
+        return collapsed - ancestors
+    }
+
+    /**
+     * Removes all ancestors of the entry matched by [currentId] from [collapsed]. Only ancestors
+     * are touched: the entry itself may stay collapsed (its row remains visible), other branches
+     * keep their collapsed state, and null/unknown ids leave [collapsed] unchanged. When duplicate
+     * ids exist, every matching entry's ancestors are expanded.
+     */
+    fun expandToCurrent(nodes: List<OutlineNode>, collapsed: Set<String>, currentId: String?): Set<String> {
+        if (currentId == null || collapsed.isEmpty()) return collapsed
+        val ancestors = ancestorKeysForEntryId(nodes, currentId)
+        if (ancestors.isEmpty()) return collapsed
+        return collapsed - ancestors
+    }
+
+    /** Index of the row with [key] in [rows], or -1 when absent/hidden. */
+    fun indexOfKey(rows: List<OutlineRow>, key: String): Int = rows.indexOfFirst { it.key == key }
+
+    /** Index of the first visible row whose entry id equals [entryId], or -1 when hidden/absent. */
+    fun indexOfEntryId(rows: List<OutlineRow>, entryId: String?): Int {
+        if (entryId == null) return -1
+        return rows.indexOfFirst { it.entry.id == entryId }
+    }
 }

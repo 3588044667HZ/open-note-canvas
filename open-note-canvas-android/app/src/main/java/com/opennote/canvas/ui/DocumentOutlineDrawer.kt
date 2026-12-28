@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -28,12 +29,14 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,6 +74,39 @@ fun DocumentOutlineDrawer(
     var collapsed by remember(entries) { mutableStateOf(emptySet<String>()) }
     val visibleRows = remember(tree, collapsed) { OutlineTree.flatten(tree, collapsed) }
     val allCollapsed = collapsibleKeys.isNotEmpty() && collapsed.containsAll(collapsibleKeys)
+    val currentEntry = remember(entries, currentId) { entries.firstOrNull { it.id == currentId } }
+    val listState = rememberLazyListState()
+    var scrollRequestId by remember(entries) { mutableStateOf<String?>(null) }
+    var scrollRequest by remember(entries) { mutableStateOf(0) }
+
+    // Expand ancestors only when the drawer opens or the current target changes, so a manual
+    // collapse (including Collapse all) is never undone by a recomposition.
+    LaunchedEffect(currentId, entries) {
+        if (currentId != null) {
+            collapsed = OutlineTree.expandToCurrent(tree, collapsed, currentId)
+            scrollRequestId = currentId
+            scrollRequest++
+        }
+    }
+
+    // Runs after visibleRows reflects the expanded state; leaves two rows of context above.
+    LaunchedEffect(scrollRequest, visibleRows) {
+        val targetId = scrollRequestId ?: return@LaunchedEffect
+        val index = OutlineTree.indexOfEntryId(visibleRows, targetId)
+        if (index >= 0) {
+            listState.scrollToItem((index - 2).coerceAtLeast(0))
+            scrollRequestId = null
+        }
+    }
+
+    val locateCurrent = {
+        val targetId = currentId
+        if (targetId != null) {
+            collapsed = OutlineTree.expandToCurrent(tree, collapsed, targetId)
+            scrollRequestId = targetId
+            scrollRequest++
+        }
+    }
 
     BoxWithConstraints(modifier.fillMaxSize()) {
         val drawerWidth = minOf(maxWidth * 0.82f, 320.dp)
@@ -112,14 +148,33 @@ fun DocumentOutlineDrawer(
                         .padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "Outline",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "Outline",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (currentEntry != null) {
+                            Text(
+                                text = currentEntry.title,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (currentEntry != null) {
+                        TextButton(
+                            onClick = locateCurrent,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.height(36.dp),
+                        ) {
+                            BiIcon(Bi.BOOKMARK, contentDescription = "Locate current", size = 14.sp)
+                        }
+                    }
                     if (collapsibleKeys.isNotEmpty()) {
                         TextButton(
                             onClick = {
@@ -164,6 +219,7 @@ fun DocumentOutlineDrawer(
 
                     else -> LazyColumn(
                         modifier = Modifier.weight(1f).fillMaxWidth(),
+                        state = listState,
                         contentPadding = PaddingValues(vertical = 6.dp),
                     ) {
                         items(visibleRows, key = { it.key }) { row ->
@@ -196,64 +252,79 @@ private fun OutlineDrawerRow(
 ) {
     val entry = row.entry
     val indentDp = row.depth.coerceIn(0, 12) * 14
-    Row(
+    val primary = MaterialTheme.colorScheme.primary
+    Box(
         Modifier
             .fillMaxWidth()
+            .padding(horizontal = 6.dp, vertical = 1.dp)
+            .clip(RoundedCornerShape(10.dp))
             .background(
-                if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.85f)
                 else Color.Transparent,
             )
-            .clickable(onClick = onClick)
-            .padding(start = (10 + indentDp).dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            .clickable(onClick = onClick),
     ) {
-        if (selected) {
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = (6 + indentDp).dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Box(
                 Modifier
                     .width(3.dp)
-                    .height(18.dp)
-                    .background(MaterialTheme.colorScheme.primary, RoundedCornerShape(2.dp)),
-            )
-            Spacer(Modifier.width(6.dp))
-        }
-        if (row.hasChildren) {
-            Box(
-                Modifier
-                    .size(24.dp)
-                    .clickable(
-                        onClickLabel = if (row.collapsed) "Expand ${entry.title}" else "Collapse ${entry.title}",
-                        onClick = onToggle,
+                    .height(20.dp)
+                    .background(
+                        if (selected) primary else Color.Transparent,
+                        RoundedCornerShape(2.dp),
                     ),
-                contentAlignment = Alignment.Center,
-            ) {
-                BiIcon(
-                    icon = if (row.collapsed) Bi.CHEVRON_RIGHT else Bi.CHEVRON_DOWN,
-                    contentDescription = if (row.collapsed) "Expand ${entry.title}" else "Collapse ${entry.title}",
-                    size = 12.sp,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.width(5.dp))
+            if (row.hasChildren) {
+                Box(
+                    Modifier
+                        .size(28.dp)
+                        .clickable(
+                            onClickLabel = if (row.collapsed) "Expand ${entry.title}" else "Collapse ${entry.title}",
+                            onClick = onToggle,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    BiIcon(
+                        icon = if (row.collapsed) Bi.CHEVRON_RIGHT else Bi.CHEVRON_DOWN,
+                        contentDescription = if (row.collapsed) "Expand ${entry.title}" else "Collapse ${entry.title}",
+                        size = 12.sp,
+                        tint = if (selected) primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            } else {
+                Spacer(Modifier.width(28.dp))
+            }
+            Text(
+                text = entry.title,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = when {
+                    selected -> FontWeight.Bold
+                    row.hasChildren -> FontWeight.Medium
+                    else -> FontWeight.Normal
+                },
+                color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer
+                else MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            val page = entry.pageIndex
+            if (page != null) {
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "${page + 1}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f)
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
                 )
             }
-        } else {
-            Spacer(Modifier.width(24.dp))
-        }
-        Text(
-            text = entry.title,
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        val page = entry.pageIndex
-        if (page != null) {
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = "${page + 1}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-            )
         }
     }
 }

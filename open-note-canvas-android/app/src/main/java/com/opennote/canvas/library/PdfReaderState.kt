@@ -85,6 +85,7 @@ data class PdfReaderUiState(
     val exporting: Boolean = false,
     val exportNotice: String? = null,
     val exportError: String? = null,
+    val pageEditNotice: String? = null,
 )
 
 /**
@@ -650,6 +651,48 @@ class PdfReaderState(
             throw t
         }
         saveName
+    }
+
+    // ---------- page editing ----------
+
+    /** Local cached PDF file used as the source for page editing; null while not ready. */
+    fun sourcePdfFile(): File? {
+        if (closed) return null
+        val source = session?.sourceFile ?: return null
+        return source.takeIf { it.isFile && it.length() > 0L }
+    }
+
+    /**
+     * Renders a small thumbnail for original page [originalIndex] for the page-edit sheet,
+     * reusing this reader's [PdfSession] (serialized with the main page render by the session
+     * lock; bounded size/pixels). Returns null on failure or when the reader is closed.
+     */
+    suspend fun renderEditThumbnail(
+        originalIndex: Int,
+        targetSidePx: Int = EDIT_THUMB_SIDE_PX,
+    ): Bitmap? {
+        if (closed) return null
+        val s = session ?: return null
+        return withContext(io) {
+            try {
+                s.renderThumbnail(originalIndex, targetSidePx, targetSidePx)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                null
+            }
+        }
+    }
+
+    fun onPageEditSaved(copyName: String) {
+        if (closed) return
+        val message = "Saved copy: ${copyName.trim().ifBlank { "Edited PDF" }}"
+        update { it.copy(pageEditNotice = message) }
+        onToast(message)
+    }
+
+    fun clearPageEditNotice() {
+        update { it.copy(pageEditNotice = null) }
     }
 
     // ---------- annotations load / sync ----------
@@ -1380,5 +1423,6 @@ class PdfReaderState(
         const val MAX_THUMBNAILS = 24
         const val MAX_PAGE_TEXT_CACHE = 10
         const val MAX_CONCURRENT_THUMBNAILS = 2
+        const val EDIT_THUMB_SIDE_PX = 240
     }
 }

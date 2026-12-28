@@ -35,6 +35,7 @@ object Bi {
     const val CHEVRON_LEFT: String = "\uF284" // bi-chevron-left
     const val CHEVRON_RIGHT: String = "\uF285" // bi-chevron-right
     const val CHEVRON_DOWN: String = "\uF282" // bi-chevron-down
+    const val CHEVRON_UP: String = "\uF286" // bi-chevron-up
     const val ARROW_REPEAT: String = "\uF130" // bi-arrow-repeat
     const val ARROW_CLOCKWISE: String = "\uF116" // bi-arrow-clockwise
     const val ARROW_COUNTERCLOCKWISE: String = "\uF117" // bi-arrow-counterclockwise

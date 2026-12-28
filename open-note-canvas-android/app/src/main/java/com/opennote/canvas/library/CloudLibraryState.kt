@@ -8,6 +8,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.OpenableColumns
+import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -46,6 +47,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.net.ConnectException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -187,6 +189,10 @@ class CloudLibraryState(
 
     private val previewCache: LibraryPreviewCache by lazy {
         LibraryPreviewCache(File(context.cacheDir, LibraryPreviewCache.CACHE_DIR_NAME))
+    }
+
+    private val attachmentCache: AttachmentCache by lazy {
+        AttachmentCache(File(context.cacheDir, AttachmentCache.CACHE_DIR_NAME))
     }
 
     init {
@@ -1422,6 +1428,30 @@ class CloudLibraryState(
         CloudTextPreview(decodeLibraryText(res.bytes), res.truncated)
     }
 
+    /**
+     * Resolves a Markdown attachment image URL (same-origin absolute or root-relative
+     * `/api/attachments/<id>/download(?size=thumb)`) to a local cached file, downloading through
+     * the existing authenticated `api` wrapper on a cache miss (401 triggers the normal unpair
+     * flow). Cache hits work offline without network access; [reset] keeps the local cache.
+     * Returns null when unpaired / token empty, URL invalid, or fetch fails.
+     */
+    suspend fun resolveMarkdownAttachment(src: String): MarkdownAttachment? {
+        if (!session.paired || session.token.isBlank()) return null
+        return try {
+            api { base, token ->
+                withContext(io) {
+                    attachmentCache.getOrFetch(src, base, token)
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: CloudUnauthorizedException) {
+            null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     /** PDF preview/reader: persistent cache under cacheDir/library-cache/ keyed by updatedAt. */
     suspend fun preparePdfPreview(
         file: LibraryFile,
@@ -1494,14 +1524,69 @@ class CloudLibraryState(
     internal suspend fun readerClearAnnotations(file: LibraryFile): LibraryAnnotationsClearResult =
         api { base, token -> LibraryApi.clearAnnotations(base, token, file.id) }
 
+    /**
+     * Saves an edited local PDF as a NEW Cloud Library PDF copy in the same folder as [file]
+     * (`<stem> (edited).pdf`); [file] and its sha/annotations are never replaced or touched.
+     * Streams [newPdf] in bounded chunks through the existing create-upload API (init -> chunk ->
+     * complete, 401 handled by [api]) and caps size with [LibraryLimits]. On success the current
+     * library list is refreshed and the created file is returned; failures are thrown to the UI.
+     */
+    suspend fun saveEditedPdfCopy(file: LibraryFile, newPdf: File): LibraryFile {
+        val totalSize = withContext(io) {
+            if (!newPdf.isFile) throw IOException("Edited PDF file is missing")
+            val len = newPdf.length()
+            if (len <= 0L) throw IOException("Edited PDF is empty")
+            if (len > LibraryLimits.MAX_FILE_BYTES) throw IOException("File exceeds the 500MB limit")
+            len
+        }
+        val name = editedPdfCopyName(file.name)
+        val created = api { base, token ->
+            val init = LibraryApi.uploadInitCreate(
+                baseUrl = base,
+                token = token,
+                folderId = file.folderId,
+                name = name,
+                totalSize = totalSize,
+            )
+            val instant = init.file
+            if (init.exists && instant != null) {
+                instant
+            } else {
+                val uploadId = init.uploadId?.takeIf { it.isNotBlank() }
+                    ?: throw ApiException(-1, "Upload init failed: missing uploadId")
+                val chunkSize = init.chunkSize.takeIf { it > 0 } ?: LibraryLimits.CHUNK_SIZE
+                val totalChunks = init.totalChunks.takeIf { it > 0 }
+                    ?: ((totalSize + chunkSize - 1) / chunkSize).toInt()
+                val have = init.haveBlocks.toSet()
+                for (seq in 0 until totalChunks) {
+                    if (seq in have) continue
+                    val offset = seq.toLong() * chunkSize
+                    val length = min(chunkSize.toLong(), totalSize - offset)
+                    if (length <= 0L) continue
+                    val bytes = withContext(io) { readLocalFileChunk(newPdf, offset, length) }
+                    LibraryApi.uploadChunk(base, token, uploadId, seq, bytes)
+                }
+                LibraryApi.uploadComplete(base, token, uploadId)
+            }
+        }
+        if (created.id.isBlank()) throw ApiException(-1, "Create failed: empty response")
+        val result = if (created.previewKind.isBlank()) created.copy(previewKind = "pdf") else created
+        withContext(Dispatchers.Main.immediate) {
+            refreshAfterMutation()
+            update { it.copy(message = "Saved copy: ${result.name.ifBlank { name }}") }
+        }
+        return result
+    }
+
     internal fun postMessage(message: String) {
         update { it.copy(message = message) }
     }
 
     /**
      * Word (.docx) preview: reject >50MB, reuse cacheDir/library-cache/ when the server updatedAt
-     * (plus sha256/size guards) still matches, otherwise download + optionally linearize OMML with
-     * [DocxMath.preprocessDocx] and commit the served .docx atomically.
+     * (plus sha256/size guards) still matches, otherwise download + linearize OMML with
+     * [DocxMath.preprocessDocxOutcome] and commit the served .docx atomically. Conversion failures
+     * abort the cache commit so a formula-less raw fallback is never permanently cached.
      */
     suspend fun prepareWordPreview(file: LibraryFile): File = withContext(io) {
         if (file.size > MAX_WORD_PREVIEW_BYTES) throw IOException(WORD_TOO_LARGE_MESSAGE)
@@ -1519,19 +1604,47 @@ class CloudLibraryState(
                 val len = raw.length()
                 if (len > MAX_WORD_PREVIEW_BYTES) throw IOException(WORD_TOO_LARGE_MESSAGE)
                 if (len <= 0L) throw IOException("Word document is empty")
-                val convertedOk = try {
-                    DocxMath.preprocessDocx(raw, work)
+                val outcome = try {
+                    DocxMath.preprocessDocxOutcome(raw, work)
                 } catch (e: CancellationException) {
-                    runCatching { work.delete() }
+                    runCatching { if (work.exists()) work.delete() }
                     throw e
-                } catch (e: Exception) {
-                    false
+                } catch (t: Throwable) {
+                    DocxMathOutcome(
+                        result = DocxMathResult.FAILED,
+                        stage = "prepare",
+                        error = "${t.javaClass.name}: ${t.message ?: ""}".take(600),
+                        cause = t,
+                    )
                 }
                 if (!isActive) throw CancellationException("Word preview cancelled")
-                if (!(convertedOk && work.isFile && work.length() > 0L)) {
-                    runCatching { if (work.exists()) work.delete() }
-                    if (!raw.renameTo(work)) {
-                        raw.copyTo(work, overwrite = true)
+                when (outcome.result) {
+                    DocxMathResult.CONVERTED -> {
+                        if (!work.isFile || work.length() <= 0L) {
+                            runCatching { if (work.exists()) work.delete() }
+                            val detail = "$WORD_MATH_FAILED_MESSAGE: output: converted file is missing or empty"
+                            runCatching { Log.w(WORD_LOG_TAG, detail) }
+                            throw IOException(detail)
+                        }
+                        if (outcome.fallbackFormulas > 0) {
+                            val warning = "Word math renderer fallback used for ${outcome.fallbackFormulas} " +
+                                "formula(s): ${outcome.fallbackError ?: "unknown error"}"
+                            runCatching { Log.w(WORD_LOG_TAG, warning) }
+                        }
+                    }
+                    DocxMathResult.NO_MATH -> {
+                        runCatching { if (work.exists()) work.delete() }
+                        if (!raw.renameTo(work)) {
+                            raw.copyTo(work, overwrite = true)
+                        }
+                    }
+                    DocxMathResult.FAILED -> {
+                        runCatching { if (work.exists()) work.delete() }
+                        runCatching { if (raw.exists()) raw.delete() }
+                        val detail = "$WORD_MATH_FAILED_MESSAGE: ${outcome.stage}: " +
+                            "${outcome.error ?: "unknown error"}"
+                        runCatching { Log.w(WORD_LOG_TAG, detail) }
+                        throw IOException(detail, outcome.cause)
                     }
                 }
             } finally {
@@ -1577,13 +1690,15 @@ class CloudLibraryState(
         private const val PREVIEW_CACHE_DIR = "library-preview"
         private const val CACHE_KIND_PDF = "pdf"
         private const val CACHE_PIPELINE_PDF = "pdf-v1"
-        private const val CACHE_KIND_WORD = "word"
-        private const val CACHE_PIPELINE_WORD = "word-math-v1"
+        internal const val CACHE_KIND_WORD = "word"
+        internal const val CACHE_PIPELINE_WORD = "word-math-v3"
         private const val CACHE_KIND_PPTX = "pptx"
         private const val CACHE_PIPELINE_PPTX = "pptx-v1"
         private const val MAX_TEXT_PREVIEW_BYTES = 4 * 1024 * 1024
         private const val MAX_WORD_PREVIEW_BYTES = LibraryLimits.MAX_PREVIEW_BYTES
         private const val WORD_TOO_LARGE_MESSAGE = "Document is larger than 50MB; download it to view."
+        private const val WORD_MATH_FAILED_MESSAGE = "Failed to convert Word formulas"
+        private const val WORD_LOG_TAG = "OpenNoteWord"
         private const val MAX_PPTX_PREVIEW_BYTES = LibraryLimits.MAX_PREVIEW_BYTES
         private const val PPTX_TOO_LARGE_MESSAGE = "Presentation is larger than 50MB; download it to view."
         private const val PREVIEW_LIMIT_DEFAULT_MESSAGE = "File is larger than the 50MB preview limit; download it to view."
@@ -1633,3 +1748,45 @@ private fun readChunk(resolver: ContentResolver, uri: Uri, offset: Long, length:
 
 /** TXT/Markdown decoding: UTF-8 (with BOM) -> GB18030 -> lenient UTF-8 fallback. */
 internal fun decodeLibraryText(bytes: ByteArray): String = MarkdownEdit.decodeBytes(bytes)
+
+private const val EDITED_PDF_STEM_LIMIT = 120
+private const val EDITED_PDF_DEFAULT_STEM = "document"
+private val EDITED_PDF_CONTROL_CHARS = Regex("[\\u0000-\\u001F\\u007F]")
+private val EDITED_PDF_UNSAFE_CHARS = Regex("[<>:\"/\\\\|?*]")
+private val EDITED_PDF_WHITESPACE = Regex("\\s+")
+
+/**
+ * Safe Cloud Library name for a page-edited PDF copy: original stem (extension/path stripped,
+ * control and path-unsafe characters replaced, whitespace collapsed, stem length capped) plus
+ * " (edited).pdf". Server-side duplicate-name rules handle collisions in the same folder.
+ */
+internal fun editedPdfCopyName(originalName: String): String {
+    val base = originalName.substringAfterLast('/').substringAfterLast('\\').trim()
+    val dot = base.lastIndexOf('.')
+    val rawStem = if (dot > 0) base.substring(0, dot) else base
+    val cleaned = rawStem
+        .replace(EDITED_PDF_CONTROL_CHARS, " ")
+        .replace(EDITED_PDF_UNSAFE_CHARS, " ")
+        .replace(EDITED_PDF_WHITESPACE, " ")
+        .trim()
+        .trimEnd('.')
+        .ifBlank { EDITED_PDF_DEFAULT_STEM }
+    val stem = if (cleaned.length > EDITED_PDF_STEM_LIMIT) {
+        cleaned.take(EDITED_PDF_STEM_LIMIT).trimEnd().ifBlank { EDITED_PDF_DEFAULT_STEM }
+    } else {
+        cleaned
+    }
+    return "$stem (edited).pdf"
+}
+
+/** Reads [length] bytes from [file] starting at [offset] (one upload chunk, bounded by Int). */
+private fun readLocalFileChunk(file: File, offset: Long, length: Long): ByteArray {
+    if (length <= 0L) return ByteArray(0)
+    if (length > Int.MAX_VALUE) throw IOException("Chunk too large")
+    val out = ByteArray(length.toInt())
+    RandomAccessFile(file, "r").use { raf ->
+        raf.seek(offset)
+        raf.readFully(out)
+    }
+    return out
+}
