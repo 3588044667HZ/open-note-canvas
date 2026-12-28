@@ -11,11 +11,13 @@ import io.ktor.client.HttpClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.RandomAccessFile
 import java.security.MessageDigest
@@ -24,6 +26,26 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 class CloudPreviewTooLargeException(message: String) : Exception(message)
+
+/** Thrown by a preparation hook when the user canceled the task before the file upload started. */
+class CloudUploadPreparationCanceled : Exception("Upload canceled")
+
+/** Result of optional pre-processing (e.g. Markdown image attachment upload) before the file upload. */
+data class PreparedUpload(
+    val file: File,
+    /** Unique temp directory owned by this prepared upload; deleted on success/failure/cancel. */
+    val temporaryDir: File? = null,
+    /** Attachments created while preparing; deleted unless the library upload succeeds. */
+    val uploadedAttachmentIds: List<String> = emptyList(),
+    val attachedImages: Int = 0,
+    val skippedImages: List<String> = emptyList(),
+)
+
+class CloudUploadPrepareContext(
+    val task: CloudUploadTask,
+    val isCanceled: () -> Boolean,
+    val onProgress: (String) -> Unit,
+)
 
 val CLOUD_ALLOWED_EXTS: List<String> = LibraryLimits.ALLOWED_EXTS.map { ".$it" }
 
@@ -94,6 +116,9 @@ data class CloudUploadTask(
     val resultFileId: String? = null,
     val resultName: String? = null,
     val uploadId: String? = null,
+    val statusNote: String? = null,
+    val attachedImages: Int = 0,
+    val skippedImages: List<String> = emptyList(),
 ) {
     val isReplace: Boolean get() = replaceFileId != null
     val isTerminal: Boolean
@@ -108,14 +133,25 @@ data class CloudUploadTask(
     val statusLabel: String
         get() = when (state) {
             CloudUploadState.QUEUED -> "Queued"
-            CloudUploadState.INITIALIZING -> "Preparing"
+            CloudUploadState.INITIALIZING -> statusNote ?: "Preparing"
             CloudUploadState.UPLOADING -> if (totalChunks > 0) "Uploading $chunksDone/$totalChunks" else "Uploading"
             CloudUploadState.COMPLETING -> "Finalizing"
-            CloudUploadState.DONE -> "Completed"
-            CloudUploadState.INSTANT -> "Instant upload"
+            CloudUploadState.DONE -> summaryText()?.let { "Completed · $it" } ?: "Completed"
+            CloudUploadState.INSTANT -> summaryText()?.let { "Instant upload · $it" } ?: "Instant upload"
             CloudUploadState.CANCELED -> "Canceled"
             CloudUploadState.ERROR -> "Failed"
         }
+
+    private fun summaryText(): String? {
+        val parts = ArrayList<String>(2)
+        if (attachedImages > 0) {
+            parts.add("$attachedImages image${if (attachedImages == 1) "" else "s"} attached")
+        }
+        if (skippedImages.isNotEmpty()) {
+            parts.add("${skippedImages.size} image${if (skippedImages.size == 1) "" else "s"} skipped")
+        }
+        return parts.takeIf { it.isNotEmpty() }?.joinToString(", ")
+    }
 }
 
 /**
@@ -130,6 +166,9 @@ class CloudUploadManager(
     private val http: HttpClient,
     private val onFinished: () -> Unit = {},
     private val onUnauthorized: () -> Unit = {},
+    private val prepareUpload: (suspend (File, CloudUploadPrepareContext) -> PreparedUpload)? = null,
+    private val deleteAttachment: suspend (String) -> Unit = {},
+    private val onTaskNotice: (String) -> Unit = {},
 ) {
     private val _tasks = MutableStateFlow<List<CloudUploadTask>>(emptyList())
     val tasks: StateFlow<List<CloudUploadTask>> = _tasks.asStateFlow()
@@ -211,7 +250,28 @@ class CloudUploadManager(
         val task = _tasks.value.firstOrNull { it.id == taskId } ?: return
         if (!task.isTerminal || task.state == CloudUploadState.DONE || task.state == CloudUploadState.INSTANT) return
         canceled.remove(taskId)
-        update(taskId) { it.copy(state = CloudUploadState.QUEUED, error = null) }
+        val markdown = isMarkdownUploadName(task.fileName)
+        update(taskId) {
+            if (markdown) {
+                // Retry re-prepares Markdown images from scratch: drop the previous upload session and
+                // chunk progress because rewritten attachment URLs (and thus sha256) will change.
+                val originalSize = runCatching { File(it.filePath).length() }.getOrDefault(it.totalSize)
+                it.copy(
+                    state = CloudUploadState.QUEUED,
+                    error = null,
+                    statusNote = if (prepareUpload != null) "Preparing images…" else null,
+                    uploadId = null,
+                    uploadedBytes = 0L,
+                    totalChunks = 0,
+                    chunksDone = 0,
+                    totalSize = originalSize,
+                    attachedImages = 0,
+                    skippedImages = emptyList(),
+                )
+            } else {
+                it.copy(state = CloudUploadState.QUEUED, error = null, statusNote = null)
+            }
+        }
         startWorker()
     }
 
@@ -240,7 +300,7 @@ class CloudUploadManager(
     }
 
     private fun markCanceled(taskId: String) {
-        update(taskId) { it.copy(state = CloudUploadState.CANCELED, error = null) }
+        update(taskId) { it.copy(state = CloudUploadState.CANCELED, error = null, statusNote = null) }
     }
 
     private suspend fun freshInit(task: CloudUploadTask, sha: String) =
@@ -266,35 +326,97 @@ class CloudUploadManager(
             )
         }
 
+    private suspend fun cleanupPrepared(prepared: PreparedUpload?, deleteAttachments: Boolean) {
+        if (prepared == null) return
+        withContext(NonCancellable) {
+            runCatching { prepared.temporaryDir?.deleteRecursively() }
+            if (deleteAttachments) {
+                for (id in prepared.uploadedAttachmentIds) {
+                    runCatching { deleteAttachment(id) }
+                }
+            }
+        }
+    }
+
+    private fun finishedNotice(fileName: String, prepared: PreparedUpload?): String? {
+        val attached = prepared?.attachedImages ?: 0
+        val skipped = prepared?.skippedImages.orEmpty()
+        if (attached <= 0 && skipped.isEmpty()) return null
+        val parts = ArrayList<String>(2)
+        if (attached > 0) parts.add("$attached image${if (attached == 1) "" else "s"} attached")
+        if (skipped.isNotEmpty()) {
+            val shown = skipped.take(3).joinToString("; ")
+            val more = if (skipped.size > 3) "; +${skipped.size - 3} more" else ""
+            parts.add("${skipped.size} image${if (skipped.size == 1) "" else "s"} skipped ($shown$more)")
+        }
+        return "Uploaded \"$fileName\": ${parts.joinToString(", ")}"
+    }
+
     private suspend fun runTask(taskId: String) {
         val task = _tasks.value.firstOrNull { it.id == taskId } ?: return
-        val file = File(task.filePath)
+        val sourceFile = File(task.filePath)
+        var prepared: PreparedUpload? = null
+        var succeeded = false
         try {
-            validateCloudUploadFile(file)?.let { throw IllegalStateException(it) }
-            update(taskId) { it.copy(state = CloudUploadState.INITIALIZING, error = null) }
-            val sha = sha256HexFile(file)
-            if (isCanceled(taskId)) {
-                markCanceled(taskId)
-                return
+            validateCloudUploadFile(sourceFile)?.let { throw IllegalStateException(it) }
+            val markdown = isMarkdownUploadName(task.fileName)
+            update(taskId) {
+                it.copy(
+                    state = CloudUploadState.INITIALIZING,
+                    error = null,
+                    statusNote = if (markdown && prepareUpload != null) "Preparing images…" else null,
+                    uploadedBytes = 0L,
+                    totalChunks = 0,
+                    chunksDone = 0,
+                    attachedImages = 0,
+                    skippedImages = emptyList(),
+                )
             }
-            val init = if (task.uploadId != null) {
-                runCatching {
-                    LibraryApi.uploadResume(baseUrl(), token(), task.uploadId, http)
-                }.getOrElse { freshInit(task, sha) }
+            val hook = prepareUpload
+            val p = if (hook != null) {
+                val ctx = CloudUploadPrepareContext(
+                    task = _tasks.value.firstOrNull { it.id == taskId } ?: task,
+                    isCanceled = { isCanceled(taskId) },
+                    onProgress = { note -> update(taskId) { it.copy(statusNote = note) } },
+                )
+                hook(sourceFile, ctx)
             } else {
-                freshInit(task, sha)
+                null
+            }
+            prepared = p
+            if (isCanceled(taskId)) throw CloudUploadPreparationCanceled()
+            val uploadFile = p?.file ?: sourceFile
+            validateCloudUploadFile(uploadFile)?.let { throw IllegalStateException(it) }
+            val uploadSize = uploadFile.length()
+            update(taskId) { it.copy(totalSize = uploadSize, statusNote = null) }
+            val sha = sha256HexFile(uploadFile)
+            if (isCanceled(taskId)) throw CloudUploadPreparationCanceled()
+            val current = _tasks.value.firstOrNull { it.id == taskId } ?: throw IllegalStateException("Upload task disappeared")
+            val init = if (current.uploadId != null) {
+                runCatching {
+                    LibraryApi.uploadResume(baseUrl(), token(), current.uploadId, http)
+                }.getOrElse { freshInit(current, sha) }
+            } else {
+                freshInit(current, sha)
             }
             val initFile = init.file
             if (init.exists && initFile != null) {
+                val attached = p?.attachedImages ?: 0
+                val skipped = p?.skippedImages.orEmpty()
                 update(taskId) {
                     it.copy(
                         state = CloudUploadState.INSTANT,
-                        uploadedBytes = it.totalSize,
+                        uploadedBytes = uploadSize,
                         resultFileId = initFile.id,
                         resultName = initFile.name,
+                        statusNote = null,
+                        attachedImages = attached,
+                        skippedImages = skipped,
                     )
                 }
+                succeeded = true
                 onFinished()
+                finishedNotice(task.fileName, p)?.let(onTaskNotice)
                 return
             }
             val uploadId = init.uploadId ?: throw IllegalStateException("Server returned no uploadId")
@@ -302,12 +424,12 @@ class CloudUploadManager(
             val totalChunks = if (init.totalChunks > 0) {
                 init.totalChunks
             } else {
-                ((task.totalSize + chunkSize - 1) / chunkSize).toInt().coerceAtLeast(1)
+                ((uploadSize + chunkSize - 1) / chunkSize).toInt().coerceAtLeast(1)
             }
             val have = init.haveBlocks.toSet()
             val alreadyBytes = have.sumOf { seq ->
                 val offset = seq.toLong() * chunkSize
-                minOf(chunkSize.toLong(), (task.totalSize - offset).coerceAtLeast(0L))
+                minOf(chunkSize.toLong(), (uploadSize - offset).coerceAtLeast(0L))
             }
             update(taskId) {
                 it.copy(
@@ -318,17 +440,14 @@ class CloudUploadManager(
                     uploadedBytes = alreadyBytes,
                 )
             }
-            RandomAccessFile(file, "r").use { raf ->
+            RandomAccessFile(uploadFile, "r").use { raf ->
                 var done = have.size
                 var uploaded = alreadyBytes
                 for (seq in 0 until totalChunks) {
-                    if (isCanceled(taskId)) {
-                        markCanceled(taskId)
-                        return
-                    }
+                    if (isCanceled(taskId)) throw CloudUploadPreparationCanceled()
                     if (seq in have) continue
                     val offset = seq.toLong() * chunkSize
-                    val len = minOf(chunkSize.toLong(), task.totalSize - offset).toInt()
+                    val len = minOf(chunkSize.toLong(), uploadSize - offset).toInt()
                     if (len <= 0) continue
                     val buf = ByteArray(len)
                     raf.seek(offset)
@@ -346,37 +465,50 @@ class CloudUploadManager(
                     uploaded += len
                     val d = done
                     val u = uploaded
-                    update(taskId) { it.copy(chunksDone = d, uploadedBytes = minOf(u, it.totalSize)) }
+                    update(taskId) { it.copy(chunksDone = d, uploadedBytes = minOf(u, uploadSize)) }
                 }
             }
-            if (isCanceled(taskId)) {
-                markCanceled(taskId)
-                return
-            }
+            if (isCanceled(taskId)) throw CloudUploadPreparationCanceled()
             update(taskId) { it.copy(state = CloudUploadState.COMPLETING) }
             val done = LibraryApi.uploadComplete(baseUrl(), token(), uploadId, http)
+            val attached = p?.attachedImages ?: 0
+            val skipped = p?.skippedImages.orEmpty()
             update(taskId) {
                 it.copy(
                     state = CloudUploadState.DONE,
-                    uploadedBytes = it.totalSize,
+                    uploadedBytes = uploadSize,
                     chunksDone = totalChunks,
                     resultFileId = done.id,
                     resultName = done.name,
+                    statusNote = null,
+                    attachedImages = attached,
+                    skippedImages = skipped,
                 )
             }
+            succeeded = true
             onFinished()
+            finishedNotice(task.fileName, p)?.let(onTaskNotice)
+        } catch (e: CloudUploadPreparationCanceled) {
+            markCanceled(taskId)
         } catch (e: CancellationException) {
             markCanceled(taskId)
             throw e
         } catch (e: ApiException) {
             if (e.code == ApiCode.UNAUTHORIZED || e.httpStatus == 401) {
-                update(taskId) { it.copy(state = CloudUploadState.ERROR, error = "Session expired, please pair again") }
+                update(taskId) { it.copy(state = CloudUploadState.ERROR, error = "Session expired, please pair again", statusNote = null) }
                 onUnauthorized()
             } else {
-                update(taskId) { it.copy(state = CloudUploadState.ERROR, error = e.message ?: "Upload failed") }
+                update(taskId) { it.copy(state = CloudUploadState.ERROR, error = e.message ?: "Upload failed", statusNote = null) }
             }
         } catch (e: Throwable) {
-            update(taskId) { it.copy(state = CloudUploadState.ERROR, error = e.message ?: "Upload failed") }
+            update(taskId) { it.copy(state = CloudUploadState.ERROR, error = e.message ?: "Upload failed", statusNote = null) }
+        } finally {
+            cleanupPrepared(prepared, deleteAttachments = !succeeded)
         }
     }
+}
+
+internal fun isMarkdownUploadName(name: String): Boolean {
+    val ext = cloudFileExt(name)
+    return ext == ".md" || ext == ".markdown"
 }

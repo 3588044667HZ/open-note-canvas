@@ -19,6 +19,7 @@ dependencies {
 
     implementation("org.apache.pdfbox:pdfbox:3.0.3")
     implementation("org.apache.poi:poi-ooxml:5.3.0")
+    implementation("org.scilab.forge:jlatexmath:1.0.7")
 
     implementation("io.ktor:ktor-client-cio:3.0.0")
     implementation("io.ktor:ktor-client-content-negotiation:3.0.0")

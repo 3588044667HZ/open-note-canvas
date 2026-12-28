@@ -42,12 +42,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
@@ -88,6 +90,7 @@ import data.MD_EDIT_EMPTY_MESSAGE
 import data.MD_EDIT_FOLDER_GONE_MESSAGE
 import data.MD_EDIT_TOO_LARGE_MESSAGE
 import data.MdToolbarAction
+import data.UploadedMarkdownImage
 import data.applyMdToolbarAction
 import data.decodeMarkdownBytes
 import data.formatCloudSize
@@ -108,6 +111,131 @@ enum class MarkdownEditorMode(val label: String) {
     EDIT("Edit"),
     SPLIT("Split"),
     PREVIEW("Preview"),
+}
+
+internal const val MARKDOWN_IMAGE_CACHE_LIMIT = 256
+
+/**
+ * Maps a scroll position from one pane to the other by fraction. Returns null when either side has
+ * no scrollable range yet (maxValue == 0: layout not measured or content shorter than viewport).
+ */
+internal fun splitScrollTarget(sourceValue: Int, sourceMax: Int, targetMax: Int): Int? {
+    if (sourceMax <= 0 || targetMax <= 0) return null
+    val clamped = sourceValue.coerceIn(0, sourceMax)
+    val fraction = clamped.toDouble() / sourceMax.toDouble()
+    return kotlin.math.round(fraction * targetMax.toDouble()).toInt().coerceIn(0, targetMax)
+}
+
+internal enum class SplitScrollSide { EDITOR, PREVIEW }
+
+internal data class SplitScrollSnapshot(
+    val editorValue: Int = 0,
+    val editorMax: Int = 0,
+    val previewValue: Int = 0,
+    val previewMax: Int = 0,
+)
+
+internal data class SplitScrollAction(
+    val side: SplitScrollSide,
+    val value: Int,
+    val fromValue: Int,
+)
+
+/**
+ * State machine for Split view scroll syncing. Tracks which pane is the driver, emits at most one
+ * programmatic scroll action per snapshot and ignores the resulting echo so the two panes never
+ * feed back into each other. When a pane's maxValue becomes available/changes, the current driver
+ * re-aligns the other pane.
+ */
+internal class SplitScrollSync {
+    private var last: SplitScrollSnapshot? = null
+    private var driver: SplitScrollSide = SplitScrollSide.EDITOR
+    private var ignoreEditor: Int? = null
+    private var ignorePreview: Int? = null
+
+    fun onSnapshot(s: SplitScrollSnapshot): SplitScrollAction? {
+        val prev = last
+        last = s
+        if (prev == null) {
+            if (s.editorMax <= 0 || s.previewMax <= 0 || s.editorValue == s.previewValue) return null
+            return when {
+                s.editorValue > 0 && s.previewValue == 0 -> drive(s, SplitScrollSide.EDITOR)
+                s.previewValue > 0 && s.editorValue == 0 -> drive(s, SplitScrollSide.PREVIEW)
+                else -> null
+            }
+        }
+        var editorChanged = s.editorValue != prev.editorValue
+        var previewChanged = s.previewValue != prev.previewValue
+        val ignoredEditor = ignoreEditor
+        if (ignoredEditor != null) {
+            ignoreEditor = null
+            if (s.editorValue == ignoredEditor) editorChanged = false
+        }
+        val ignoredPreview = ignorePreview
+        if (ignoredPreview != null) {
+            ignorePreview = null
+            if (s.previewValue == ignoredPreview) previewChanged = false
+        }
+        val maxChanged = s.editorMax != prev.editorMax || s.previewMax != prev.previewMax
+        if (editorChanged && previewChanged) return drive(s, driver)
+        if (editorChanged) {
+            driver = SplitScrollSide.EDITOR
+            return drive(s, SplitScrollSide.EDITOR)
+        }
+        if (previewChanged) {
+            driver = SplitScrollSide.PREVIEW
+            return drive(s, SplitScrollSide.PREVIEW)
+        }
+        if (maxChanged) return drive(s, driver)
+        return null
+    }
+
+    private fun drive(s: SplitScrollSnapshot, side: SplitScrollSide): SplitScrollAction? = when (side) {
+        SplitScrollSide.EDITOR -> {
+            val target = splitScrollTarget(s.editorValue, s.editorMax, s.previewMax) ?: return null
+            if (target == s.previewValue) null else SplitScrollAction(SplitScrollSide.PREVIEW, target, s.previewValue)
+        }
+        SplitScrollSide.PREVIEW -> {
+            val target = splitScrollTarget(s.previewValue, s.previewMax, s.editorMax) ?: return null
+            if (target == s.editorValue) null else SplitScrollAction(SplitScrollSide.EDITOR, target, s.editorValue)
+        }
+    }
+
+    fun onApplied(action: SplitScrollAction, actualValue: Int) {
+        when (action.side) {
+            SplitScrollSide.EDITOR -> ignoreEditor = actualValue
+            SplitScrollSide.PREVIEW -> ignorePreview = actualValue
+        }
+    }
+}
+
+/** Small LRU cache for resolved Markdown images; stores null failures too to avoid retry storms. */
+internal class MarkdownImageCache(private val limit: Int = MARKDOWN_IMAGE_CACHE_LIMIT) {
+    private val entries = LinkedHashMap<String, ImageBitmap?>(16, 0.75f, true)
+
+    @Synchronized
+    fun lookup(key: String): Pair<Boolean, ImageBitmap?> {
+        if (!entries.containsKey(key)) return false to null
+        return true to entries[key]
+    }
+
+    @Synchronized
+    fun put(key: String, bitmap: ImageBitmap?) {
+        entries[key] = bitmap
+        val it = entries.entries.iterator()
+        while (entries.size > limit && it.hasNext()) {
+            it.next()
+            it.remove()
+        }
+    }
+
+    @Synchronized
+    fun size(): Int = entries.size
+
+    @Synchronized
+    fun clear() {
+        entries.clear()
+    }
 }
 
 /**
@@ -149,6 +277,12 @@ class MarkdownEditorState(
         private set
     var downloadStatus by mutableStateOf<String?>(null)
         private set
+    var uploadingImage by mutableStateOf(false)
+        private set
+    var imageUploadStatus by mutableStateOf<String?>(null)
+        private set
+    var editorFocusSerial by mutableStateOf(0)
+        private set
     var readOnlyPreview by mutableStateOf(false)
         private set
     var readOnlyContent by mutableStateOf("")
@@ -158,6 +292,7 @@ class MarkdownEditorState(
 
     val editorScroll = ScrollState(0)
     val previewScroll = ScrollState(0)
+    private val imageCache = MarkdownImageCache()
 
     val text: String get() = textFieldValue.text
     val dirty: Boolean get() = isMarkdownDirty(text, baseline)
@@ -177,6 +312,24 @@ class MarkdownEditorState(
         if (message != null) message = null
     }
 
+    /** Resolves a Markdown image URL via the Cloud Library controller with an in-memory LRU cache. */
+    suspend fun resolveMarkdownImage(src: String): ImageBitmap? {
+        val key = file.id + "\u0000" + src
+        val cached = imageCache.lookup(key)
+        if (cached.first) return cached.second
+        val bitmap = try {
+            controller.resolveMarkdownImage(file, src)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+        imageCache.put(key, bitmap)
+        return bitmap
+    }
+
+    internal fun markdownImageCacheSize(): Int = imageCache.size()
+
     fun selectMode(newMode: MarkdownEditorMode) {
         mode = newMode
     }
@@ -194,6 +347,59 @@ class MarkdownEditorState(
         val r = applyMdToolbarAction(text, textFieldValue.selection.start, textFieldValue.selection.end, action)
         textFieldValue = TextFieldValue(r.text, selection = TextRange(r.selectionStart, r.selectionEnd))
         if (message != null) message = null
+    }
+
+    /**
+     * Uploads [imageFile] as a note attachment and inserts the resulting `![alt](url)` Markdown
+     * image at the current cursor/selection. Editing/saving stay responsive while uploading; the
+     * draft is kept on failure and the error is surfaced via [error].
+     */
+    suspend fun uploadAndInsertImage(imageFile: File): UploadedMarkdownImage? {
+        if (uploadingImage) return null
+        if (!editable) {
+            error = "Cannot insert an image while the editor is not editable."
+            return null
+        }
+        uploadingImage = true
+        imageUploadStatus = "Uploading ${imageFile.name}…"
+        error = null
+        message = null
+        var uploaded: UploadedMarkdownImage? = null
+        try {
+            val result = withContext(Dispatchers.IO) {
+                controller.uploadAttachmentImage(file.id, imageFile)
+            }
+            uploaded = result
+            val current = textFieldValue
+            val fallbackAlt = imageFile.nameWithoutExtension.ifBlank { imageFile.name }
+            val inserted = insertMarkdownImage(
+                text = current.text,
+                selectionStart = current.selection.start,
+                selectionEnd = current.selection.end,
+                alt = fallbackAlt,
+                url = result.url,
+            )
+            textFieldValue = TextFieldValue(
+                inserted.text,
+                selection = TextRange(inserted.selectionStart, inserted.selectionEnd),
+            )
+            message = "Uploaded image: ${imageFile.name}"
+            editorFocusSerial += 1
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            error = if (e is IllegalArgumentException) {
+                e.message ?: "Unsupported image file"
+            } else {
+                "Image upload failed: ${controller.handleApiError(e)}"
+            }
+            message = null
+            uploaded = null
+        } finally {
+            uploadingImage = false
+            imageUploadStatus = null
+        }
+        return uploaded
     }
 
     fun dismissError() {
@@ -415,6 +621,7 @@ class MarkdownEditorState(
     }
 
     fun close() {
+        imageCache.clear()
         scope.cancel()
     }
 }
@@ -689,6 +896,9 @@ private fun MarkdownEditorContent(
     LaunchedEffect(fullscreen) {
         runCatching { focusRoot.requestFocus() }
     }
+    LaunchedEffect(state.editorFocusSerial) {
+        if (state.editorFocusSerial > 0) runCatching { editorFocus.requestFocus() }
+    }
     val outline = remember(state.text) { MarkdownOutline.parse(state.text) }
     val textMeasurer = rememberTextMeasurer()
     val density = LocalDensity.current
@@ -779,20 +989,23 @@ private fun MarkdownEditorContent(
                                         focusRequester = editorFocus,
                                         onViewportSize = { editorViewport = it },
                                     )
-                                    MarkdownEditorMode.SPLIT -> Row(Modifier.fillMaxSize()) {
-                                        MarkdownTextEditor(
-                                            state = state,
-                                            modifier = Modifier.weight(1f).fillMaxHeight(),
-                                            focusRequester = editorFocus,
-                                            onViewportSize = { editorViewport = it },
-                                        )
-                                        Box(Modifier.width(1.dp).fillMaxHeight().background(PanelBorder))
-                                        MarkdownPreviewPane(
-                                            state = state,
-                                            modifier = Modifier.weight(1f).fillMaxHeight(),
-                                            jumpIndex = previewJumpIndex,
-                                            jumpSerial = previewJumpSerial,
-                                        )
+                                    MarkdownEditorMode.SPLIT -> {
+                                        SplitScrollSyncEffect(state)
+                                        Row(Modifier.fillMaxSize()) {
+                                            MarkdownTextEditor(
+                                                state = state,
+                                                modifier = Modifier.weight(1f).fillMaxHeight(),
+                                                focusRequester = editorFocus,
+                                                onViewportSize = { editorViewport = it },
+                                            )
+                                            Box(Modifier.width(1.dp).fillMaxHeight().background(PanelBorder))
+                                            MarkdownPreviewPane(
+                                                state = state,
+                                                modifier = Modifier.weight(1f).fillMaxHeight(),
+                                                jumpIndex = previewJumpIndex,
+                                                jumpSerial = previewJumpSerial,
+                                            )
+                                        }
                                     }
                                     MarkdownEditorMode.PREVIEW -> MarkdownPreviewPane(
                                         state = state,
@@ -1023,6 +1236,37 @@ private fun MarkdownFormatToolbar(state: MarkdownEditorState, onApplied: () -> U
                 Text(action.label, color = InkSlate, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
             }
         }
+        Box(Modifier.width(1.dp).height(18.dp).background(PanelBorder))
+        val uploading = state.uploadingImage
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(Color.White)
+                .border(1.dp, PanelBorder, RoundedCornerShape(6.dp))
+                .then(
+                    if (uploading) {
+                        Modifier
+                    } else {
+                        Modifier.clickable {
+                            val picked = CloudFilePick.openSingle(
+                                "Insert image",
+                                listOf("png", "jpg", "jpeg", "gif", "webp"),
+                            ) ?: return@clickable
+                            state.scope.launch { state.uploadAndInsertImage(picked) }
+                        }
+                    },
+                )
+                .padding(horizontal = 9.dp, vertical = 5.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                if (uploading) "Uploading…" else "Image",
+                color = if (uploading) MutedText else InkSlate,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+        }
     }
 }
 
@@ -1063,6 +1307,10 @@ private fun MarkdownPreviewPane(
     jumpSerial: Int = 0,
 ) {
     val content = state.text
+    val imageResolver = remember(state) {
+        val resolver: MarkdownImageResolver = { src -> state.resolveMarkdownImage(src) }
+        resolver
+    }
     val headingRequesters = remember(content) {
         List(MarkdownOutline.parse(content).size) { BringIntoViewRequester() }
     }
@@ -1084,8 +1332,34 @@ private fun MarkdownPreviewPane(
                     .verticalScroll(state.previewScroll)
                     .padding(horizontal = 24.dp, vertical = 16.dp),
             ) {
-                MarkdownView(content, Modifier.fillMaxWidth(), headingRequesters = headingRequesters)
+                MarkdownView(
+                    markdown = content,
+                    modifier = Modifier.fillMaxWidth(),
+                    headingRequesters = headingRequesters,
+                    imageResolver = imageResolver,
+                )
             }
+        }
+    }
+}
+
+@Composable
+private fun SplitScrollSyncEffect(state: MarkdownEditorState) {
+    val sync = remember(state) { SplitScrollSync() }
+    LaunchedEffect(state.mode) {
+        if (state.mode != MarkdownEditorMode.SPLIT) return@LaunchedEffect
+        snapshotFlow {
+            SplitScrollSnapshot(
+                editorValue = state.editorScroll.value,
+                editorMax = state.editorScroll.maxValue,
+                previewValue = state.previewScroll.value,
+                previewMax = state.previewScroll.maxValue,
+            )
+        }.collect { snapshot ->
+            val action = sync.onSnapshot(snapshot) ?: return@collect
+            val scroll = if (action.side == SplitScrollSide.EDITOR) state.editorScroll else state.previewScroll
+            runCatching { scroll.scrollTo(action.value) }
+            sync.onApplied(action, scroll.value)
         }
     }
 }
@@ -1107,12 +1381,17 @@ private fun MarkdownEditorStatusBar(state: MarkdownEditorState) {
         Spacer(Modifier.weight(1f))
         Text(
             when {
+                state.uploadingImage -> state.imageUploadStatus ?: "Uploading image…"
                 state.saving -> "Saving…"
                 state.dirty -> "Unsaved changes"
                 else -> "All changes saved"
             },
             style = MaterialTheme.typography.bodySmall,
-            color = if (state.dirty) AmberText else MutedText,
+            color = when {
+                state.uploadingImage -> InkBlue
+                state.dirty -> AmberText
+                else -> MutedText
+            },
             fontWeight = FontWeight.Medium,
             maxLines = 1,
         )
@@ -1212,6 +1491,10 @@ private fun ColumnScope.MarkdownReadOnlyPreview(
         EditorBanner(text = msg, bg = SoftBlueBg, fg = InkSlate)
     }
     val content = state.readOnlyContent
+    val imageResolver = remember(state) {
+        val resolver: MarkdownImageResolver = { src -> state.resolveMarkdownImage(src) }
+        resolver
+    }
     SelectionContainer(modifier = Modifier.weight(1f).fillMaxWidth().background(Color.White)) {
         if (content.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1224,7 +1507,7 @@ private fun ColumnScope.MarkdownReadOnlyPreview(
                     .verticalScroll(state.previewScroll)
                     .padding(horizontal = 24.dp, vertical = 16.dp),
             ) {
-                MarkdownView(content, Modifier.fillMaxWidth())
+                MarkdownView(content, Modifier.fillMaxWidth(), imageResolver = imageResolver)
             }
         }
     }

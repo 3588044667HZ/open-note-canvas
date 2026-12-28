@@ -4,8 +4,11 @@ import AppController
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.toComposeImageBitmap
 import com.opennote.canvas.core.ApiCode
 import com.opennote.canvas.core.ApiException
+import com.opennote.canvas.core.CanvasJson
 import com.opennote.canvas.core.LibraryApi
 import com.opennote.canvas.core.LibraryBreadcrumb
 import com.opennote.canvas.core.LibraryFile
@@ -18,23 +21,116 @@ import com.opennote.canvas.core.sha256Hex
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.plugins.timeout
+import io.ktor.client.request.delete
+import io.ktor.client.request.get
+import io.ktor.client.request.header
+import io.ktor.client.request.post
+import io.ktor.client.request.put
+import io.ktor.client.request.setBody
+import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsChannel
+import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
+import io.ktor.http.contentType
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.put
 import java.io.BufferedOutputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.security.MessageDigest
+import java.util.Base64
+import java.util.UUID
+import ui.isSafeImageTarget
+import ui.resolveAllowedAttachmentUrl
+import ui.validateImageUploadFile
+import ui.validateImageUploadSpec
 
 const val CLOUD_AUTH_EXPIRED_MESSAGE =
     "Cloud Library session expired or device was revoked (401). Please pair this device again. Your local Canvas notes are kept."
+
+internal const val MARKDOWN_IMAGE_MAX_BYTES = 20L * 1024 * 1024
+
+private val markdownImageMimeRe = Regex("""^image/[a-z0-9.+\-]+$""", RegexOption.IGNORE_CASE)
+
+/**
+ * Normalizes a Markdown image target against the Markdown file's folder path (Cloud Library namespace).
+ * Relative targets resolve from `baseFolderPath`, absolute paths start at `/`; `.`/`..` segments are
+ * collapsed and `..` never escapes the root. Returns null for empty/control-char paths or directory targets.
+ */
+internal fun normalizeLibraryImagePath(baseFolderPath: String?, src: String): String? {
+    val raw = src.trim()
+    if (raw.isEmpty() || raw.any { it.code < 32 || it.code == 127 }) return null
+    val normalized = raw.replace('\\', '/')
+    val segments = ArrayList<String>()
+    if (!raw.startsWith("/")) {
+        baseFolderPath?.replace('\\', '/')?.split('/')?.forEach { part ->
+            when (part) {
+                "", ".", ".." -> Unit
+                else -> segments.add(part)
+            }
+        }
+    }
+    for (part in normalized.split('/')) {
+        when (part) {
+            "", "." -> Unit
+            ".." -> if (segments.isNotEmpty()) segments.removeAt(segments.size - 1)
+            else -> segments.add(part)
+        }
+    }
+    if (segments.isEmpty()) return null
+    return "/" + segments.joinToString("/")
+}
+
+/**
+ * Decodes a `data:image/<subtype>;base64,...` URI with a hard decoded-size cap. Returns null for non-image
+ * MIME types, missing base64 marker, invalid base64 or payloads over [maxBytes].
+ */
+internal fun decodeDataImageBytes(uri: String, maxBytes: Long = MARKDOWN_IMAGE_MAX_BYTES): ByteArray? {
+    if (maxBytes <= 0 || !uri.startsWith("data:", ignoreCase = true)) return null
+    val comma = uri.indexOf(',')
+    if (comma < 0) return null
+    val parts = uri.substring(5, comma).split(';')
+    val mime = parts.firstOrNull()?.trim().orEmpty()
+    if (!markdownImageMimeRe.matches(mime)) return null
+    val lowerMime = mime.lowercase()
+    if (lowerMime.contains("svg") || lowerMime.contains("xml")) return null
+    if (parts.drop(1).none { it.trim().equals("base64", ignoreCase = true) }) return null
+    val payload = uri.substring(comma + 1).filterNot { it.isWhitespace() }
+    if (payload.isEmpty()) return null
+    if (payload.length.toLong() > maxBytes * 4L / 3L + 16L) return null
+    val bytes = try {
+        Base64.getDecoder().decode(payload)
+    } catch (_: IllegalArgumentException) {
+        return null
+    }
+    if (bytes.isEmpty() || bytes.size.toLong() > maxBytes) return null
+    return bytes
+}
+
+internal fun decodeMarkdownImageBytes(bytes: ByteArray): ImageBitmap? {
+    if (bytes.isEmpty() || bytes.size.toLong() > MARKDOWN_IMAGE_MAX_BYTES) return null
+    return try {
+        org.jetbrains.skia.Image.makeFromEncoded(bytes).toComposeImageBitmap()
+    } catch (_: Throwable) {
+        null
+    }
+}
 
 enum class CloudNavView(val label: String) {
     ALL("All Files"),
@@ -48,6 +144,14 @@ data class CloudDownloadState(
     val fraction: Float?,
     val done: Long,
     val total: Long,
+)
+
+data class UploadedMarkdownImage(
+    val attachId: String,
+    val url: String,
+    val width: Int,
+    val height: Int,
+    val md5: String,
 )
 
 class CloudLibraryController(val app: AppController) {
@@ -93,6 +197,9 @@ class CloudLibraryController(val app: AppController) {
             }
         },
         onUnauthorized = { triggerUnauthorized() },
+        prepareUpload = { file, ctx -> prepareCloudUpload(file, ctx) },
+        deleteAttachment = { attachId -> deleteAttachment(attachId) },
+        onTaskNotice = { message -> scope.launch { notice = message } },
     )
 
     private var sessionKey: String? = null
@@ -405,6 +512,49 @@ class CloudLibraryController(val app: AppController) {
             notice = "Added replacement upload: ${picked.name}"
             error = null
         }
+    }
+
+    /**
+     * Pre-upload hook for CloudUploadManager: Markdown files have their local relative image
+     * references uploaded as attachment images and rewritten to attachment URLs in a temp copy;
+     * other file types pass through unchanged. Images are uploaded with noteId = the replaced
+     * file's id (or "" for new files). On any attachment upload failure/cancel/skip reason the
+     * helper rolls back attachments it created and throws a readable error.
+     */
+    private suspend fun prepareCloudUpload(file: File, ctx: CloudUploadPrepareContext): PreparedUpload {
+        if (!isMarkdownUploadName(file.name)) return PreparedUpload(file = file)
+        ctx.onProgress("Preparing images…")
+        val noteId = ctx.task.replaceFileId ?: ""
+        val prepared = prepareMarkdownUpload(
+            sourceFile = file,
+            upload = { imageFile -> uploadAttachmentImage(noteId, imageFile) },
+            deleteUploaded = { attachId -> deleteAttachment(attachId).let {} },
+            isCanceled = ctx.isCanceled,
+            onProgress = { done, total ->
+                ctx.onProgress(if (total > 0) "Preparing images… $done/$total" else "Preparing images…")
+            },
+        )
+        val dir = File(app.paths.tmpDir, "md-upload-${UUID.randomUUID()}").apply { mkdirs() }
+        val outFile = File(dir, file.name)
+        try {
+            if (ctx.isCanceled()) throw CloudUploadPreparationCanceled()
+            outFile.writeBytes(prepared.bytes)
+        } catch (e: Throwable) {
+            runCatching { dir.deleteRecursively() }
+            withContext(NonCancellable) {
+                for (a in prepared.uploaded) {
+                    runCatching { deleteAttachment(a.attachId) }
+                }
+            }
+            throw e
+        }
+        return PreparedUpload(
+            file = outFile,
+            temporaryDir = dir,
+            uploadedAttachmentIds = prepared.uploaded.map { it.attachId },
+            attachedImages = prepared.uploaded.size,
+            skippedImages = prepared.skipped.map { "${it.dest}: ${it.reason}" },
+        )
     }
 
     // --------------------------------------------------------------- content
@@ -804,6 +954,279 @@ class CloudLibraryController(val app: AppController) {
     fun onMarkdownReloaded(file: LibraryFile) {
         syncMarkdownFileCaches(file)
         reloadKey += 1
+    }
+
+    // -------------------------------------------------------- markdown images
+
+    private fun libraryFolderPaths(folders: List<LibraryFolder>): Map<String, String> {
+        val byId = folders.associateBy { it.id }
+        val memo = HashMap<String, String>()
+        fun pathOf(id: String, depth: Int): String? {
+            memo[id]?.let { return it }
+            if (depth > 128) return null
+            val folder = byId[id] ?: return null
+            val name = folder.name.ifBlank { folder.id }
+            val parentId = folder.parentId
+            val path = if (parentId.isNullOrBlank()) "/$name" else {
+                val parent = pathOf(parentId, depth + 1) ?: return null
+                "$parent/$name"
+            }
+            memo[id] = path
+            return path
+        }
+        for (folder in folders) pathOf(folder.id, 0)
+        return memo
+    }
+
+    /**
+     * Resolves a Markdown image target for [file] using `data:image/<subtype>;base64`, a server
+     * attachment download URL (same-origin absolute or root-relative
+     * `/api/attachments/<id>/download`), or a Cloud Library path (relative to `file.folderPath` or
+     * absolute). Other remote http(s)/file URLs are never fetched; failures return null.
+     */
+    suspend fun resolveMarkdownImage(file: LibraryFile, src: String): ImageBitmap? {
+        val trimmed = src.trim()
+        if (!isSafeImageTarget(trimmed)) return null
+        if (trimmed.startsWith("data:", ignoreCase = true)) {
+            val bytes = decodeDataImageBytes(trimmed) ?: return null
+            return decodeMarkdownImageBytes(bytes)
+        }
+        val isHttp = trimmed.startsWith("http://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)
+        val looksLikeAttachmentPath = trimmed.startsWith("/api/attachments/", ignoreCase = false)
+        if (isHttp || looksLikeAttachmentPath) {
+            val attachmentUrl = resolveAllowedAttachmentUrl(base(), trimmed) ?: return null
+            val bytes = fetchAttachmentImageBytes(attachmentUrl) ?: return null
+            return decodeMarkdownImageBytes(bytes)
+        }
+        return try {
+            val folders = readerApi { b, t -> LibraryApi.folders(b, t) }
+            val folderPaths = libraryFolderPaths(folders)
+            val basePath = file.folderPath?.takeIf { it.isNotBlank() }
+                ?: file.folderId?.let { folderPaths[it] }
+            val target = normalizeLibraryImagePath(basePath, trimmed) ?: return null
+            val slash = target.lastIndexOf('/')
+            val parentPath = target.substring(0, slash)
+            val fileName = target.substring(slash + 1)
+            if (fileName.isEmpty()) return null
+            val targetFolderId = if (parentPath.isEmpty()) null else {
+                folderPaths.entries.firstOrNull { it.value == parentPath }?.key ?: return null
+            }
+            val files = readerApi { b, t -> LibraryApi.list(b, t, targetFolderId) }.files
+            val match = files.firstOrNull { it.name == fileName && it.deletedAt == null } ?: return null
+            if (match.size > MARKDOWN_IMAGE_MAX_BYTES) return null
+            val bytes = fetchPreviewBytes(fileId = match.id, maxBytes = MARKDOWN_IMAGE_MAX_BYTES)
+            decodeMarkdownImageBytes(bytes)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Downloads an allowed attachment image URL with bearer auth. Enforces the 20 MB cap while
+     * streaming, treats a non-`ready` `X-Attachment-State` (pending/missing placeholders) as not
+     * found, and triggers the shared unauthorized flow on 401. Returns null on any failure.
+     */
+    private suspend fun fetchAttachmentImageBytes(url: String): ByteArray? {
+        val t = token()
+        val response = try {
+            streamHttp.get(url) {
+                if (t.isNotBlank()) header(HttpHeaders.Authorization, "Bearer $t")
+                timeout {
+                    connectTimeoutMillis = 10_000
+                    socketTimeoutMillis = 10_000
+                    requestTimeoutMillis = 20_000
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            return null
+        }
+        val status = response.status.value
+        if (status == 401) {
+            triggerUnauthorized()
+            return null
+        }
+        if (status !in 200..299) return null
+        val attachState = response.headers["X-Attachment-State"]?.trim()
+        if (!attachState.isNullOrEmpty() && !attachState.equals("ready", ignoreCase = true)) return null
+        val declared = response.headers[HttpHeaders.ContentLength]?.trim()?.toLongOrNull()
+        if (declared != null && declared > MARKDOWN_IMAGE_MAX_BYTES) return null
+        return try {
+            val channel = response.bodyAsChannel()
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(32 * 1024)
+            var written = 0L
+            while (true) {
+                val n = channel.readAvailable(buf, 0, buf.size)
+                if (n == -1) break
+                if (n > 0) {
+                    written += n
+                    if (written > MARKDOWN_IMAGE_MAX_BYTES) {
+                        runCatching { channel.cancel(CancellationException("Attachment image exceeds size limit")) }
+                        return null
+                    }
+                    out.write(buf, 0, n)
+                }
+            }
+            if (out.size() == 0) null else out.toByteArray()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    // ------------------------------------------------------ attachment image upload
+
+    private fun md5Hex(bytes: ByteArray): String {
+        val digest = MessageDigest.getInstance("MD5").digest(bytes)
+        val sb = StringBuilder(digest.size * 2)
+        for (b in digest) sb.append((b.toInt() and 0xff).toString(16).padStart(2, '0'))
+        return sb.toString()
+    }
+
+    private fun md5Base64(bytes: ByteArray): String =
+        Base64.getEncoder().encodeToString(MessageDigest.getInstance("MD5").digest(bytes))
+
+    /** Parses the `{code,msg,data}` attachment envelope; 401/10401 maps to [ApiCode.UNAUTHORIZED]. */
+    private suspend fun readAttachmentEnvelope(response: HttpResponse): JsonObject {
+        val status = response.status.value
+        val text = response.bodyAsText()
+        val root = runCatching { CanvasJson.parseToJsonElement(text) as? JsonObject }.getOrNull()
+        val code = (root?.get("code") as? JsonPrimitive)?.intOrNull
+            ?: if (status in 200..299) 0 else status
+        val msg = (root?.get("msg") as? JsonPrimitive)?.contentOrNull ?: ""
+        if (status == 401 || code == ApiCode.UNAUTHORIZED) {
+            throw ApiException(ApiCode.UNAUTHORIZED, msg.ifBlank { "Unauthorized" }, status)
+        }
+        if (status !in 200..299 || code != 0) {
+            throw ApiException(
+                code = if (code == 0) status else code,
+                message = msg.ifBlank { "HTTP $status" },
+                httpStatus = status,
+            )
+        }
+        return (root?.get("data") as? JsonObject) ?: JsonObject(emptyMap())
+    }
+
+    private suspend fun deleteAttachmentRequest(base: String, token: String, attachId: String): Boolean =
+        try {
+            val response = streamHttp.delete("$base/api/attachments/$attachId") {
+                header(HttpHeaders.Authorization, "Bearer $token")
+                timeout {
+                    connectTimeoutMillis = 5_000
+                    socketTimeoutMillis = 10_000
+                    requestTimeoutMillis = 10_000
+                }
+            }
+            val status = response.status.value
+            runCatching { response.bodyAsText() }
+            status in 200..299
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            false
+        }
+
+    /** Best-effort `DELETE /api/attachments/<id>` for cleaning up a registered/uploaded attachment. */
+    suspend fun deleteAttachment(attachId: String): Boolean = withContext(Dispatchers.IO) {
+        val id = attachId.trim()
+        if (id.isEmpty()) return@withContext false
+        try {
+            readerApi { b, t -> deleteAttachmentRequest(b, t, id) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * Validates [file] locally (extension, size <= 10 MB, magic bytes matching the extension) and
+     * uploads it via the two-phase attachments API: `POST /api/attachments` -> `PUT
+     * /api/attachments/<server attachId>/file`. On any failure after registration the attachment
+     * is deleted best-effort. The token is never logged. Throws [IllegalArgumentException] for
+     * validation errors and [ApiException] for API/auth failures.
+     */
+    suspend fun uploadAttachmentImage(noteId: String, file: File): UploadedMarkdownImage =
+        withContext(Dispatchers.IO) {
+            val quick = validateImageUploadFile(file)
+            if (quick.error != null) throw IllegalArgumentException(quick.error)
+            val bytes = try {
+                file.readBytes()
+            } catch (_: Throwable) {
+                throw IllegalArgumentException("Could not read image file: ${file.name}")
+            }
+            val check = validateImageUploadSpec(file.name, bytes.size.toLong(), bytes.copyOf(minOf(bytes.size, 12)))
+            val mime = check.mime
+            if (check.error != null || mime == null) throw IllegalArgumentException(check.error ?: "Unsupported image type")
+            val fileName = file.name
+            readerApi { b, t -> uploadAttachmentTwoPhase(b, t, noteId, fileName, bytes, mime) }
+        }
+
+    private suspend fun uploadAttachmentTwoPhase(
+        base: String,
+        token: String,
+        noteId: String,
+        fileName: String,
+        bytes: ByteArray,
+        mime: String,
+    ): UploadedMarkdownImage {
+        val registerBody = buildJsonObject {
+            put("noteId", noteId)
+            put("type", 0)
+            put("fileName", fileName)
+        }.toString()
+        val registerResp = streamHttp.post("$base/api/attachments") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+            contentType(ContentType.Application.Json)
+            setBody(registerBody)
+            timeout {
+                connectTimeoutMillis = 10_000
+                socketTimeoutMillis = 15_000
+                requestTimeoutMillis = 30_000
+            }
+        }
+        val registerData = readAttachmentEnvelope(registerResp)
+        val attachId = (registerData["attachId"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+        if (attachId.isEmpty()) throw IllegalStateException("Server did not return an attachment id")
+        try {
+            val putResp = streamHttp.put("$base/api/attachments/$attachId/file") {
+                header(HttpHeaders.Authorization, "Bearer $token")
+                header("Content-MD5", md5Base64(bytes))
+                contentType(ContentType.parse(mime))
+                setBody(bytes)
+                timeout {
+                    connectTimeoutMillis = 10_000
+                    socketTimeoutMillis = 30_000
+                    requestTimeoutMillis = 60_000
+                }
+            }
+            val putData = readAttachmentEnvelope(putResp)
+            val state = (putData["state"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            if (!state.equals("ready", ignoreCase = true)) {
+                throw IllegalStateException("Attachment upload did not complete (state=${state.ifBlank { "unknown" }})")
+            }
+            val returnedUrl = (putData["url"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty()
+            val url = returnedUrl.ifEmpty { "$base/api/attachments/$attachId/download" }
+            val md5 = (putData["md5"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty().ifEmpty { md5Hex(bytes) }
+            val (width, height) = imageDimensions(bytes)
+            return UploadedMarkdownImage(
+                attachId = attachId,
+                url = url,
+                width = width,
+                height = height,
+                md5 = md5,
+            )
+        } catch (e: Throwable) {
+            withContext(NonCancellable) {
+                runCatching { deleteAttachmentRequest(base, token, attachId) }
+            }
+            throw e
+        }
     }
 
     /** Requests that the Cloud Library view open [file] using its normal preview/download flow. */

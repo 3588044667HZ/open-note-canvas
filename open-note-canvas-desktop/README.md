@@ -10,6 +10,7 @@ Windows / macOS 桌面客户端（Compose Multiplatform Desktop，JVM 17）。�
 - 渲染：Compose `Canvas` / Skiko（`Image.makeFromEncoded(...).toComposeImageBitmap()`）
 - PDF：Apache PDFBox 3.0.3（渲染 PDF 页为 PNG 背景；导出 PDF 时绘制笔迹/图形/文本/截图）
 - Word / PPTX 预览：Apache POI `poi-ooxml:5.3.0`（客户端离线解析 `.docx` 与 `.pptx`/XSLF，不联网）
+- Markdown 数学公式：JLaTeXMath `org.scilab.forge:jlatexmath:1.0.7`（传递字体 `jlatexmath-font-greek` / `jlatexmath-font-cyrillic`，离线排版；GPLv2 with Classpath Exception，许可文本见 `src/main/resources/licenses/jlatexmath-*.txt`）
 - 本地：SQLDelight JVM（`openJvmStore` / `createJvmDriver`，SQLite 文件）
 - 网络：Ktor Client CIO 3.0.0 + kotlinx-serialization-json 1.9.0 + kotlinx-coroutines 1.10.2
 - 打包：Compose nativeDistributions（Windows `packageMsi`，macOS `packageDmg`）
@@ -201,6 +202,32 @@ cd F:\open-note-workspace\projects\open-note-canvas-desktop
         `.conflict.save.after.reload`（重新加载后可再次保存）、`.empty.block`（0 字节禁止保存且不发上传）、
         `.save.error.keep`（文件已删除 404 等其它错误保留草稿可重试）、`.toolarge`（>4MB 不读取内容、禁止编辑/保存）、
         `.reload.missing`（文件夹被删除后重载提示重新打开且保留草稿）
+  23. Markdown 数学公式 / 表格（Desktop，当前共 245 项检查 = 原 235 + 新增 10 项）：
+      - `md.math.scan.delimiters` / `md.math.scan.code.skip` / `md.math.scan.escapes.currency` /
+        `md.math.scan.placeholder.unique` / `md.math.scan.restore.display`：`$...$`/`$$...$$`/`\(...\)`/跨行 `\[...\]` 扫描、
+        fenced ```/~~~ 与行内代码跳过、`\$`/`\\` 转义、货币/空白/空内容/后随数字/未闭合拒绝、前缀避碰唯一 token、
+        display token 独占段落、原始源文本精确恢复（`raw` + `restoreRaw`）
+      - `md.math.parser.blocks.inline` / `md.table.parse`：`MdParser.parse` 的标题/段落/显示公式段落/列表/引用块与
+        `MdParser.parseInline` 行内占位符（inlineContent 注解）+ 粗体 span + http(s) 链接保留；基础 GFM 表格列对齐解析
+      - `md.math.render.basic`：JLaTeXMath 渲染 `y=\theta_0+\theta_1 x`、`\sum_{i=1}^n i=\frac{n(n+1)}2`、
+        `\begin{bmatrix}1&x_1\\1&x_2\end{bmatrix}`、`X\oplus Y` 均非 error 且宽高合理（136×30 / 182×80 / 92×66 / 79×27 @24px）
+      - `md.math.render.bad.fallback` / `md.math.render.cache`：`\frac{1`、`\unknowncommand`、`\href`/`\includegraphics`
+        不抛异常并返回 error=true 的可读降级图；缓存同键命中同一结果、尺寸/颜色变体独立、上限 256
+  24. Markdown 图片解析/渲染 + Split 视图双向自动滚动（Desktop，当前共 257 项检查 = 原 245 + 新增 12 项）：
+      - `md.image.parse.basic.attrs` / `md.image.units.convert` / `md.image.alt.clean`：独立成段 `![alt](dest "title"){width=... height=...}`
+        解析（`<dest>`、目标嵌套括号、alt 内 `\(...\)` 占位符清洗为可读 TeX、无 `MDMATHXPLACEHOLDER`/`END`）、
+        属性宽高单位 px/pt/cm/mm/in/%/纯数字换算（400pt = 533.33dp、1in = 2.54cm = 25.4mm = 96dp、% 为容器相对）
+      - `md.image.safety.reject` / `md.image.parse.malformed.inline`：拒绝 `javascript:`/`vbscript:`/`file:`/非图片 `data:`/SVG/
+        协议相对与 UNC/Windows 盘符路径（降级为清洗后的 alt 文本）；未闭合/非独立 `![` 保留文本，段落内行内图片降级为 alt 文本；
+        支持 `<dest>`/标题/属性忽略 `#id .class`
+      - `md.image.data.decode` / `md.image.path.normalize` / `md.image.cache.lru`：`data:image/*;base64` 解码（20MB 上限、
+        MIME/base64/解码失败返回 null）；相对/绝对 Cloud 路径 `.`/`..` 规范化为 `/111/...`、越根夹紧、空/控制字符拒绝；
+        图片内存缓存 LRU 256（失败 null 也缓存）
+      - `md.image.size.layout` / `md.split.scroll.mapping` / `md.split.scroll.sync`：图片展示尺寸按宽高属性约束且夹取到容器宽
+        （无属性保持宽高比；400pt = 533dp 在 300dp 容器内夹取为 300dp）；Split 比例映射 `round(fraction * targetMax)` 夹取/
+        负值/max=0 安全忽略；状态机双向同步/回显抑制/max 出现后补同步/驱动侧 max 增长重对齐，无回环
+      - `md.image.resolver.data.cache`：`MarkdownEditorState.resolveMarkdownImage` 委托 controller 解码 `data:` 图片并缓存
+        （重复请求同一 bitmap 实例；非法 data/危险 scheme/缺失 Cloud 图片返回 null 且失败结果缓存）
 
 ## UI 离屏冒烟（`--smoke-ui`，可选）
 
@@ -221,7 +248,15 @@ cd F:\open-note-workspace\projects\open-note-canvas-desktop
 `08-preview-fullscreen-pptx.png`（TXT/PPTX 全屏预览，校验 CloudPreviewState 提升状态保持）。
 阶段 7 追加 `09-markdown-editor-split.png`（Markdown 编辑器 Split 分栏 + 格式工具栏 + 未保存标记）与
 `10-markdown-editor-fullscreen.png`（全屏编辑器，校验切换模式/全屏后草稿/选区/dirty 保持）。
-输出 `PASS ui.*`（当前 13 项 = 原 12 + 新增 1）并以 0 退出；同样使用临时 home 和 5056 私有服务器，结束后停服清理。
+Markdown 数学/样式追加 `11-markdown-math.png`（第 12 章最小二乘法：标题/引用/列表/行内公式/`\[...\]`/`$$` + `bmatrix` + `\sum`/`\frac`/代码块原样）、
+`12-style-compare-top.png`（`H:\my-typora\samples\style-compare.md` 第 1–7 节：标题/引用/列表/代码/表格）、
+`13-style-compare-math.png`（第 8 节数学：`$...$`、`$$...$$`、`bmatrix`、`aligned`）、
+`14-style-compare-table.png`（第 7 节表格：单元格内联样式/链接/代码与列对齐）。
+阶段 3n 追加 `15-markdown-image-loaded.png`（注入读取本机 `H:\最优化课本\figures\lesson12\ls_projection.png`（候选含
+`H:\新优化课本\...`）的 resolver，真实显示投影图而非原文/占位符）、`16-markdown-image-placeholder.png`（resolver 返回 null，
+显示清洗 alt + 路径 + “Image not found” 占位卡片，无数学占位符/原始 `![...]`）、`17-markdown-split-scrolled.png`（长 Markdown
+Split 视图编辑器/预览双向按比例同步滚动后停在同一 Section 段落附近）。
+输出 `PASS ui.*`（当前 16 项 = 原 14 + 新增 2）并以 0 退出；同样使用临时 home 和 5056 私有服务器，结束后停服清理。
 
 ## 打包
 
@@ -599,6 +634,81 @@ macOS 上可用 `./gradlew packageDmg`（`nativeDistributions` 已配置 `Exe`�
   `--smoke-ui` 新增 `markdown.editor.screen`（离屏渲染 `09-markdown-editor-split.png` / `10-markdown-editor-fullscreen.png`，
   校验 Split/全屏渲染与草稿/选区/dirty/模式保持），原 12 项保持通过，**当前共 13 项全过**。
 
+### 3m. Markdown 数学公式（Desktop：JLaTeXMath 离线排版）+ 基础 GFM 表格
+- **依赖 / 许可**：`build.gradle.kts` 增加 `implementation("org.scilab.forge:jlatexmath:1.0.7")`（Maven Central，
+  jar 669,575 B；传递依赖 `jlatexmath-font-greek` / `jlatexmath-font-cyrillic` 提供希腊/西里尔字体，均随 app image 打包）。
+  许可文本从 jar 内置 `META-INF/LICENSE` / `META-INF/COPYING` 提取到 `src/main/resources/licenses/`：
+  `jlatexmath-LICENSE.txt`、`jlatexmath-COPYING.txt`、`jlatexmath-font-greek-LICENSE.txt`、`jlatexmath-font-cyrillic-LICENSE.txt`
+  （GPLv2 with Classpath Exception；随附字体按其内附字体许可）。运行时不联网、不下载字体、不执行脚本。
+- **扫描与占位符（`ui/MarkdownMath.kt` 纯函数）**：支持行内 `$...$`、显示 `$$...$$`、行内 `\(...\)`、显示 `\[...\]`；
+  `$$` / `\[...\]` 可跨多行，单 `$` 不跨行并拒绝开头/闭合空白、空内容、闭合后紧跟数字与明显货币误判；跳过 fenced code
+  （``` / ~~~）与反引号行内代码；识别 `\$`、`\\` 转义。`MarkdownMath.extract(markdown)` 在 `MdParser.parse` **之前**
+  把公式抽为仅字母数字的唯一 token（前缀基于 `MDMATHX` 递增以避开原文冲突），显示公式 token 放在独占段落（必要时补空行），
+  保留 `raw` 原文与 `tex` 内容；`restoreRaw` 可还原原始文本。`MdParser.parse` / `parseInline` 原公开签名不变
+  （无公式/无 token 时走原逻辑）。
+- **渲染器（`MarkdownMathRenderer`）**：`TeXFormula(tex)` → `createTeXIcon(display ? STYLE_DISPLAY : STYLE_TEXT, fontSizePx)`
+  → `setForeground(当前文字颜色：正文/标题 InkSlate、引用 MutedText)` → 透明抗锯齿 `BufferedImage` → Compose `ImageBitmap`
+  （`toComposeImageBitmap()`）。线程安全 LRU 缓存键为 `tex + fontSizePx + color + display`，上限 256 项 / 8M 像素；
+  单图上限 12000 边长 / 2M 像素 / 16k 字符。预检并拒绝危险/不支持宏（`\href`、`\url`、`\includegraphics`、`\html*`、`\input`、
+  `\write`、`\def`、`\newcommand` 等）与不平衡花括号；坏 TeX（如 `\frac{1`、`\unknowncommand`）、超限或异常统一 catch
+  `Throwable`，降级为等宽字体绘制原始 `\(...\)` / `\[...\]` 的可读图片（`error=true`，限宽/限行/限像素），其它正文/公式继续显示。
+  JLaTeXMath 本身无网络/shell 能力，原始 HTML 仍按既有方式显示为文本。
+- **`MarkdownView` 集成**：显示公式渲染为块级视图（左对齐、`fillMaxWidth + horizontalScroll` 超宽可横向滚动不裁剪、18sp、
+  上下 6dp 间距、背景透明）；行内公式通过 `InlineTextContent` + `Placeholder(..., PlaceholderVerticalAlign.TextCenter)`
+  嵌入段落、标题、列表项、引用与表格单元格（按所在块字号：标题层级字号、正文 16sp/行高 25sp、列表 16sp/24sp、引用 16sp/24sp；
+  颜色正文/标题 `InkSlate`、引用 `MutedText`），图片像素按 `LocalDensity`（density / fontScale）换算 sp 尺寸；
+  粗斜体、行内代码、`LinkAnnotation.Url`（仅 http/https）与 `headingRequesters` 大纲序号保持可用。
+  顺带补全基础 GFM 表格块（`MdBlock.Table` + `MdAlign`，支持 `:---` / `:---:` / `---:` 列对齐、表头底色、单元格内联公式与样式），
+  用于样式对照样张第 7 节表格显示；其余既有 Markdown 行为/视觉不变。
+- **测试与样式样张**：`--selftest` 新增 10 项（数学扫描 5 + 解析/表格 2 + 渲染基本/降级/缓存 3），**当前 245 项全过**
+  （原 235 项全过）；`--smoke-ui` 新增 `markdown.math.screen`（离屏场景 1100px 宽渲染 `11-markdown-math.png`、
+  `12-style-compare-top.png`、`13-style-compare-math.png`、`14-style-compare-table.png`，使用
+  `H:\my-typora\samples\style-compare.md` 第 7/8 节，校验 7+5 个公式全部 `error=false`、代码块内 `$x^2$` 未提取），
+  **当前 14 项全过**（原 13 项全过）；人工核对截图中文公式/矩阵/求和/分数/`aligned` 均为排版图像，
+  标题/引用竖条/列表/代码块/表格正常。
+
+### 3n. Markdown 图片解析/渲染 + Split 视图自动滚动（Desktop）
+- **Split 双向自动滚动（`ui/MarkdownEditor.kt`）**：仅 `MarkdownEditorMode.SPLIT` 生效。`SplitScrollSyncEffect` 在 SPLIT 分支内用
+  `snapshotFlow` 同时观察 `state.editorScroll` / `state.previewScroll` 的 `value` 与 `maxValue`；`SplitScrollSync` 状态机按
+  `splitScrollTarget(sourceValue, sourceMax, targetMax) = round(clamp(value,0,sourceMax)/sourceMax * targetMax)` 映射，`maxValue == 0`
+  时返回 null 安全忽略，任一侧 max 从 0 变为可用/内容变化后按当前驱动侧（最后滚动/输入的一侧，默认 EDITOR）补同步。`scrollTo`
+  直接定位（不使用动画），程序化滚动通过 `onApplied` 记录回显值并在下一快照消费，避免 A↔B 回环；输入/编辑触发编辑器自动滚动时
+  编辑器先变化成为驱动侧，预览跟随；预览侧滚动/大纲 `bringIntoView` 同理反向带动编辑器。EDIT/PREVIEW 模式不安装该 effect，
+  `previewJumpIndex`/`jumpSerial`、`jumpEditorTo`、模式/全屏切换时 `ScrollState` 保留行为不变。
+- **图片解析（`MdBlock.Image` + `ui/MarkdownImages.kt`）**：`MdParser.parse(markdown, mathTokens)` 识别独立成段的
+  `![alt](dest "title"){attrs}`（新增可选 `mathTokens` 默认空，原调用兼容）：alt 支持嵌套 `[]`/转义；dest 支持 `<...>` 与
+  嵌套括号；title 支持 `"..."`/`'...'`/`(...)`；尾部 Pandoc `{...}` 解析 `width`/`height`（单位 `px/pt/cm/mm/in/%` 或纯数字，
+  `#id`/`.class` 等忽略）。alt 用 `cleanImageAlt(alt, formulaByTokens)` 把 `MarkdownMath.extract` 产生的占位符替换回可读 TeX
+  （去掉 `\(`/`\)`/`\[`/`\]`/`$` 定界符、反转义、折叠空白，并兜底移除 `MDMATHX+PLACEHOLDER\d+END`），卡片与
+  `contentDescription` 都用清洗后的 alt。安全策略 `isSafeImageTarget`：只接受相对/绝对库路径、`http(s)`、
+  `data:image/<subtype>;base64`（拒绝 SVG/XML data）；`javascript:`/`vbscript:`/`file:`/其它 scheme、`//`/UNC、Windows 盘符路径
+  均拒绝并降级为清洗后的 alt 段落；未闭合/畸形 `![` 保留原文，段落内行内图片在 `appendInline` 中降级为清洗后的 alt 文本。
+  单位换算 `mdLengthToDpValue`：`1pt = 96/72 dp`（400pt = 533.33dp）、`1in = 2.54cm = 25.4mm = 96dp`，`%` 为容器相对。
+- **图片渲染（`MarkdownView(..., imageResolver = null)` 向后兼容）**：新增可选
+  `imageResolver: (suspend (String) -> ImageBitmap?)?`；`MarkdownImageBlock` 用 `produceState` + `Dispatchers.IO` 异步调用
+  resolver（加载不阻塞 UI）。成功时用 `Image` + `ContentScale.Fit` 绘制，圆角 8dp/1dp 边框；尺寸由
+  `computeMarkdownImageSize` 计算：`width`/`height` 绝对单位或 `%` 转 dp 后始终夹取到预览容器宽度（不横向溢出；高度上限
+  1600dp，仅高度属性时按宽高比反推宽度并夹取，无属性保持宽高比且不超过容器宽）。加载中显示 “Loading image…” 占位；
+  resolver 为 null 显示 “Image not loaded”，返回 null/异常显示 “Image not found” 占位卡片：浅底圆角边框、状态、清洗后的 alt、
+  等宽小字路径/标题——绝不显示原始 `![...](...)` 或数学占位符。`MarkdownPreviewPane`（Split/Preview）与只读预览传入
+  `MarkdownEditorState.resolveMarkdownImage`；旧 `CloudLibraryPreview` 调用不传 resolver 时显示未加载占位卡片（保持编译兼容）。
+- **Cloud Library resolver（`CloudLibraryController.resolveMarkdownImage(file, src)` + `MarkdownEditorState` 缓存）**：
+  支持 `data:image/<subtype>;base64`（`MARKDOWN_IMAGE_MAX_BYTES = 20MB`，MIME/base64/Skia 解码失败返回 null）与库路径：
+  以 `file.folderPath`（或按 `LibraryApi.folders` 的 `parentId` 树由 `file.folderId` 反推）为基准，
+  `normalizeLibraryImagePath` 折叠 `.`/`..`（`/111/新优化课本` + `../figures/lesson12/ls_projection.png` →
+  `/111/figures/lesson12/ls_projection.png`；`..` 不越根，空/控制字符拒绝；绝对路径从 `/` 开始），再用 `LibraryApi.folders`
+  路径树定位父目录 → `LibraryApi.list` 找同名文件 → `fetchPreviewBytes(fileId, maxBytes=20MB)` → Skia
+  `Image.makeFromEncoded(...).toComposeImageBitmap()`。不访问本地任意文件、不请求 http(s) 远端图片（当前返回 null 占位，
+  见限制）。`MarkdownEditorState.resolveMarkdownImage` 按 `file.id + src` 维护 LRU 256 内存缓存（命中直接返回；
+  null 失败结果也缓存避免重复请求）。设置/保存/冲突/全屏/大纲/公式/表格保持原行为。
+- **测试与视觉验证**：`--selftest` 新增 12 项（图片解析/单位/alt 清洗/安全/畸形语法/data 解码/路径规范化/尺寸/缓存 +
+  Split 映射与状态机 + resolver data/缓存），**当前 257 项全过**（原 245 项全过）；`--smoke-ui` 新增
+  `markdown.image.screen`（`15-markdown-image-loaded.png`：注入读取本机 `H:\最优化课本\figures\lesson12\ls_projection.png`
+  （候选含 `H:\新优化课本\...`）的 resolver 渲染真实投影图；`16-markdown-image-placeholder.png`：resolver 返回 null
+  显示清洗 alt + 路径的占位卡片）与 `markdown.split.scroll`（1280×820 长 Markdown Split：编辑器滚到 50% → 预览按比例
+  3921/7842 跟随，预览滚到 25% → 编辑器 2060/8241 反向跟随，回显稳定无循环，模式切换保持滚动；`17-markdown-split-scrolled.png`），
+  **当前 16 项全过**（原 14 项全过）；人工核对 15 显示真实投影图、16 无原文/占位符、17 左右两栏停留在同一 Section 段落附近。
+
 ### 4. Editor UI（Compose Canvas / Skiko）
 - 无限画布：滚轮缩放（以光标为锚点，10%–1200%）；右键/中键拖动或 Hand 工具平移；左下角快捷键提示；右下角缩放控件
 - 工具：**Hand / Pen / Text / Sticky / Shape(Rect|Ellipse|Line|Arrow|Triangle|Diamond|Star) / Table / List / Todo / Select / Erase**
@@ -698,7 +808,7 @@ src/main/kotlin/
   Selftest.kt        --selftest 端到端自检（自动起停 5056 私有服务器）
   data/
     ActivityStore.kt           本机最近活动（recent.json）：ReadingEntry/NoteEntry、PDF 进度 clamp/sha 重置、去重排序/上限、树过滤/Home 数据、容错 JSON 与原子写
-    CloudLibraryController.kt  Cloud Library 状态/控制器（视图/搜索/操作/下载/预览数据/401 处理，调用 core LibraryApi；统一搜索入口、PDF→画布笔记导入编排、Markdown 保存/新建上传与保存后列表/历史刷新）
+    CloudLibraryController.kt  Cloud Library 状态/控制器（视图/搜索/操作/下载/预览数据/401 处理，调用 core LibraryApi；统一搜索入口、PDF→画布笔记导入编排、Markdown 保存/新建上传与保存后列表/历史刷新、Markdown 图片 resolver：data URI/Cloud 路径规范化/20MB 上限/Skia 解码）
     CloudLibraryUpload.kt      上传队列（4MB 分片、CRC32、秒传、续传、取消/重试/替换校验）
     UnifiedNoteSearch.kt       本地笔记统一搜索纯函数（notebook/page 标题 + TEXT/STICKY/LIST/CHECKLIST/TABLE 文本、snippet、limit）
     UnifiedSearchController.kt 统一搜索状态（Notes 本地同步 + Cloud Library 异步独立 loading/error、过期请求丢弃）
@@ -730,8 +840,10 @@ src/main/kotlin/
     CloudLibraryDialogs.kt     图书馆输入/确认/移动对话框、校验、文件选择器（多选/另存确认覆盖）
     CloudLibraryPreview.kt     PDF/TXT/Word/PPTX 独立基础预览弹窗 + 下载入口（PPTX：50MB 上限/后台下载进度/IO 解析/翻页/错误重试；CloudPreviewState 提升内容/滚动/slideIndex + 全屏独立 Window/Exit 悬浮条/Esc/F11；Markdown 文件路由到 MarkdownEditorDialog）
     PdfAnnotationReader.kt     PDF 标注 Reader（顶栏 Fullscreen/Undo/Redo/下载/Export PDF、工具含 Eraser/Pan、−/%/+/Fit 缩放、调色板/书签、缩放平移舞台与手势、便签新建/编辑弹窗、Annotations|Pages|Outline 面板；全屏独立 Window + Exit fullscreen/Prev/Page/Next 最小悬浮层，Esc/F11 退出）
-    Markdown.kt                只读安全 Markdown 渲染
-    MarkdownEditor.kt          Markdown 编辑器（MarkdownEditorState + DialogWindow/全屏独立 Window、Edit/Split/Preview、格式工具栏、实时预览、保存/冲突重载/未保存确认、4MB 过大下载/只读预览、Ctrl+S/B/I、Esc/F11）
+    Markdown.kt                只读安全 Markdown 渲染（MdBlock.Image/表格/公式占位符）
+    MarkdownMath.kt            Markdown 数学公式扫描/占位符提取 + JLaTeXMath 离线渲染缓存与降级（+ 基础 GFM 表格在 Markdown.kt）
+    MarkdownImages.kt          Markdown 图片语法解析/alt 清洗/属性单位换算/安全策略/展示尺寸计算 + MarkdownImageBlock（produceState 加载、Image、加载/缺失占位卡片）
+    MarkdownEditor.kt          Markdown 编辑器（MarkdownEditorState + DialogWindow/全屏独立 Window、Edit/Split/Preview、格式工具栏、实时预览、Split 双向比例自动滚动与回显抑制、图片 resolver 缓存、保存/冲突重载/未保存确认、4MB 过大下载/只读预览、Ctrl+S/B/I、Esc/F11）
     WordDocxView.kt            Word 预览视图（标题/段落/表格/图片）
     PptxView.kt                PPTX 幻灯片舞台渲染视图（fit 宽高比/背景色/按 anchor 叠层绘制文本/图片/表格/简单形状/裁剪/中文回退）
     EditorScreen.kt  编辑器（工具栏、页面侧栏、Inspector、文件对话框）
@@ -776,3 +888,27 @@ src/main/kotlin/
   全屏视口变化保持 zoom 并按新视口 clamp pan，不重载 PDF/标注。`--selftest` 覆盖视口/状态保持纯函数与控制器集成，
   `--smoke-ui` 覆盖全屏离屏渲染；真实 OS 全屏窗口（覆盖任务栏）需在有桌面环境的机器上目视验证。
 - 本机无交互桌面截图能力：UI 通过 `gradlew run` 启动日志（`Open Note Canvas desktop started`）与 `--selftest` 覆盖验证。
+- Markdown 数学（Desktop）：只支持常见 LaTeX 子集（由 JLaTeXMath 提供，如 `\theta`/`\frac`/`\sum`/`\int`/`\sqrt`/`\left`/`\right`/
+  `\mathbf`/`\text`/`\begin{bmatrix}`/`\begin{aligned}`/`\quad`/`\dots`/`\oplus` 等）；该库不支持的宏、含中文字符的 `\text{...}` 或
+  不平衡花括号会显示等宽字体原始公式降级图而不崩溃。`\href`/`\url`/`\includegraphics`/`\input`/`\write` 等危险宏被预检拒绝，
+  不联网/不执行外部命令；单 `$` 按规则不跨行且可能与 `$5 ... $x$` 类歧义文本误配（建议货币写 `\$`）。渲染缓存上限
+  256 项/8M 像素，单公式超 12000px 边长、2M 像素或 16k 字符会降级。测试环境未做真实桌面窗口点击链接/滚动交互验证
+  （由离屏截图与纯逻辑测试覆盖）。
+- 阶段 3n Markdown 图片/Split 自动滚动（Desktop）：Split 同步为滚动比例映射（非语义段落对齐），左右栏因字号/折行高度不同，
+  同一比例处可见段落可能略有差异；`maxValue == 0`（布局未完成/内容不足一屏）时忽略同步，布局完成后按驱动侧补同步；
+  内容高度变化导致两侧同时被 clamp 时仅保留驱动侧相对位置。图片 resolver 当前支持 `data:image/<subtype>;base64` 与
+  Cloud Library 内相对/绝对路径；`http(s)` 远端图片未抓取（返回 null 占位），`file:`/本地任意路径被拒绝；当前服务端
+  `ALLOWED_EXTS` 不含图片类型，因此真实 Cloud 笔记中的 `../figures/...png` 在库内无对应图片文件时会显示 “Image not found”
+  占位卡片（清洗后的 alt + 路径）；若服务端后续允许图片上传且库内存在同名路径文件，resolver 可直接加载显示。
+  真实桌面窗口人工滚动/滚轮交互未做自动化验证（由状态机 selftest + 离屏场景合成滚动与截图覆盖）。
+- Markdown 文档上传自动附件（Desktop，`data/MarkdownUploadAttachments.kt`）：通过 Cloud Library 的
+  Upload files / Replace 上传 `.md`/`.markdown` 时，上传队列任务先进入 `Preparing images…` 预处理：扫描
+  inline 图片 `![alt](dest "title"){attrs}`（跳过 fenced code block 与行内代码；引用式 `![alt][ref]` 不支持、
+  不扫描），把本地相对路径图片（`./`/`../`、`%20` URL 解码、相对所选 Markdown 文件父目录解析，排除
+  http/https/data/javascript/file/`/api/...`/绝对 `/` 路径）作为附件上传（png/jpg/jpeg/gif/webp、魔数校验、
+  ≤10MB；`noteId` 为 Replace 目标文件 id，新文件为 `""`），并把 dest 改写为
+  `/api/attachments/<id>/download` 绝对 URL；用 `app.paths.tmpDir/md-upload-*` 临时副本上传（不改原文件，
+  UTF-8 重编码，CRLF/alt/title/attrs 保留）。同一本地图片只上传一次、多处替换；缺失/不支持/超限图片跳过并保留
+  原路径且不使文档失败，任务状态与 `controller.notice` 提示 attached/skipped 数。附件上传失败/取消会中止文档并
+  best-effort 删除本次已传附件；文档上传失败/取消/重试也会清理已传附件与临时目录（Retry 重新完整预处理，不沿用
+  旧 uploadId）。工具栏 Image 手动上传与解析器行为不变。

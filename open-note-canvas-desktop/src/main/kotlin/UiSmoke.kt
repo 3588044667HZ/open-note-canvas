@@ -1,15 +1,20 @@
 import AppController
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerButtons
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import com.opennote.canvas.core.LibraryFile
 import com.opennote.canvas.core.LibraryApi
 import com.opennote.canvas.core.ObjectKind
@@ -56,6 +61,12 @@ import ui.PptxView
 import ui.MarkdownEditorMode
 import ui.MarkdownEditorPreview
 import ui.MarkdownEditorState
+import ui.MarkdownImageResolver
+import ui.MarkdownMath
+import ui.MarkdownMathRenderer
+import ui.MarkdownView
+import ui.insertMarkdownImage
+import ui.splitScrollTarget
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import java.io.File
@@ -707,6 +718,351 @@ fun runUiSmoke(args: Array<String>): Int {
                 fail(
                     "markdown.editor.screen",
                     "markdown editor render failed (split=$mdSize, fullscreen=$mdFsSize, dirty=$mdDirty, kept=$kept)",
+                )
+            }
+        }
+
+        // 4f) Markdown math preview: inline/display formulas + style-compare.md visual check
+        run {
+            val sample = """
+                # 第 12 章 最小二乘法
+
+                > 最小二乘法的目标是使残差平方和最小：\(e_i = y_i - \hat{y}_i\)。
+
+                对观测数据 \(x_i\) 拟合线性模型
+
+                \[
+                y=\theta_0+\theta_1 x.
+                \]
+
+                其中
+                ${'$'}${'$'}
+                \begin{bmatrix}1&x_1\\1&x_2\end{bmatrix}\quad
+                \hat\theta=\frac{1}{n}\sum_{i=1}^n x_i
+                ${'$'}${'$'}
+
+                - 残差 \(e_i\)
+                - 加权最小二乘 **${'$'}\sum w_i e_i^2${'$'}**
+                - 范数 \(\|X\theta-y\|_2^2\)
+
+                ```latex
+                % 代码块中的 ${'$'}x^2${'$'} 与 \[ y=0 \] 保持原文
+                E = mc^2
+                ```
+            """.trimIndent() + "\n"
+            val (sampleSize, sampleScene) = renderScene("11-markdown-math", 1100, 1250, outDir) {
+                Box(Modifier.fillMaxSize().padding(24.dp)) {
+                    MarkdownView(sample, Modifier.fillMaxWidth())
+                }
+            }
+            sampleScene.close()
+
+            val styleFile = File("H:/my-typora/samples/style-compare.md")
+            val styleText = if (styleFile.isFile) {
+                runCatching { styleFile.readText(Charsets.UTF_8) }.getOrNull().orEmpty()
+            } else ""
+            val (styleTop, styleMath) = if (styleText.isNotEmpty()) {
+                val i8 = styleText.indexOf("## 8. 数学")
+                val i9 = if (i8 >= 0) styleText.indexOf("## 9.", i8 + 1) else -1
+                if (i8 >= 0) {
+                    val top = styleText.substring(0, i8).trimEnd() + "\n"
+                    val math = styleText.substring(i8, if (i9 > i8) i9 else styleText.length)
+                    top to math
+                } else {
+                    styleText to styleText
+                }
+            } else {
+                sample to sample
+            }
+            val (topSize, topScene) = renderScene("12-style-compare-top", 1100, 6500, outDir) {
+                Box(Modifier.fillMaxSize().padding(24.dp)) {
+                    MarkdownView(styleTop, Modifier.fillMaxWidth())
+                }
+            }
+            topScene.close()
+            val (mathSize, mathScene) = renderScene("13-style-compare-math", 1100, 1000, outDir) {
+                Box(Modifier.fillMaxSize().padding(24.dp)) {
+                    MarkdownView(styleMath, Modifier.fillMaxWidth())
+                }
+            }
+            mathScene.close()
+
+            val i7 = styleText.indexOf("## 7. 表格")
+            val i8 = styleText.indexOf("## 8. 数学")
+            val styleTable = if (i7 >= 0 && i8 > i7) styleText.substring(i7, i8) else styleMath
+            val (tableSize, tableScene) = renderScene("14-style-compare-table", 1100, 1100, outDir) {
+                Box(Modifier.fillMaxSize().padding(24.dp)) {
+                    MarkdownView(styleTable, Modifier.fillMaxWidth())
+                }
+            }
+            tableScene.close()
+
+            val mathItems = MarkdownMath.extract(styleMath).items
+            val mathErrors = mathItems.count { item ->
+                MarkdownMathRenderer.render(item.tex, 32f, 0xFF0F172A.toInt(), item.display).error
+            }
+            val sampleEx = MarkdownMath.extract(sample)
+            val sampleErrors = sampleEx.items.count { item ->
+                MarkdownMathRenderer.render(item.tex, 32f, 0xFF0F172A.toInt(), item.display).error
+            }
+            val codeKept = !sampleEx.withPlaceholders.contains(sampleEx.items.firstOrNull { it.raw.contains("x^2") }?.token ?: "\\u0000") &&
+                sampleEx.withPlaceholders.contains("${'$'}x^2${'$'}") &&
+                sampleEx.items.none { it.raw.contains("x^2") }
+            val styleHasMathShapes = mathItems.any { it.tex.contains("bmatrix") } &&
+                mathItems.any { it.tex.contains("aligned") } &&
+                mathItems.any { it.display }
+            if (sampleSize > 5000 && topSize > 15000 && mathSize > 5000 && tableSize > 5000 &&
+                sampleErrors == 0 && mathErrors == 0 && codeKept && styleHasMathShapes
+            ) {
+                pass(
+                    "markdown.math.screen",
+                    "math preview 11-markdown-math.png (${sampleSize}B) + style-compare 12-style-compare-top.png (${topSize}B) / " +
+                        "13-style-compare-math.png (${mathSize}B) / 14-style-compare-table.png (${tableSize}B); " +
+                        "formulas=${sampleEx.items.size}+${mathItems.size} errors=$sampleErrors/$mathErrors; " +
+                        "code block literal kept=$codeKept; bmatrix+aligned+display=$styleHasMathShapes -> ${File(outDir, "11-markdown-math.png").absolutePath}",
+                )
+            } else {
+                fail(
+                    "markdown.math.screen",
+                    "math render failed (sample=$sampleSize, top=$topSize, math=$mathSize, table=$tableSize, errors=$sampleErrors/$mathErrors, " +
+                        "codeKept=$codeKept, shapes=$styleHasMathShapes, sampleItems=${sampleEx.items.size}, styleItems=${mathItems.size})",
+                )
+            }
+        }
+
+        // 4g) Markdown images: real local resolver (visual) + missing image placeholder card
+        run {
+            val imageMd = """
+                # 第 12 章 最小二乘法
+
+                最小二乘法的目标是使残差平方和最小。
+
+                ![图 12-2 最小二乘的投影图：\(y\) 在列空间上的垂足是 \(A\hat\theta\)，残差与列空间正交](../figures/lesson12/ls_projection.png){width=400pt}
+
+                观察上图：残差与列空间正交。
+            """.trimIndent() + "\n"
+            val candidates = listOf(
+                File("H:/最优化课本/figures/lesson12/ls_projection.png"),
+                File("H:/新优化课本/figures/lesson12/ls_projection.png"),
+            )
+            val localPng = candidates.firstOrNull { it.isFile }
+            val localBitmap = localPng?.let { file ->
+                runCatching {
+                    org.jetbrains.skia.Image.makeFromEncoded(file.readBytes()).toComposeImageBitmap()
+                }.getOrNull()
+            }
+            var loadedSrc: String? = null
+            val loadedResolver: MarkdownImageResolver = { src ->
+                loadedSrc = src
+                localBitmap
+            }
+            var missingSrc: String? = null
+            val missingResolver: MarkdownImageResolver = { src ->
+                missingSrc = src
+                null
+            }
+            val (loadedSize, loadedScene) = renderScene("15-markdown-image-loaded", 1100, 900, outDir, frames = 10) {
+                Box(Modifier.fillMaxSize().padding(24.dp)) {
+                    MarkdownView(imageMd, Modifier.fillMaxWidth(), imageResolver = loadedResolver)
+                }
+            }
+            loadedScene.close()
+            val (placeholderSize, placeholderScene) = renderScene("16-markdown-image-placeholder", 1100, 760, outDir, frames = 10) {
+                Box(Modifier.fillMaxSize().padding(24.dp)) {
+                    MarkdownView(imageMd, Modifier.fillMaxWidth(), imageResolver = missingResolver)
+                }
+            }
+            placeholderScene.close()
+            val ex = MarkdownMath.extract(imageMd)
+            val blocks = ui.MdParser.parse(ex.withPlaceholders, ex.formulaMap())
+            val imageBlock = blocks.filterIsInstance<ui.MdBlock.Image>().singleOrNull()
+            val altClean = imageBlock != null && !imageBlock.alt.contains("MDMATH") && !imageBlock.alt.contains("END") &&
+                imageBlock.alt.contains("y") && imageBlock.alt.contains("A\\hat\\theta") &&
+                imageBlock.src == "../figures/lesson12/ls_projection.png" &&
+                imageBlock.width?.let { kotlin.math.abs((ui.mdLengthToDpValue(it) ?: 0f) - 533.3333f) < 0.01f } == true
+            if (localBitmap != null && localPng != null && loadedSize > 5000 && placeholderSize > 5000 &&
+                loadedSize > placeholderSize && loadedSrc == "../figures/lesson12/ls_projection.png" &&
+                missingSrc == "../figures/lesson12/ls_projection.png" && altClean
+            ) {
+                pass(
+                    "markdown.image.screen",
+                    "loaded 15-markdown-image-loaded.png (${loadedSize}B, ${localPng.name} ${localBitmap.width}x${localBitmap.height}, src=$loadedSrc) + " +
+                        "placeholder 16-markdown-image-placeholder.png (${placeholderSize}B, src=$missingSrc); alt cleaned no placeholders -> " +
+                        File(outDir, "15-markdown-image-loaded.png").absolutePath,
+                )
+            } else {
+                fail(
+                    "markdown.image.screen",
+                    "image render failed (localPng=${localPng?.absolutePath}, localBitmap=${localBitmap?.width}x${localBitmap?.height}, " +
+                        "loaded=$loadedSize, placeholder=$placeholderSize, loadedSrc=$loadedSrc, missingSrc=$missingSrc, altClean=$altClean, imageBlock=$imageBlock)",
+                )
+            }
+        }
+
+        // 4g2) Markdown image upload: upload PNG via attachments API, insert Markdown, render Split + Preview
+        run {
+            val pngFile = File(tempRoot, "smoke-upload-image.png").apply { writeBytes(makeTestPng()) }
+            val uploaded = runCatching {
+                runBlocking { ctl.cloudLibrary.uploadAttachmentImage("smoke-image-upload-note", pngFile) }
+            }.getOrNull()
+            if (uploaded == null) {
+                fail("markdown.image.upload.screen", "attachment upload failed")
+            } else {
+                val mdFile = LibraryFile(
+                    id = "smoke-md-image-upload",
+                    folderId = "smoke-folder",
+                    name = "image-upload.md",
+                    ext = "md",
+                    previewKind = "markdown",
+                    mime = "text/markdown",
+                    size = 256L,
+                    sha256 = "b".repeat(64),
+                    rev = 1,
+                    folderPath = "/Docs",
+                )
+                val mdState = MarkdownEditorState(ctl.cloudLibrary, mdFile, initialMode = MarkdownEditorMode.SPLIT)
+                val seed = "# Markdown Image Upload\n\nUploaded via the toolbar Image button and served from the attachments API.\n"
+                mdState.loadForPreview(seed)
+                val ins = insertMarkdownImage(seed, seed.length, seed.length, "smoke-upload-image", uploaded.url)
+                mdState.updateText(TextFieldValue(ins.text, TextRange(ins.selectionStart, ins.selectionEnd)))
+                val resolved = runBlocking { mdState.resolveMarkdownImage(uploaded.url) }
+                val (splitSize, splitScene) = renderScene("18-markdown-image-upload", 1280, 820, outDir, frames = 12) {
+                    MarkdownEditorPreview(mdState, fullscreen = false)
+                }
+                splitScene.close()
+                mdState.selectMode(MarkdownEditorMode.PREVIEW)
+                val (previewSize, previewScene) = renderScene("19-markdown-image-upload-preview", 1100, 760, outDir, frames = 12) {
+                    MarkdownEditorPreview(mdState, fullscreen = false)
+                }
+                previewScene.close()
+                val blocks = ui.MdParser.parse(mdState.text).filterIsInstance<ui.MdBlock.Image>()
+                val textOk = blocks.size == 1 && blocks[0].src == uploaded.url &&
+                    mdState.text.contains("![smoke-upload-image](") && mdState.dirty && mdState.message == null
+                val deleted = runCatching { runBlocking { ctl.cloudLibrary.deleteAttachment(uploaded.attachId) } }.getOrDefault(false)
+                mdState.close()
+                if (splitSize > 5000 && previewSize > 5000 &&
+                    resolved != null && resolved.width == 320 && resolved.height == 200 &&
+                    uploaded.width == 320 && uploaded.height == 200 && textOk && deleted
+                ) {
+                    pass(
+                        "markdown.image.upload.screen",
+                        "uploaded ${uploaded.attachId.take(8)}… (${uploaded.width}x${uploaded.height}); Split with toolbar Image button " +
+                            "18-markdown-image-upload.png (${splitSize}B) + Preview with uploaded image 19-markdown-image-upload-preview.png " +
+                            "(${previewSize}B) -> ${File(outDir, "18-markdown-image-upload.png").absolutePath}; attachment deleted=$deleted",
+                    )
+                } else {
+                    fail(
+                        "markdown.image.upload.screen",
+                        "upload screenshot failed (split=$splitSize, preview=$previewSize, resolved=${resolved?.width}x${resolved?.height}, " +
+                            "uploaded=${uploaded.width}x${uploaded.height}, textOk=$textOk, deleted=$deleted)",
+                    )
+                }
+            }
+        }
+
+        // 4h) Split view auto-scroll: editor -> preview and preview -> editor by ratio, no feedback loop
+        run {
+            val longMd = buildString {
+                append("# Split Scroll Smoke\n\n")
+                for (i in 1..64) {
+                    append("## Section $i\n\n")
+                    append(
+                        "Paragraph $i: 这是第 $i 段用于验证 Split 视图双向按比例同步滚动的长文本内容。" +
+                            "The quick brown fox jumps over the lazy dog. " +
+                            "残差平方和最小化与列空间投影是本节的两种等价视角。",
+                    )
+                    append("\n\n")
+                }
+            }
+            val mdFile = LibraryFile(
+                id = "smoke-md-split-scroll",
+                folderId = "smoke-folder",
+                name = "split-scroll.md",
+                ext = "md",
+                previewKind = "markdown",
+                mime = "text/markdown",
+                size = longMd.toByteArray(Charsets.UTF_8).size.toLong(),
+                sha256 = "a".repeat(64),
+                rev = 1,
+                folderPath = "/Docs",
+            )
+            val splitState = MarkdownEditorState(ctl.cloudLibrary, mdFile, initialMode = MarkdownEditorMode.SPLIT)
+            splitState.loadForPreview("")
+            splitState.updateText(TextFieldValue(longMd, TextRange.Zero))
+            val (_, splitScene) = renderScene("tmp-markdown-split-scroll", 1280, 820, outDir, frames = 6) {
+                MarkdownEditorPreview(splitState, fullscreen = false)
+            }
+            var splitFrame = 300_000_000L
+            fun pumpSplit(frames: Int = 8) {
+                repeat(frames) {
+                    splitScene.render(splitFrame)
+                    splitFrame += 32_000_000L
+                    pumpEdt(100)
+                }
+            }
+            val eMax0 = splitState.editorScroll.maxValue
+            val pMax0 = splitState.previewScroll.maxValue
+            val editorTarget = eMax0 / 2
+            runBlocking { splitState.editorScroll.scrollTo(editorTarget) }
+            pumpSplit(10)
+            val expectedPreview = splitScrollTarget(splitState.editorScroll.value, splitState.editorScroll.maxValue, splitState.previewScroll.maxValue)
+            val deadline1 = System.currentTimeMillis() + 5000
+            while (System.currentTimeMillis() < deadline1 &&
+                expectedPreview != null && splitState.previewScroll.value != expectedPreview
+            ) {
+                pumpSplit(2)
+            }
+            val afterEditorScrollPreview = splitState.previewScroll.value
+            val editorAfterForward = splitState.editorScroll.value
+            val eMax1 = splitState.editorScroll.maxValue
+            val pMax1 = splitState.previewScroll.maxValue
+            val previewTarget = pMax1 / 4
+            runBlocking { splitState.previewScroll.scrollTo(previewTarget) }
+            pumpSplit(10)
+            val expectedEditor = splitScrollTarget(splitState.previewScroll.value, splitState.previewScroll.maxValue, splitState.editorScroll.maxValue)
+            val deadline2 = System.currentTimeMillis() + 5000
+            while (System.currentTimeMillis() < deadline2 &&
+                expectedEditor != null && splitState.editorScroll.value != expectedEditor
+            ) {
+                pumpSplit(2)
+            }
+            val afterPreviewScrollEditor = splitState.editorScroll.value
+            val previewAfterReverse = splitState.previewScroll.value
+            val forwardOk = eMax0 > 0 && pMax0 > 0 && expectedPreview != null &&
+                afterEditorScrollPreview == expectedPreview && editorAfterForward == editorTarget
+            val reverseOk = expectedEditor != null && afterPreviewScrollEditor == expectedEditor &&
+                previewAfterReverse == previewTarget
+            pumpSplit(6)
+            val stableEditor = splitState.editorScroll.value
+            val stablePreview = splitState.previewScroll.value
+            val noLoop = stableEditor == afterPreviewScrollEditor && stablePreview == previewAfterReverse
+            splitState.selectMode(MarkdownEditorMode.EDIT)
+            pumpSplit(3)
+            splitState.selectMode(MarkdownEditorMode.SPLIT)
+            pumpSplit(4)
+            val scrollKept = splitState.editorScroll.value == stableEditor && splitState.previewScroll.value == stablePreview
+            val shotImg = splitScene.render(splitFrame)
+            splitFrame += 32_000_000L
+            val shotData = shotImg.encodeToData(EncodedImageFormat.PNG) ?: error("PNG encode failed for split scroll")
+            File(outDir, "17-markdown-split-scrolled.png").writeBytes(shotData.bytes)
+            val shotSize = shotData.bytes.size
+            shotImg.close()
+            splitScene.close()
+            splitState.close()
+            runCatching { File(outDir, "tmp-markdown-split-scroll.png").delete() }
+            if (forwardOk && reverseOk && noLoop && scrollKept && shotSize > 5000) {
+                pass(
+                    "markdown.split.scroll",
+                    "editor max=$eMax0 -> scroll $editorTarget => preview $afterEditorScrollPreview (expected $expectedPreview); " +
+                        "preview max=$pMax1 -> scroll $previewTarget => editor $afterPreviewScrollEditor (expected $expectedEditor); " +
+                        "no echo loop; mode switch keeps scroll; 17-markdown-split-scrolled.png (${shotSize}B) -> " +
+                        File(outDir, "17-markdown-split-scrolled.png").absolutePath,
+                )
+            } else {
+                fail(
+                    "markdown.split.scroll",
+                    "split scroll sync failed (max=$eMax0/$pMax0, editorScroll=$editorTarget -> preview=$afterEditorScrollPreview expected=$expectedPreview, " +
+                        "previewScroll=$previewTarget -> editor=$afterPreviewScrollEditor expected=$expectedEditor, noLoop=$noLoop, scrollKept=$scrollKept, shot=$shotSize)",
                 )
             }
         }

@@ -58,6 +58,21 @@ import data.savedPageIndex
 import data.updatePdfProgress
 import data.LibraryTransfer
 import data.ListPayload
+import data.CloudUploadManager
+import data.CloudUploadPreparationCanceled
+import data.CloudUploadPrepareContext
+import data.CloudUploadState
+import data.CloudUploadTask
+import data.MarkdownAttachmentUploadException
+import data.MarkdownImageSpan
+import data.PreparedMarkdownUpload
+import data.PreparedUpload
+import data.UploadedMarkdownImage
+import data.isRelativeLocalMarkdownImageDest
+import data.percentDecodeMarkdownPath
+import data.prepareMarkdownUpload
+import data.resolveLocalMarkdownImageCandidate
+import data.scanMarkdownImageSpans
 import data.MAX_PDF_IMPORT_PAGES
 import data.NOTE_SEARCH_KIND_NOTEBOOK
 import data.NOTE_SEARCH_KIND_PAGE
@@ -119,9 +134,12 @@ import data.MD_EDIT_CONFLICT_MESSAGE
 import data.MD_EDIT_EMPTY_MESSAGE
 import data.MD_EDIT_TOO_LARGE_MESSAGE
 import data.MD_TABLE_TEMPLATE
+import data.MARKDOWN_IMAGE_MAX_BYTES
 import data.MdToolbarAction
 import data.applyMdToolbarAction
+import data.decodeDataImageBytes
 import data.decodeMarkdownBytes
+import data.decodeMarkdownImageBytes
 import data.encodeMarkdownText
 import data.isMarkdownConflictError
 import data.isMarkdownDirty
@@ -129,6 +147,7 @@ import data.isMarkdownWithinEditLimit
 import data.markdownSaveBlockReason
 import data.markdownStats
 import data.markdownTemplate
+import data.normalizeLibraryImagePath
 import data.normalizeMarkdownFileName
 import data.READER_MAX_ZOOM
 import data.READER_MIN_ZOOM
@@ -183,20 +202,54 @@ import ui.previewKindLabel
 import ui.previewFullscreenChrome
 import ui.MarkdownEditorMode
 import ui.MarkdownEditorState
+import ui.MARKDOWN_IMAGE_CACHE_LIMIT
+import ui.MarkdownImageCache
+import ui.MdLength
+import ui.MdLengthUnit
+import ui.SplitScrollSide
+import ui.SplitScrollSnapshot
+import ui.SplitScrollSync
+import ui.cleanImageAlt
+import ui.computeMarkdownImageSize
+import ui.isSafeImageTarget
+import ui.mdLengthToDpValue
+import ui.parseMdImageAt
+import ui.parseMdLength
+import ui.splitScrollTarget
+import ui.IMAGE_UPLOAD_MAX_BYTES
+import ui.buildMarkdownImageSnippet
+import ui.escapeMarkdownImageAlt
+import ui.insertMarkdownImage
+import ui.normalizeAttachmentDownloadPath
+import ui.resolveAllowedAttachmentUrl
+import ui.validateImageUploadFile
+import ui.validateImageUploadSpec
 import ui.OutlineDrawerEntry
 import ui.buildOutlineTree
 import ui.collectOutlineParentKeys
 import ui.flattenOutlineTree
+import ui.MarkdownMath
+import ui.MarkdownMathRenderer
+import ui.MathFormula
+import ui.MdBlock
+import ui.MdParser
+import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
 import org.apache.pdfbox.Loader
 import org.apache.pdfbox.pdmodel.PDDocument
 import org.apache.pdfbox.pdmodel.PDPage
@@ -228,6 +281,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.file.Files
 import java.nio.charset.Charset
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
@@ -375,7 +429,7 @@ internal fun resolveServerDir(): File {
         ?: throw IllegalStateException("my-cloud-server not found. Looked in: ${candidates.joinToString { it.path }}")
 }
 
-private fun makeTestPng(): ByteArray {
+internal fun makeTestPng(): ByteArray {
     val image = BufferedImage(320, 200, BufferedImage.TYPE_INT_RGB)
     val g = image.createGraphics()
     g.color = AwtColor(0xF1, 0xF5, 0xF9)
@@ -3681,6 +3735,9 @@ fun runSelftest(args: Array<String>): Int {
         }
 
         runOutlineDrawerSelftests(check)
+        runMarkdownMathSelftests(check)
+        runMarkdownImageSelftests(check)
+        runMarkdownSplitScrollSelftests(check)
 
         // ---------------------------------------------- PDF thumbnails + zoomed render caps
         runBlocking {
@@ -4516,6 +4573,11 @@ fun runSelftest(args: Array<String>): Int {
 
         // ---------------------------------------------- Markdown editor (stage 7, desktop)
         runMarkdownEditorChecks(check, ctl, base)
+        runMarkdownImageResolverChecks(check, ctl, base)
+        runMarkdownImageUploadSelftests(check, ctl, base)
+        runMarkdownUploadScanSelftests(check)
+        runCloudUploadManagerHookSelftests(check)
+        runMarkdownUploadFlowSelftests(check, ctl, base)
 
         // -------------------------------------------------------------- persistence/reopen
         ctl.close()
@@ -5525,4 +5587,1674 @@ private fun runOutlineDrawerSelftests(check: Checker) {
                 dupTree1[0].children.map { it.key } == dupTree2[0].children.map { it.key },
             "keys=$dupKeys; duplicate siblings get #n and parent path prefixes; rebuild stable",
         )
+}
+
+private fun runMarkdownMathSelftests(check: Checker) {
+        val src = """
+            Intro \(a+b\) and ${'$'}c^2${'$'} end.
+
+            ${'$'}${'$'}\sum_{i=1}^n i = \frac{n(n+1)}2${'$'}${'$'}
+
+            \[
+            \begin{bmatrix}1&x_1\\1&x_2\end{bmatrix}
+            \]
+
+            After \(x_i\).
+        """.trimIndent() + "\n"
+        val ex = MarkdownMath.extract(src)
+        val tokens = ex.items.map { it.token }
+        val displayItems = ex.items.filter { it.display }
+        check.check(
+            "md.math.scan.delimiters",
+            ex.items.size == 5 &&
+                ex.items[0].tex == "a+b" && !ex.items[0].display && ex.items[0].raw == """\(a+b\)""" &&
+                ex.items[1].tex == "c^2" && !ex.items[1].display && ex.items[1].raw == "${'$'}c^2${'$'}" &&
+                ex.items[2].tex == """\sum_{i=1}^n i = \frac{n(n+1)}2""" && ex.items[2].display &&
+                ex.items[2].raw == "${'$'}${'$'}" + """\sum_{i=1}^n i = \frac{n(n+1)}2""" + "${'$'}${'$'}" &&
+                ex.items[3].display &&
+                ex.items[3].tex == "\\begin{bmatrix}1&x_1\\\\1&x_2\\end{bmatrix}" &&
+                ex.items[3].raw.startsWith("\\[\n") && ex.items[3].raw.endsWith("\n\\]") &&
+                ex.items[4].tex == "x_i" && !ex.items[4].display &&
+                tokens.size == tokens.toSet().size &&
+                tokens.all { Regex("[A-Za-z0-9]+").matches(it) } &&
+                tokens.all { ex.withPlaceholders.contains(it) } &&
+                !ex.withPlaceholders.contains("\\frac") && !ex.withPlaceholders.contains("\\begin{bmatrix}") &&
+                displayItems.size == 2 &&
+                displayItems.all { d -> ex.withPlaceholders.lines().any { it.trim() == d.token } } &&
+                ex.original == src &&
+                MarkdownMath.restoreRaw(ex.withPlaceholders, ex.items) == src,
+            "items=${ex.items.map { (if (it.display) "D" else "I") + ":" + it.tex.take(24) }}; unique tokens; display tokens on own lines; raw restore exact",
+        )
+
+        val codeSrc = """
+            ```latex
+            ${'$'}x^2${'$'}
+            \[a\]
+            ```
+
+            ~~~
+            \(y\)
+            ~~~
+
+            Use `${'$'}z${'$'}` and `${'$'}${'$'}w${'$'}${'$'}` then ${'$'}q+r${'$'}. \(ok\)
+        """.trimIndent() + "\n"
+        val codeEx = MarkdownMath.extract(codeSrc)
+        check.check(
+            "md.math.scan.code.skip",
+            codeEx.items.size == 2 &&
+                codeEx.items[0].tex == "q+r" && codeEx.items[0].raw == "${'$'}q+r${'$'}" && !codeEx.items[0].display &&
+                codeEx.items[1].tex == "ok" && codeEx.items[1].raw == """\(ok\)""" && !codeEx.items[1].display &&
+                codeEx.withPlaceholders.contains("${'$'}x^2${'$'}") &&
+                codeEx.withPlaceholders.contains("\\[a\\]") &&
+                codeEx.withPlaceholders.contains("\\(y\\)") &&
+                codeEx.withPlaceholders.contains("${'$'}z${'$'}") &&
+                codeEx.withPlaceholders.contains("${'$'}${'$'}w${'$'}${'$'}") &&
+                codeEx.withPlaceholders.contains(codeEx.items[0].token) &&
+                codeEx.withPlaceholders.contains(codeEx.items[1].token),
+            "fenced ``` + ~~~ and inline code skipped; extracted ${codeEx.items.map { it.raw }}",
+        )
+
+        val escapedSrc = """Price is \${'$'}5 and \${'$'}x\${'$'}"""
+        val currencyCases = listOf(
+            "It costs ${'$'}5 and ${'$'}10 today.",
+            "Total: ${'$'}5.00",
+            "Spaces ${'$'} x${'$'} are not math",
+            "Spaces ${'$'}x ${'$'} are not math",
+            "Empty ${'$'}${'$'} is not math",
+            """Empty \( \) is not math""",
+            """Digit follow ${'$'}x${'$'}2""",
+            """unclosed ${'$'}x and more""",
+            "plain text only",
+            "",
+            """literal \\[not math\\]""",
+            """\\(x\\)""",
+            """\\( a \\)""",
+        )
+        val falsePositives = (listOf(escapedSrc) + currencyCases).map { MarkdownMath.extract(it).items.size }
+        val euler = MarkdownMath.extract("""Euler: ${'$'}e^{i\pi} + 1 = 0${'$'}.""")
+        val priceThenMath = MarkdownMath.extract("""Price \${'$'}5 but ${'$'}a+b${'$'} is math""")
+        val underscore = MarkdownMath.extract("""${'$'}a_1 * b_2${'$'}""")
+        check.check(
+            "md.math.scan.escapes.currency",
+            falsePositives.all { it == 0 } &&
+                euler.items.size == 1 && euler.items[0].tex == "e^{i\\pi} + 1 = 0" &&
+                priceThenMath.items.size == 1 && priceThenMath.items[0].tex == "a+b" &&
+                priceThenMath.withPlaceholders.contains("\\${'$'}5") &&
+                underscore.items.size == 1 && underscore.items[0].tex == "a_1 * b_2",
+            "false-positive cases=${falsePositives.sum()} items; escaped \\\$ kept; currency rejected; Euler/price-then-math/underscore extracted",
+        )
+
+        val conflictSrc = "MDMATHX and MDMATHXPLACEHOLDER0END plus ${'$'}x${'$'} and ${'$'}y${'$'}"
+        val conflictEx = MarkdownMath.extract(conflictSrc)
+        val conflictTokens = conflictEx.items.map { it.token }
+        val tokenCounts = conflictTokens.associateWith { tok -> Regex(Regex.escape(tok)).findAll(conflictEx.withPlaceholders).count() }
+        check.check(
+            "md.math.scan.placeholder.unique",
+            conflictEx.items.size == 2 &&
+                conflictTokens.toSet().size == 2 &&
+                conflictTokens.all { Regex("[A-Za-z0-9]+").matches(it) } &&
+                conflictTokens.none { conflictSrc.contains(it) } &&
+                tokenCounts.values.all { it == 1 } &&
+                conflictEx.withPlaceholders.contains("MDMATHX and MDMATHXPLACEHOLDER0END") &&
+                MarkdownMath.restoreRaw(conflictEx.withPlaceholders, conflictEx.items) == conflictSrc,
+            "prefix avoids source MDMATHX; tokens=$conflictTokens counts=$tokenCounts; inline raw restore exact",
+        )
+
+        val standalone = """Before
+
+\[
+y=\theta_0
+\]
+
+After \(x_i\) and \(a+b\).
+"""
+        val standaloneEx = MarkdownMath.extract(standalone)
+        check.check(
+            "md.math.scan.restore.display",
+            standaloneEx.items.size == 3 &&
+                standaloneEx.items[0].display && standaloneEx.items[0].tex == "y=\\theta_0" &&
+                standaloneEx.items[0].raw == "\\[\ny=\\theta_0\n\\]" &&
+                standaloneEx.items[1].tex == "x_i" && standaloneEx.items[2].tex == "a+b" &&
+                standaloneEx.original == standalone &&
+                MarkdownMath.restoreRaw(standaloneEx.withPlaceholders, standaloneEx.items) == standalone,
+            "display raw/tex/restore exact; items=${standaloneEx.items.map { it.tex }}",
+        )
+
+        val parserSrc = """# Chapter ${'$'}E=mc^2${'$'}
+
+See \(x_i\) and [link](https://example.com/a) and **bold \(y\)**.
+
+\[
+y=\theta_0+\theta_1 x.
+\]
+
+- item \(a\)
+- item **${'$'}b${'$'}**
+
+> quote \(z\)
+"""
+        val parserEx = MarkdownMath.extract(parserSrc)
+        val parserMap = parserEx.formulaMap()
+        val parserBlocks = MdParser.parse(parserEx.withPlaceholders)
+        val headingBlock = parserBlocks.filterIsInstance<MdBlock.Heading>().singleOrNull()
+        val displayBlock = parserBlocks.filterIsInstance<MdBlock.Paragraph>()
+            .firstOrNull { parserMap[it.text.trim()]?.display == true }
+        val displayKey = displayBlock?.text?.trim()
+        val listBlock = parserBlocks.filterIsInstance<MdBlock.ListBlock>().singleOrNull()
+        val quoteBlock = parserBlocks.filterIsInstance<MdBlock.Quote>().singleOrNull()
+        val mdParagraph = parserBlocks.filterIsInstance<MdBlock.Paragraph>()
+            .firstOrNull { it.text.startsWith("See ") }
+        val inlineTag = "androidx.compose.foundation.text.inlineContent"
+        val parsedInline = mdParagraph?.let { p ->
+            MdParser.parseInline(p.text, parserMap) { b, f -> b.appendInlineContent(id = f.token, alternateText = f.raw) }
+        }
+        val headingInline = headingBlock?.let { h ->
+            MdParser.parseInline(h.text, parserMap) { b, f -> b.appendInlineContent(id = f.token, alternateText = f.raw) }
+        }
+        val headingIds = headingInline?.text?.getStringAnnotations(inlineTag, 0, headingInline.text.length)?.map { it.item }?.toSet() ?: emptySet()
+        val parsedIds = parsedInline?.text?.getStringAnnotations(inlineTag, 0, parsedInline.text.length)?.map { it.item }?.toSet() ?: emptySet()
+        val xToken = parserMap.values.firstOrNull { it.tex == "x_i" }?.token
+        val yToken = parserMap.values.firstOrNull { it.tex == "y" }?.token
+        val plainInline = MdParser.parseInline("plain *italic*")
+        check.check(
+            "md.math.parser.blocks.inline",
+            parserEx.items.size == 7 &&
+                headingBlock != null && headingBlock.level == 1 &&
+                headingBlock.text.contains(headingBlock.text.trim().substringAfter("Chapter ").trim()) &&
+                headingInline != null && headingIds.size == 1 &&
+                parserBlocks.count { it is MdBlock.Heading } == 1 &&
+                displayKey != null && parserMap[displayKey]?.display == true &&
+                parserMap[displayKey]?.tex == "y=\\theta_0+\\theta_1 x." &&
+                listBlock != null && listBlock.items.size == 2 &&
+                listBlock.items.all { item -> parserMap.keys.any { item.text.contains(it) } } &&
+                quoteBlock != null && quoteBlock.text.contains("quote") &&
+                mdParagraph != null && parsedInline != null &&
+                xToken != null && yToken != null &&
+                parsedIds == setOf(xToken, yToken) &&
+                !parsedInline.text.text.contains(xToken) && !parsedInline.text.text.contains(yToken) &&
+                parsedInline.text.text.contains("""\(x_i\)""") &&
+                parsedInline.text.text.contains("See ") && parsedInline.text.text.contains("link") &&
+                parsedInline.links.contains("https://example.com/a") &&
+                parsedInline.text.spanStyles.any { it.item.fontWeight == androidx.compose.ui.text.font.FontWeight.Bold } &&
+                plainInline.text.text == "plain italic" && plainInline.text.spanStyles.isNotEmpty(),
+            "blocks=${parserBlocks.map { it::class.simpleName }}; heading ordinals=1; display token unique paragraph; inline placeholder + bold span + link kept; plain parser unchanged",
+        )
+
+        val tableMd = "| A | B | C |\n| :--- | :---: | ---: |\n| 1 | ${'$'}x${'$'} | 3 |\n| 2 | **b** | 4 |\n"
+        val tableEx = MarkdownMath.extract(tableMd)
+        val tableBlocks = MdParser.parse(tableEx.withPlaceholders)
+        val table = tableBlocks.singleOrNull() as? MdBlock.Table
+        val tableMath = tableEx.items.singleOrNull()
+        check.check(
+            "md.table.parse",
+            table != null &&
+                table.header == listOf("A", "B", "C") &&
+                table.alignments == listOf(ui.MdAlign.LEFT, ui.MdAlign.CENTER, ui.MdAlign.RIGHT) &&
+                table.rows.size == 2 && table.rows[0].size == 3 &&
+                tableMath != null && tableMath.tex == "x" &&
+                table.rows[0][1] == tableMath.token &&
+                table.rows[1] == listOf("2", "**b**", "4"),
+            "table parsed with alignments=${table?.alignments} rows=${table?.rows?.size}; inline math token kept in cell",
+        )
+
+        val goodTex = listOf(
+            "y=\\theta_0+\\theta_1 x",
+            "\\sum_{i=1}^n i=\\frac{n(n+1)}2",
+            "\\begin{bmatrix}1&x_1\\\\1&x_2\\end{bmatrix}",
+            "X\\oplus Y",
+        )
+        val goodRendered = goodTex.mapIndexed { idx, tex ->
+            MarkdownMathRenderer.render(tex, 24f, 0xFF0F172A.toInt(), display = idx == 1 || idx == 2)
+        }
+        check.check(
+            "md.math.render.basic",
+            goodRendered.all { r ->
+                !r.error && r.widthPx in 10..4000 && r.heightPx in 10..1000 &&
+                    r.bitmap.width == r.widthPx && r.bitmap.height == r.heightPx
+            },
+            goodRendered.joinToString("; ") { "${it.widthPx}x${it.heightPx}${if (it.error) "(err)" else ""}" },
+        )
+
+        val badTex = listOf(
+            "\\frac{1",
+            "\\unknowncommand",
+            "\\href{https://example.com}{click}",
+            "\\includegraphics{http://example.com/a.png}",
+        )
+        val badRendered = badTex.map { tex ->
+            runCatching { MarkdownMathRenderer.render(tex, 20f, 0xFF0F172A.toInt(), display = false) }
+        }
+        check.check(
+            "md.math.render.bad.fallback",
+            badRendered.all { res ->
+                res.isSuccess && res.getOrNull()?.let { r ->
+                    r.error && r.widthPx in 1..4000 && r.heightPx in 1..2000 &&
+                        r.bitmap.width == r.widthPx && r.bitmap.height == r.heightPx
+                } == true
+            },
+            badRendered.joinToString("; ") { res ->
+                res.fold({ "${it.widthPx}x${it.heightPx} err=${it.error}" }, { "threw ${it.javaClass.simpleName}" })
+            },
+        )
+
+        val cacheA = MarkdownMathRenderer.render("x^2", 20f, 0xFF000000.toInt(), display = false)
+        val cacheB = MarkdownMathRenderer.render("x^2", 20f, 0xFF000000.toInt(), display = false)
+        val cacheSizeChange = MarkdownMathRenderer.render("x^2", 22f, 0xFF000000.toInt(), display = false)
+        val cacheColorChange = MarkdownMathRenderer.render("x^2", 20f, 0xFFDC2626.toInt(), display = false)
+        check.check(
+            "md.math.render.cache",
+            MarkdownMathRenderer.MAX_CACHE_ENTRIES == 256 &&
+                !cacheA.error && cacheA === cacheB &&
+                cacheSizeChange !== cacheA && !cacheSizeChange.error &&
+                cacheColorChange !== cacheA && !cacheColorChange.error &&
+                MarkdownMathRenderer.cacheSize() in 1..MarkdownMathRenderer.MAX_CACHE_ENTRIES,
+            "cache hit identity=${cacheA === cacheB}; size/color variants distinct; entries=${MarkdownMathRenderer.cacheSize()}/256",
+        )
+}
+
+private fun runMarkdownImageSelftests(check: Checker) {
+    val src = """
+        # 第 12 章 最小二乘法
+
+        ![图 12-2 最小二乘的投影图：\(y\) 在列空间上的垂足是 \(A\hat\theta\)，残差与列空间正交](../figures/lesson12/ls_projection.png){width=400pt}
+
+        ![basic](img/a.png)
+
+        ![titled](<../figures/a b.png> "A title"){width=12px height=50% #fig .center}
+
+        ![nested](path/to/a(1).png){width=2.54cm}
+
+        Text before ![inline alt \(x\)](../figures/inline.png){width=20pt} text after.
+    """.trimIndent() + "\n"
+    val ex = MarkdownMath.extract(src)
+    val map = ex.formulaMap()
+    val blocks = MdParser.parse(ex.withPlaceholders, map)
+    val images = blocks.filterIsInstance<MdBlock.Image>()
+    val first = images.getOrNull(0)
+    val second = images.getOrNull(1)
+    val titled = images.getOrNull(2)
+    val nested = images.getOrNull(3)
+    val expectedAlt = "图 12-2 最小二乘的投影图：y 在列空间上的垂足是 A\\hat\\theta，残差与列空间正交"
+    val firstWidthDp = first?.width?.let { mdLengthToDpValue(it) }
+    val inlinePara = blocks.filterIsInstance<MdBlock.Paragraph>().firstOrNull { it.text.startsWith("Text before") }
+    val inlineRendered = inlinePara?.let { p ->
+        MdParser.parseInline(p.text, map) { b, f -> b.appendInlineContent(id = f.token, alternateText = f.raw) }
+    }
+    val inlineText = inlineRendered?.text?.text
+    val imageAltText = images.joinToString("\n") { "${it.alt} ${it.title.orEmpty()}" }
+    check.check(
+        "md.image.parse.basic.attrs",
+        ex.items.size == 3 &&
+            images.size == 4 &&
+            first != null && first.alt == expectedAlt &&
+            !first.alt.contains("MDMATH") && !first.alt.contains("END") &&
+            first.src == "../figures/lesson12/ls_projection.png" && first.title == null &&
+            first.width == MdLength(400.0, MdLengthUnit.PT) && first.height == null &&
+            firstWidthDp != null && kotlin.math.abs(firstWidthDp - 533.3333f) < 0.01f &&
+            second != null && second.alt == "basic" && second.src == "img/a.png" &&
+            second.title == null && second.width == null && second.height == null &&
+            titled != null && titled.alt == "titled" && titled.src == "../figures/a b.png" &&
+            titled.title == "A title" && titled.width == MdLength(12.0, MdLengthUnit.PX) &&
+            titled.height == MdLength(50.0, MdLengthUnit.PERCENT) &&
+            nested != null && nested.alt == "nested" && nested.src == "path/to/a(1).png" &&
+            nested.width == MdLength(2.54, MdLengthUnit.CM) &&
+            inlineText == "Text before inline alt x text after." &&
+            !inlineText.orEmpty().contains("![") && !inlineText.orEmpty().contains("MDMATH") &&
+            !imageAltText.contains("MDMATHXPLACEHOLDER") && !imageAltText.contains("MDMATHXXPLACEHOLDER") &&
+            images.none { it.alt.contains("MDMATH") || it.alt.contains("END") },
+        "images=${images.map { "${it.alt.take(18)}|${it.src}|${it.width}|${it.height}" }}; first alt cleaned; 400pt=${firstWidthDp}dp; inline='$inlineText'",
+    )
+
+    val pt = parseMdLength("400pt")
+    val pxPlain = parseMdLength("12")
+    val px = parseMdLength("12px")
+    val cm = parseMdLength("2.54cm")
+    val mm = parseMdLength("25.4mm")
+    val inch = parseMdLength("1in")
+    val pct = parseMdLength("50%")
+    val invalidUnits = listOf("-5pt", "abc", "10em", "", "1e3pt", "NaNpx").map { parseMdLength(it) }
+    check.check(
+        "md.image.units.convert",
+        pt == MdLength(400.0, MdLengthUnit.PT) && pxPlain == MdLength(12.0, MdLengthUnit.PX) &&
+            px == MdLength(12.0, MdLengthUnit.PX) && cm == MdLength(2.54, MdLengthUnit.CM) &&
+            mm == MdLength(25.4, MdLengthUnit.MM) && inch == MdLength(1.0, MdLengthUnit.IN) &&
+            pct == MdLength(50.0, MdLengthUnit.PERCENT) &&
+            mdLengthToDpValue(pt!!)?.let { kotlin.math.abs(it - 533.3333f) < 0.01f } == true &&
+            mdLengthToDpValue(pxPlain!!) == 12f &&
+            mdLengthToDpValue(cm!!)?.let { kotlin.math.abs(it - 96f) < 0.01f } == true &&
+            mdLengthToDpValue(mm!!)?.let { kotlin.math.abs(it - 96f) < 0.01f } == true &&
+            mdLengthToDpValue(inch!!)?.let { kotlin.math.abs(it - 96f) < 0.01f } == true &&
+            mdLengthToDpValue(pct!!) == null &&
+            invalidUnits.all { it == null },
+        "400pt=${pt?.let { mdLengthToDpValue(it) }}dp; 12=${pxPlain?.let { mdLengthToDpValue(it) }}dp; " +
+            "2.54cm=${cm?.let { mdLengthToDpValue(it) }}dp; 25.4mm=${mm?.let { mdLengthToDpValue(it) }}dp; 1in=${inch?.let { mdLengthToDpValue(it) }}dp; 50%=container",
+    )
+
+    val altToken = map.values.firstOrNull { it.tex == "y" }
+    val cleaned = cleanImageAlt(
+        "图 \\(y\\) 与 ${altToken?.token ?: "MISSING"}，残留 MDMATHXPLACEHOLDER67END 与 MDMATHXXPLACEHOLDER68END，\$a\$，\\[b\\]，\\*c\\*",
+        map,
+    )
+    check.check(
+        "md.image.alt.clean",
+        altToken != null &&
+            !cleaned.contains("MDMATH") && !cleaned.contains("END") &&
+            !cleaned.contains("\\(") && !cleaned.contains("\\)") && !cleaned.contains("\\[") && !cleaned.contains("\\]") &&
+            !cleaned.contains("$") && cleaned.contains("y") && cleaned.contains("*c*") &&
+            cleaned == cleanImageAlt(cleaned, map),
+        "cleaned='$cleaned'",
+    )
+
+    val unsafeTargets = listOf(
+        "javascript:alert(1)",
+        "JavaScript:alert(1)",
+        "vbscript:msgbox(1)",
+        "file:///C:/Windows/win.ini",
+        "data:text/html;base64,PHNjcmlwdD4=",
+        "data:image/png;base64,",
+        "data:image/png,abc",
+        "data:image/svg+xml;base64,PHN2Zz4=",
+        "//evil.example/a.png",
+        "\\\\server\\share\\a.png",
+        "C:\\Users\\a.png",
+        "",
+        "https://",
+        "http://example.com/a b.png",
+    ).map { it to isSafeImageTarget(it) }
+    val safeTargets = listOf(
+        "../figures/lesson12/ls_projection.png",
+        "/111/figures/a.png",
+        "figures/a.png",
+        "./a.png",
+        "https://example.com/a.png",
+        "http://example.com/a.png",
+        "data:image/png;base64,iVBORw0KGgo=",
+        "data:image/jpeg;charset=utf-8;base64,/9j/4AAQ",
+    ).map { it to isSafeImageTarget(it) }
+    val rejectedBlocks = listOf(
+        "![evil](javascript:alert(1))",
+        "![secret](file:///etc/passwd)",
+        "![alt](data:text/html;base64,PHNjcmlwdD4=)",
+    ).map { MdParser.parse(it) }
+    check.check(
+        "md.image.safety.reject",
+        unsafeTargets.none { it.second } && safeTargets.all { it.second } &&
+            rejectedBlocks.all { blocks ->
+                blocks.size == 1 && blocks[0] is MdBlock.Paragraph &&
+                    (blocks[0] as MdBlock.Paragraph).text.isNotBlank() &&
+                    !(blocks[0] as MdBlock.Paragraph).text.contains("javascript:") &&
+                    !(blocks[0] as MdBlock.Paragraph).text.contains("file:") &&
+                    !(blocks[0] as MdBlock.Paragraph).text.contains("data:")
+            },
+        "unsafe rejected=${unsafeTargets.count { !it.second }}/${unsafeTargets.size}; safe accepted=${safeTargets.count { it.second }}/${safeTargets.size}; " +
+            "rejected degrade to alt=${rejectedBlocks.map { (it[0] as MdBlock.Paragraph).text }}",
+    )
+
+    val unclosed = MdParser.parse("![not an image")
+    val unclosedDest = MdParser.parse("![alt](unclosed.png")
+    val spaced = MdParser.parse("![alt] (x.png)")
+    val inlineOnly = MdParser.parse("before ![alt](x.png) after")
+    val trailing = MdParser.parse("![a](x.png) trailing")
+    val inlineOnlyPara = inlineOnly.firstOrNull() as? MdBlock.Paragraph
+    val inlineOnlyRendered = inlineOnlyPara?.let { MdParser.parseInline(it.text).text.text }
+    val trailingRendered = MdParser.parseInline("![a](x.png) trailing").text.text
+    val unclosedInline = MdParser.parseInline("![alt](unclosed.png").text.text
+    val directParse = parseMdImageAt("![x](y.png){width=10pt} tail", 0)
+    check.check(
+        "md.image.parse.malformed.inline",
+        unclosed.size == 1 && unclosed[0] is MdBlock.Paragraph && (unclosed[0] as MdBlock.Paragraph).text == "![not an image" &&
+            unclosedDest.size == 1 && unclosedDest[0] is MdBlock.Paragraph && (unclosedDest[0] as MdBlock.Paragraph).text == "![alt](unclosed.png" &&
+            spaced.size == 1 && spaced[0] is MdBlock.Paragraph && (spaced[0] as MdBlock.Paragraph).text == "![alt] (x.png)" &&
+            inlineOnly.none { it is MdBlock.Image } && inlineOnlyPara != null &&
+            inlineOnlyRendered == "before alt after" && !inlineOnlyRendered.orEmpty().contains("![") &&
+            trailing.none { it is MdBlock.Image } && trailingRendered == "a trailing" &&
+            unclosedInline == "![alt](unclosed.png" &&
+            directParse != null && directParse.src == "y.png" && directParse.end < "![x](y.png){width=10pt} tail".length,
+        "malformed text kept; inline degrade='$inlineOnlyRendered'/'$trailingRendered'; unclosed inline='$unclosedInline'; direct end=${directParse?.end}",
+    )
+
+    val png = makeTestPng()
+    val b64 = java.util.Base64.getEncoder().encodeToString(png)
+    val dataUri = "data:image/png;base64,$b64"
+    val decodedBytes = decodeDataImageBytes(dataUri)
+    val decodedBitmap = decodeMarkdownImageBytes(png)
+    val badDataUris = listOf(
+        "data:text/plain;base64,$b64",
+        "data:image/png,$b64",
+        "data:image/png;base64,@@@notbase64@@@",
+        "data:image/png;base64,",
+        "data:image/svg+xml;base64,PHN2Zz4=",
+        "http://example.com/a.png",
+    ).map { decodeDataImageBytes(it) }
+    check.check(
+        "md.image.data.decode",
+        MARKDOWN_IMAGE_MAX_BYTES == 20L * 1024 * 1024 &&
+            decodedBytes != null && decodedBytes.contentEquals(png) &&
+            decodeDataImageBytes(dataUri, maxBytes = 8) == null &&
+            decodedBitmap != null && decodedBitmap.width > 0 && decodedBitmap.height > 0 &&
+            decodeMarkdownImageBytes(ByteArray(0)) == null &&
+            decodeMarkdownImageBytes("not an image".toByteArray()) == null &&
+            badDataUris.all { it == null } &&
+            isSafeImageTarget(dataUri),
+        "png=${png.size}B -> base64=${b64.length} chars -> decoded=${decodedBytes?.size}B; bitmap=${decodedBitmap?.width}x${decodedBitmap?.height}; invalid rejected",
+    )
+
+    val pathCases = listOf(
+        Triple("/111/新优化课本", "../figures/lesson12/ls_projection.png", "/111/figures/lesson12/ls_projection.png"),
+        Triple(null, "/111/figures/a.png", "/111/figures/a.png"),
+        Triple("/111/新优化课本", "./fig/../fig/a.png", "/111/新优化课本/fig/a.png"),
+        Triple("/a/b", "../../../x.png", "/x.png"),
+        Triple("/a", "\\sub\\a.png", "/a/sub/a.png"),
+        Triple("/a/b/", "c//d.png", "/a/b/c/d.png"),
+        Triple("/a", "../..", null),
+        Triple("/a", "   ", null),
+        Triple("/a", "a\u0000b.png", null),
+    )
+    val pathResults = pathCases.map { (base, s, expected) -> normalizeLibraryImagePath(base, s) to expected }
+    check.check(
+        "md.image.path.normalize",
+        pathResults.all { it.first == it.second },
+        pathResults.joinToString("; ") { "${it.first}${if (it.first == it.second) " ok" else " != ${it.second}"}" },
+    )
+
+    val w400pt = MdLength(400.0, MdLengthUnit.PT)
+    val h400pt = MdLength(400.0, MdLengthUnit.PT)
+    val sizeFit = computeMarkdownImageSize(986, 971, w400pt, null, 600f, 1f)
+    val sizeClamped = computeMarkdownImageSize(986, 971, w400pt, null, 300f, 1f)
+    val sizeBoth = computeMarkdownImageSize(986, 971, w400pt, h400pt, 300f, 1f)
+    val sizeNatural = computeMarkdownImageSize(986, 971, null, null, 600f, 1f)
+    val sizePct = computeMarkdownImageSize(986, 971, MdLength(50.0, MdLengthUnit.PERCENT), null, 600f, 1f)
+    val sizeHeightOnly = computeMarkdownImageSize(986, 971, null, MdLength(200.0, MdLengthUnit.PX), 600f, 1f)
+    val expectedAspect = 986f / 971f
+    check.check(
+        "md.image.size.layout",
+        kotlin.math.abs(sizeFit.widthDp - 533.3333f) < 0.01f &&
+            kotlin.math.abs(sizeFit.heightDp - sizeFit.widthDp / expectedAspect) < 0.05f &&
+            kotlin.math.abs(sizeClamped.widthDp - 300f) < 0.001f &&
+            sizeClamped.heightDp <= 300f / expectedAspect + 0.05f &&
+            kotlin.math.abs(sizeBoth.widthDp - 300f) < 0.001f &&
+            kotlin.math.abs(sizeBoth.heightDp - 533.3333f) < 0.01f &&
+            kotlin.math.abs(sizeNatural.widthDp - 600f) < 0.001f &&
+            kotlin.math.abs(sizeNatural.heightDp - 600f / expectedAspect) < 0.05f &&
+            kotlin.math.abs(sizePct.widthDp - 300f) < 0.001f &&
+            kotlin.math.abs(sizeHeightOnly.heightDp - 200f) < 0.001f &&
+            kotlin.math.abs(sizeHeightOnly.widthDp - 200f * expectedAspect) < 0.05f,
+        "400pt fit=${"%.1f".format(sizeFit.widthDp)}x${"%.1f".format(sizeFit.heightDp)}; clamped=${"%.1f".format(sizeClamped.widthDp)}x${"%.1f".format(sizeClamped.heightDp)}; " +
+            "both=${"%.1f".format(sizeBoth.widthDp)}x${"%.1f".format(sizeBoth.heightDp)}; natural=${"%.1f".format(sizeNatural.widthDp)}x${"%.1f".format(sizeNatural.heightDp)}; 50%=${"%.1f".format(sizePct.widthDp)}",
+    )
+
+    val cache = MarkdownImageCache(limit = 2)
+    val bmp = decodedBitmap!!
+    val miss = cache.lookup("missing")
+    cache.put("a", bmp)
+    cache.put("b", bmp)
+    val hitA = cache.lookup("a")
+    cache.put("c", bmp)
+    val evictedB = cache.lookup("b")
+    val keptA = cache.lookup("a")
+    val keptC = cache.lookup("c")
+    val nullCache = MarkdownImageCache(limit = 1)
+    nullCache.put("n", null)
+    val hitNull = nullCache.lookup("n")
+    check.check(
+        "md.image.cache.lru",
+        MARKDOWN_IMAGE_CACHE_LIMIT == 256 &&
+            miss == (false to null) && hitA == (true to bmp) &&
+            hitNull == (true to null) &&
+            evictedB == (false to null) && keptA == (true to bmp) && keptC == (true to bmp) && cache.size() == 2,
+        "miss=$miss; hitA=${hitA.first}; nullCached=${hitNull.first}/${hitNull.second == null}; LRU evicted b, kept a/c; size=${cache.size()}",
+    )
+}
+
+private fun runMarkdownSplitScrollSelftests(check: Checker) {
+    val targets = listOf(
+        splitScrollTarget(50, 100, 200) to 100,
+        splitScrollTarget(0, 100, 200) to 0,
+        splitScrollTarget(100, 100, 200) to 200,
+        splitScrollTarget(-25, 100, 200) to 0,
+        splitScrollTarget(999, 100, 200) to 200,
+        splitScrollTarget(33, 100, 100) to 33,
+        splitScrollTarget(1, 3, 100) to 33,
+        splitScrollTarget(2, 3, 100) to 67,
+        splitScrollTarget(50, 0, 200) to null,
+        splitScrollTarget(50, 100, 0) to null,
+        splitScrollTarget(50, -10, 200) to null,
+        splitScrollTarget(50, 100, -5) to null,
+    )
+    check.check(
+        "md.split.scroll.mapping",
+        targets.all { it.first == it.second },
+        targets.joinToString("; ") { "${it.first}${if (it.first == it.second) "" else " != ${it.second}"}" },
+    )
+
+    val sync = SplitScrollSync()
+    val initial = sync.onSnapshot(SplitScrollSnapshot(0, 0, 0, 0))
+    val editorScroll = sync.onSnapshot(SplitScrollSnapshot(100, 400, 0, 800))
+    if (editorScroll != null) sync.onApplied(editorScroll, editorScroll.value)
+    val editorEcho = sync.onSnapshot(SplitScrollSnapshot(100, 400, 200, 800))
+    val previewScroll = sync.onSnapshot(SplitScrollSnapshot(100, 400, 400, 800))
+    if (previewScroll != null) sync.onApplied(previewScroll, previewScroll.value)
+    val previewEcho = sync.onSnapshot(SplitScrollSnapshot(200, 400, 400, 800))
+    val stable = sync.onSnapshot(SplitScrollSnapshot(200, 400, 400, 800))
+
+    val catchUp = SplitScrollSync()
+    val c0 = catchUp.onSnapshot(SplitScrollSnapshot(0, 0, 0, 0))
+    val c1 = catchUp.onSnapshot(SplitScrollSnapshot(0, 400, 0, 0))
+    val c2 = catchUp.onSnapshot(SplitScrollSnapshot(100, 400, 0, 0))
+    val c3 = catchUp.onSnapshot(SplitScrollSnapshot(100, 400, 0, 800))
+    if (c3 != null) catchUp.onApplied(c3, c3.value)
+    val c4 = catchUp.onSnapshot(SplitScrollSnapshot(100, 400, 200, 800))
+
+    val growth = SplitScrollSync()
+    growth.onSnapshot(SplitScrollSnapshot(0, 100, 0, 200))
+    val g1 = growth.onSnapshot(SplitScrollSnapshot(0, 100, 100, 200))
+    if (g1 != null) growth.onApplied(g1, g1.value)
+    val g2 = growth.onSnapshot(SplitScrollSnapshot(50, 100, 100, 200))
+    val g3 = growth.onSnapshot(SplitScrollSnapshot(50, 200, 100, 200))
+    if (g3 != null) growth.onApplied(g3, g3.value)
+    val g4 = growth.onSnapshot(SplitScrollSnapshot(100, 200, 100, 200))
+
+    val initialOneSide = SplitScrollSync().onSnapshot(SplitScrollSnapshot(100, 400, 0, 800))
+    check.check(
+        "md.split.scroll.sync",
+        initial == null &&
+            editorScroll?.side == SplitScrollSide.PREVIEW && editorScroll.value == 200 && editorScroll.fromValue == 0 &&
+            editorEcho == null &&
+            previewScroll?.side == SplitScrollSide.EDITOR && previewScroll.value == 200 && previewScroll.fromValue == 100 &&
+            previewEcho == null && stable == null &&
+            c0 == null && c1 == null && c2 == null &&
+            c3?.side == SplitScrollSide.PREVIEW && c3.value == 200 &&
+            c4 == null &&
+            g1?.side == SplitScrollSide.EDITOR && g1.value == 50 &&
+            g2 == null && g3?.side == SplitScrollSide.EDITOR && g3.value == 100 && g4 == null &&
+            initialOneSide?.side == SplitScrollSide.PREVIEW && initialOneSide.value == 200,
+        "editor->preview=${editorScroll?.value} echo=${editorEcho == null}; preview->editor=${previewScroll?.value} echo=${previewEcho == null}; " +
+            "max catch-up c3=${c3?.side}/${c3?.value} echo=${c4 == null}; driver growth g1=${g1?.value} g3=${g3?.value}; initial one-side=${initialOneSide?.value}",
+    )
+}
+
+private fun runMarkdownImageResolverChecks(check: Checker, ctl: AppController, base: String) {
+    val file = LibraryFile(
+        id = "img-md-test",
+        name = "12-最小二乘法.md",
+        ext = "md",
+        previewKind = "markdown",
+        mime = "text/markdown",
+        size = 1024L,
+        sha256 = "f".repeat(64),
+        rev = 1,
+        folderPath = "/111/新优化课本",
+    )
+    val png = makeTestPng()
+    val uri = "data:image/png;base64," + java.util.Base64.getEncoder().encodeToString(png)
+    val badUri = "data:text/plain;base64," + java.util.Base64.getEncoder().encodeToString(png)
+    val state = MarkdownEditorState(ctl.cloudLibrary, file)
+    state.loadForPreview("")
+    try {
+        val dataBitmap = runBlocking { state.resolveMarkdownImage(uri) }
+        val dataBitmapAgain = runBlocking { state.resolveMarkdownImage(uri) }
+        val badData = runBlocking { state.resolveMarkdownImage(badUri) }
+        val dangerous = runBlocking { state.resolveMarkdownImage("javascript:alert(1)") }
+        val missing1 = runBlocking { state.resolveMarkdownImage("../figures/lesson12/ls_projection.png") }
+        val missing2 = runBlocking { state.resolveMarkdownImage("../figures/lesson12/ls_projection.png") }
+        val cachedSize = state.markdownImageCacheSize()
+        check.check(
+            "md.image.resolver.data.cache",
+            dataBitmap != null && dataBitmap.width > 0 && dataBitmap === dataBitmapAgain &&
+                badData == null && dangerous == null && missing1 == null && missing2 == null &&
+                cachedSize == 4,
+            "data URI decoded ${dataBitmap?.width}x${dataBitmap?.height}, repeat cached=${dataBitmap === dataBitmapAgain}; " +
+                "bad/dangerous/missing null (missing Cloud image cached once); cache entries=$cachedSize",
+        )
+    } finally {
+        state.close()
+    }
+}
+
+private fun runMarkdownImageUploadSelftests(check: Checker, ctl: AppController, base: String) {
+    val png = makeTestPng()
+    val pngHead = png.copyOf(minOf(png.size, 12))
+    val jpegHead = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0, 0x10, 0x4A, 0x46, 0x49, 0x46, 0, 1)
+    val gif87Head = "GIF87a".toByteArray(Charsets.US_ASCII) + byteArrayOf(1, 0, 1, 0, 0, 0)
+    val gif89Head = "GIF89a".toByteArray(Charsets.US_ASCII) + byteArrayOf(1, 0, 1, 0, 0, 0)
+    val webpHead = "RIFF".toByteArray(Charsets.US_ASCII) + byteArrayOf(0x24, 0, 0, 0) + "WEBPVP8 ".toByteArray(Charsets.US_ASCII)
+    val svgBytes = """<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>""".toByteArray()
+    val maxBytes = IMAGE_UPLOAD_MAX_BYTES
+
+    // 1) pure client-side pre-validation (extension / size / magic bytes / mismatch / SVG)
+    val okPng = validateImageUploadSpec("a.png", png.size.toLong(), pngHead)
+    val okJpg = validateImageUploadSpec("a.JPG", 100, jpegHead)
+    val okGif = validateImageUploadSpec("a.gif", 100, gif89Head)
+    val okGif87 = validateImageUploadSpec("a.gif", 100, gif87Head)
+    val okWebp = validateImageUploadSpec("a.webp", 100, webpHead)
+    val atLimit = validateImageUploadSpec("a.png", maxBytes, pngHead)
+    val overLimit = validateImageUploadSpec("a.png", maxBytes + 1, pngHead)
+    val empty = validateImageUploadSpec("a.png", 0, pngHead)
+    val svgSpec = validateImageUploadSpec("a.svg", svgBytes.size.toLong(), svgBytes)
+    val svgAsPng = validateImageUploadSpec("a.png", svgBytes.size.toLong(), svgBytes)
+    val mismatch = validateImageUploadSpec("a.png", 100, jpegHead)
+    val textAsJpg = validateImageUploadSpec("a.jpg", 16, "hello world 1234".toByteArray())
+    val noExt = validateImageUploadSpec("png", png.size.toLong(), pngHead)
+    val shortHead = validateImageUploadSpec("a.png", 2, pngHead.copyOf(2))
+    val bmpSpec = validateImageUploadSpec("a.bmp", 14, byteArrayOf(0x42, 0x4D) + ByteArray(12))
+    check.check(
+        "md.image.upload.validate.pure",
+        okPng.mime == "image/png" && okPng.error == null &&
+            okJpg.mime == "image/jpeg" && okJpg.error == null &&
+            okGif.mime == "image/gif" && okGif.error == null &&
+            okGif87.mime == "image/gif" && okGif87.error == null &&
+            okWebp.mime == "image/webp" && okWebp.error == null &&
+            maxBytes == 10L * 1024L * 1024L &&
+            atLimit.mime == "image/png" && atLimit.error == null &&
+            overLimit.mime == null && overLimit.error == "Image exceeds the 10 MB upload limit" &&
+            empty.mime == null && empty.error == "Image file is empty" &&
+            svgSpec.mime == null && svgSpec.error?.contains("SVG") == true &&
+            svgAsPng.mime == null && svgAsPng.error?.contains("not a valid") == true &&
+            mismatch.mime == null && mismatch.error?.contains("does not match") == true &&
+            textAsJpg.mime == null && textAsJpg.error?.contains("not a valid") == true &&
+            noExt.mime == null && noExt.error?.contains("Unsupported image type") == true &&
+            shortHead.mime == null && shortHead.error?.contains("not a valid") == true &&
+            bmpSpec.mime == null && bmpSpec.error?.contains("Unsupported image type") == true,
+        "png/jpg/gif(87a+89a)/webp ok; 10MB boundary ok; >10MB='${overLimit.error}'; svg='${svgSpec.error}'; " +
+            "svgAsPng='${svgAsPng.error}'; mismatch='${mismatch.error}'; empty='${empty.error}'",
+    )
+
+    // 2) Markdown insertion helper: layout, newline handling, selection/alt mapping
+    val url = "http://192.168.0.6:5000/api/attachments/a1/download"
+    val snip = "![a]($url)"
+    val emptyIns = insertMarkdownImage("", 0, 0, "a", url)
+    val startIns = insertMarkdownImage("hello", 0, 0, "a", url)
+    val endIns = insertMarkdownImage("hello", 5, 5, "a", url)
+    val midIns = insertMarkdownImage("helloworld", 5, 5, "a", url)
+    val blankIns = insertMarkdownImage("hello\n\nworld", 7, 7, "a", url)
+    val singleNlIns = insertMarkdownImage("hello\nworld", 6, 6, "a", url)
+    val trailNlIns = insertMarkdownImage("hello\n", 6, 6, "a", url)
+    val blankTailIns = insertMarkdownImage("hello\n\n", 7, 7, "a", url)
+    val crlfIns = insertMarkdownImage("line1\r\nline2", 5, 5, "a", url)
+    val parsedImage = MdParser.parse(emptyIns.text).filterIsInstance<MdBlock.Image>().singleOrNull()
+    check.check(
+        "md.image.insert.layout",
+        emptyIns.text == snip &&
+            emptyIns.selectionStart == snip.length && emptyIns.selectionEnd == snip.length &&
+            startIns.text == "$snip\n\nhello" && startIns.selectionStart == snip.length &&
+            endIns.text == "hello\n\n$snip" && endIns.selectionStart == "hello\n\n".length + snip.length &&
+            endIns.selectionEnd == endIns.selectionStart &&
+            midIns.text == "hello\n\n$snip\n\nworld" &&
+            blankIns.text == "hello\n\n$snip\n\nworld" && !blankIns.text.contains("\n\n\n") &&
+            singleNlIns.text == "hello\n\n$snip\n\nworld" &&
+            trailNlIns.text == "hello\n\n$snip" &&
+            blankTailIns.text == "hello\n\n$snip" &&
+            crlfIns.text == "line1\r\n\r\n$snip\r\n\r\nline2" &&
+            crlfIns.selectionStart == 5 + 4 + snip.length &&
+            parsedImage != null && parsedImage.src == url && parsedImage.alt == "a",
+        "empty='${emptyIns.text}'; start='${startIns.text.replace("\n", "\\n")}'; mid='${midIns.text.replace("\n", "\\n")}'; " +
+            "trailNl='${trailNlIns.text.replace("\n", "\\n")}'; crlf='${crlfIns.text.replace("\r", "\\r").replace("\n", "\\n")}'; " +
+            "cursor=${endIns.selectionStart} expected=${"hello\n\n".length + snip.length}",
+    )
+
+    val relIns = insertMarkdownImage("a\nSELECT\nb", 2, 8, "ignored", url)
+    val relSnip = "![SELECT]($url)"
+    val revIns = insertMarkdownImage("x hi y", 4, 2, "ignored", url)
+    val wsIns = insertMarkdownImage("a   b", 1, 4, "fallback", url)
+    val altRaw = "x[y]\\z\n w"
+    val escapedAlt = escapeMarkdownImageAlt(altRaw)
+    val altIns = insertMarkdownImage("", 0, 0, altRaw, url)
+    val altSnip = buildMarkdownImageSnippet(altRaw, url)
+    val altParsed = MdParser.parse(altIns.text).filterIsInstance<MdBlock.Image>().singleOrNull()
+    val blankAltIns = insertMarkdownImage("", 0, 0, "   \n\t ", url)
+    val wrapSnippet = buildMarkdownImageSnippet("a", "http://h/a b(c)")
+    val outOfRangeIns = insertMarkdownImage("ab", 99, 99, "a", url)
+    check.check(
+        "md.image.insert.selection.alt",
+        relIns.text == "a\n\n$relSnip\n\nb" &&
+            relIns.selectionStart == "a\n\n".length + relSnip.length &&
+            revIns.text == "x \n\n![hi]($url)\n\n y" &&
+            wsIns.text == "a\n\n![fallback]($url)\n\nb" &&
+            escapedAlt == "x\\[y\\]\\\\z w" &&
+            altIns.text == altSnip &&
+            altParsed != null && altParsed.alt == "x[y]\\z w" && altParsed.src == url &&
+            blankAltIns.text == "![image]($url)" &&
+            wrapSnippet == "![a](<http://h/a b(c)>)" &&
+            outOfRangeIns.text == "ab\n\n$snip",
+        "selected='${relIns.text.replace("\n", "\\n")}'; reversed='${revIns.text.replace("\n", "\\n")}'; " +
+            "whitespaceSel='${wsIns.text.replace("\n", "\\n")}'; escapedAlt='$escapedAlt'; wrapped='$wrapSnippet'",
+    )
+
+    // 3) attachment URL allow-list (same origin + /api/attachments/<id>/download, query allowed)
+    val ub = "http://192.168.0.6:5000"
+    val absUrl = "$ub/api/attachments/abc-123/download"
+    val allowedOk = listOf(
+        resolveAllowedAttachmentUrl(ub, absUrl) == absUrl,
+        resolveAllowedAttachmentUrl(ub, "$absUrl?size=thumb") == "$absUrl?size=thumb",
+        resolveAllowedAttachmentUrl(ub, "$ub/api/attachments/abc/download?size=thumb&x=1") == "$ub/api/attachments/abc/download?size=thumb&x=1",
+        resolveAllowedAttachmentUrl(ub, "/api/attachments/abc/download") == "$ub/api/attachments/abc/download",
+        resolveAllowedAttachmentUrl(ub, "/api/attachments/abc/download?size=thumb") == "$ub/api/attachments/abc/download?size=thumb",
+        resolveAllowedAttachmentUrl(ub, "$ub/api//attachments/./abc/download") == "$ub/api/attachments/abc/download",
+        resolveAllowedAttachmentUrl(ub, "HTTP://192.168.0.6:5000/api/attachments/abc/download") == "$ub/api/attachments/abc/download",
+        resolveAllowedAttachmentUrl("http://example.com", "http://example.com:80/api/attachments/x/download") == "http://example.com/api/attachments/x/download",
+        resolveAllowedAttachmentUrl("https://example.com", "https://example.com:443/api/attachments/x/download?size=thumb") == "https://example.com/api/attachments/x/download?size=thumb",
+        resolveAllowedAttachmentUrl("$ub/", "/api/attachments/x/download") == "$ub/api/attachments/x/download",
+    )
+    val rejectedInputs = listOf(
+        "http://evil.example:5000/api/attachments/abc/download",
+        "http://192.168.0.6:5001/api/attachments/abc/download",
+        "https://192.168.0.6:5000/api/attachments/abc/download",
+        "http://192.168.0.6/api/attachments/abc/download",
+        "$ub/api/library/files/abc",
+        "$ub/api/attachments/abc/download/extra",
+        "$ub/api/attachments/abc/file",
+        "$ub/api/attachments//download",
+        "$ub/api/attachments/../download",
+        "$ub/api/attachments/abc/../def/download",
+        "$ub/api/attachments/a%2Fb/download",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "data:image/png;base64,iVBORw0KGgo=",
+        "//192.168.0.6:5000/api/attachments/abc/download",
+        "api/attachments/abc/download",
+        "$ub/api/attachments/abc/download#frag",
+        "http://user@192.168.0.6:5000/api/attachments/abc/download",
+        "/api/attachments/abc/download extra",
+        "",
+    )
+    val rejectedResults = rejectedInputs.map { resolveAllowedAttachmentUrl(ub, it) }
+    val normOk = normalizeAttachmentDownloadPath("/api/attachments/abc/download") == "/api/attachments/abc/download" &&
+        normalizeAttachmentDownloadPath("/api/attachments/abc/./download") == "/api/attachments/abc/download" &&
+        normalizeAttachmentDownloadPath("/api//attachments/abc/download") == "/api/attachments/abc/download" &&
+        normalizeAttachmentDownloadPath("/api/attachments/abc/download/") == "/api/attachments/abc/download" &&
+        listOf(
+            "/api/attachments/abc",
+            "/api/attachments/abc/file",
+            "/api/attachments/../download",
+            "/api/attachments/abc%2F/download",
+            "//api/attachments/abc/download",
+            "api/attachments/abc/download",
+            "/api/attachments/abc/download\\x",
+            "/api/attachments/abc/download\u0000",
+        ).all { normalizeAttachmentDownloadPath(it) == null }
+    check.check(
+        "md.image.attachment.url",
+        allowedOk.all { it } && rejectedResults.all { it == null } && normOk &&
+            resolveAllowedAttachmentUrl("", absUrl) == null,
+        "allowed=${allowedOk.count { it }}/${allowedOk.size}; rejected=${rejectedResults.count { it == null }}/${rejectedResults.size}; " +
+            "unexpected=${rejectedInputs.filterIndexed { i, _ -> rejectedResults[i] != null }}; normalize=$normOk",
+    )
+
+    // 4) filesystem validation + real two-phase upload / resolver / cleanup against the private server
+    val tmp = Files.createTempDirectory("onc-md-image-upload").toFile()
+    val mdFile = LibraryFile(
+        id = "selftest-image-note",
+        name = "image-note.md",
+        ext = "md",
+        previewKind = "markdown",
+        mime = "text/markdown",
+        size = 128L,
+        sha256 = "1".repeat(64),
+        rev = 1,
+        folderPath = "/Selftest",
+    )
+    val stateA = MarkdownEditorState(ctl.cloudLibrary, mdFile)
+    val stateB = MarkdownEditorState(ctl.cloudLibrary, mdFile)
+    stateA.loadForPreview("")
+    stateB.loadForPreview("# T\n\n")
+    var upA: data.UploadedMarkdownImage? = null
+    var upB: data.UploadedMarkdownImage? = null
+    try {
+        val fPng = File(tmp, "ok.png").apply { writeBytes(png) }
+        val fJpegOk = File(tmp, "photo.jpeg").apply { writeBytes(jpegHead) }
+        val fJpgFake = File(tmp, "fake.jpg").apply { writeBytes("not really jpeg".toByteArray()) }
+        val fPngJpeg = File(tmp, "mismatch.png").apply { writeBytes(jpegHead) }
+        val fSvg = File(tmp, "vector.svg").apply { writeBytes(svgBytes) }
+        val fEmpty = File(tmp, "empty.png").apply { writeBytes(ByteArray(0)) }
+        val fHuge = File(tmp, "huge.png").apply {
+            java.io.RandomAccessFile(this, "rw").use { raf ->
+                raf.write(pngHead)
+                raf.setLength(IMAGE_UPLOAD_MAX_BYTES + 1)
+            }
+        }
+        val fMissing = File(tmp, "missing.png")
+        val okFile = validateImageUploadFile(fPng)
+        val jpegOk = validateImageUploadFile(fJpegOk)
+        val fake = validateImageUploadFile(fJpgFake)
+        val mismatchFile = validateImageUploadFile(fPngJpeg)
+        val svgFile = validateImageUploadFile(fSvg)
+        val emptyFile = validateImageUploadFile(fEmpty)
+        val hugeFile = validateImageUploadFile(fHuge)
+        val missingFile = validateImageUploadFile(fMissing)
+        check.check(
+            "md.image.upload.validate.file",
+            okFile.mime == "image/png" && okFile.error == null &&
+                jpegOk.mime == "image/jpeg" && jpegOk.error == null &&
+                fake.mime == null && fake.error?.contains("not a valid") == true &&
+                mismatchFile.error?.contains("does not match") == true &&
+                svgFile.error?.contains("SVG") == true &&
+                emptyFile.error == "Image file is empty" &&
+                hugeFile.error == "Image exceeds the 10 MB upload limit" &&
+                missingFile.error == "Image file not found",
+            "ok=${okFile.mime}; fake.jpg='${fake.error}'; mismatch.png='${mismatchFile.error}'; svg='${svgFile.error}'; " +
+                "empty='${emptyFile.error}'; >10MB='${hugeFile.error}'; missing='${missingFile.error}'",
+        )
+
+        fun rawAttachment(url: String): Triple<Int, String?, ByteArray> {
+            val conn = URL(url).openConnection() as HttpURLConnection
+            conn.requestMethod = "GET"
+            conn.connectTimeout = 5000
+            conn.readTimeout = 10000
+            val tok = ctl.config.token
+            if (tok.isNotBlank()) conn.setRequestProperty("Authorization", "Bearer $tok")
+            val code = conn.responseCode
+            val st = conn.getHeaderField("X-Attachment-State")
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val payload = stream?.use { it.readBytes() } ?: ByteArray(0)
+            conn.disconnect()
+            return Triple(code, st, payload)
+        }
+
+        upA = runBlocking { ctl.cloudLibrary.uploadAttachmentImage(mdFile.id, fPng) }
+        val a = upA ?: error("uploadAttachmentImage returned null")
+        val expectedMd5 = java.security.MessageDigest.getInstance("MD5").digest(png)
+            .joinToString("") { (it.toInt() and 0xff).toString(16).padStart(2, '0') }
+        val rawBefore = rawAttachment(a.url)
+        val bmpAbs = runBlocking { ctl.cloudLibrary.resolveMarkdownImage(mdFile, a.url) }
+        val bmpThumb = runBlocking { ctl.cloudLibrary.resolveMarkdownImage(mdFile, "/api/attachments/${a.attachId}/download?size=thumb") }
+        val stateBmp1 = runBlocking { stateA.resolveMarkdownImage(a.url) }
+        val stateBmp2 = runBlocking { stateA.resolveMarkdownImage(a.url) }
+        val cacheSize = stateA.markdownImageCacheSize()
+
+        stateB.updateText(TextFieldValue("# T\n\n", TextRange(5)))
+        upB = runBlocking { stateB.uploadAndInsertImage(fPng) }
+        val b = upB
+        val uploadMessage = stateB.message
+        val uploadedText = stateB.text
+        val imageBlocks = MdParser.parse(uploadedText).filterIsInstance<MdBlock.Image>()
+        val uploadOk = b != null && b.attachId.isNotBlank() &&
+            b.url == "$base/api/attachments/${b.attachId}/download" &&
+            uploadedText == "# T\n\n![ok](${b.url})" &&
+            uploadMessage == "Uploaded image: ok.png" &&
+            stateB.error == null && !stateB.uploadingImage && stateB.imageUploadStatus == null &&
+            stateB.editorFocusSerial == 1 && stateB.dirty &&
+            stateB.textFieldValue.selection.start == uploadedText.length &&
+            stateB.textFieldValue.selection.end == uploadedText.length &&
+            imageBlocks.size == 1 && imageBlocks[0].src == b.url && imageBlocks[0].alt == "ok"
+        check.check(
+            "md.image.upload.two_phase",
+            a.url == "$base/api/attachments/${a.attachId}/download" &&
+                a.width == 320 && a.height == 200 && a.md5 == expectedMd5 &&
+                rawBefore.first == 200 && rawBefore.second == "ready" && rawBefore.third.contentEquals(png) &&
+                bmpAbs != null && bmpAbs.width == 320 && bmpAbs.height == 200 &&
+                bmpThumb != null && bmpThumb.width > 0 && bmpThumb.height > 0 &&
+                stateBmp1 != null && stateBmp1 === stateBmp2 && cacheSize == 1 &&
+                uploadOk,
+            "attachId=${a.attachId.take(8)}…; url='$ub…/api/attachments/<id>/download'; md5=$expectedMd5; " +
+                "GET state=ready bytes=${rawBefore.third.size}; bitmap=${bmpAbs?.width}x${bmpAbs?.height}; " +
+                "thumb=${bmpThumb?.width}x${bmpThumb?.height}; stateCache=$cacheSize; uploadAndInsert='${uploadedText.replace("\n", "\\n")}' " +
+                "message='$uploadMessage' focus=${stateB.editorFocusSerial} blocks=${imageBlocks.size}",
+        )
+
+        val textBeforeFail = stateB.text
+        val svgRes = runBlocking { stateB.uploadAndInsertImage(fSvg) }
+        val svgErr = stateB.error
+        val hugeRes = runBlocking { stateB.uploadAndInsertImage(fHuge) }
+        val hugeErr = stateB.error
+        val failOk = svgRes == null && svgErr?.contains("SVG is not supported") == true &&
+            hugeRes == null && hugeErr == "Image exceeds the 10 MB upload limit" &&
+            stateB.text == textBeforeFail && !stateB.uploadingImage && stateB.message == null
+        val del1 = runBlocking { ctl.cloudLibrary.deleteAttachment(a.attachId) }
+        val del2 = b != null && runBlocking { ctl.cloudLibrary.deleteAttachment(b.attachId) }
+        val rawAfter = rawAttachment(a.url)
+        val afterDeleteResolve = runBlocking { ctl.cloudLibrary.resolveMarkdownImage(mdFile, a.url) }
+        check.check(
+            "md.image.upload.failure.cleanup",
+            failOk && del1 && del2 && rawAfter.first == 200 && rawAfter.second == "missing" && afterDeleteResolve == null,
+            "svg='$svgErr'; >10MB='$hugeErr'; draft kept=${stateB.text == textBeforeFail}; deleted=$del1/$del2; " +
+                "GET after delete status=${rawAfter.first} state=${rawAfter.second}; resolver after delete null=${afterDeleteResolve == null}",
+        )
+    } finally {
+        runCatching { upA?.let { runBlocking { ctl.cloudLibrary.deleteAttachment(it.attachId) } } }
+        runCatching { upB?.let { runBlocking { ctl.cloudLibrary.deleteAttachment(it.attachId) } } }
+        stateA.close()
+        stateB.close()
+        runCatching { tmp.deleteRecursively() }
+    }
+}
+
+// ------------------------------------------------------------ Markdown upload attachments (pure)
+
+private fun runMarkdownUploadScanSelftests(check: Checker) {
+    val root = Files.createTempDirectory("onc-md-upload-pure").toFile()
+    try {
+        val bookDir = File(root, "book").apply { mkdirs() }
+        val figDir = File(root, "figures").apply { mkdirs() }
+        val subDir = File(figDir, "sub").apply { mkdirs() }
+        val png = makeTestPng()
+        val pic = File(figDir, "pic.png").apply { writeBytes(png) }
+        val spacePic = File(figDir, "with space.png").apply { writeBytes(png) }
+        val parenPic = File(subDir, "a(1).png").apply { writeBytes(png) }
+        val localPic = File(bookDir, "local.png").apply { writeBytes(png) }
+        File(figDir, "vector.svg").writeBytes("<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"4\" height=\"4\"/></svg>".toByteArray())
+        val huge = File(figDir, "huge.png")
+        java.io.RandomAccessFile(huge, "rw").use { raf ->
+            raf.write(png.copyOf(minOf(png.size, 12)))
+            raf.setLength(IMAGE_UPLOAD_MAX_BYTES + 1)
+        }
+
+        // 1) scanner: inline syntax, alt brackets/math/escapes, titles, attrs, <dest>, nested parens,
+        //    fenced/indented code + inline code skipped, non-image/ref-style ignored, CRLF safe.
+        val scanText = buildString {
+            append("![a](../figures/pic.png)\n")
+            append("![图 \\(x_{[1]}\\) \\[y\\] b](../figures/pic.png \"标题\"){width=430pt}\n")
+            append("![space](<../figures/with space.png>){height=100px}\n")
+            append("![enc](../figures/with%20space.png)\n")
+            append("![paren](../figures/sub/a(1).png 'title')\n")
+            append("![nested (alt)](../figures/sub/a(1).png)\n")
+            append("![ref][r]\n[r]: ../figures/ref.png\n")
+            append("![http](https://example.com/a.png)\n")
+            append("![data](data:image/png;base64,AAAA)\n")
+            append("![api](/api/attachments/abc/download)\n")
+            append("![abs](/figures/pic.png)\n")
+            append("![file](file:///C:/x.png)\n")
+            append("![proto](//host/x.png)\n")
+            append("```md\n![code](../figures/code.png)\n```\n")
+            append("~~~\n![code2](../figures/code2.png)\n~~~\n")
+            append("inline `![icode](../figures/icode.png)` end\n")
+            append("double ``![icode2](../figures/icode2.png)`` end\n")
+            append("escaped \\![notimg](../figures/esc.png)\n")
+        }
+        val spans = scanMarkdownImageSpans(scanText)
+        val expectedDests = listOf(
+            "../figures/pic.png",
+            "../figures/pic.png",
+            "../figures/with space.png",
+            "../figures/with%20space.png",
+            "../figures/sub/a(1).png",
+            "../figures/sub/a(1).png",
+            "https://example.com/a.png",
+            "data:image/png;base64,AAAA",
+            "/api/attachments/abc/download",
+            "/figures/pic.png",
+            "file:///C:/x.png",
+            "//host/x.png",
+        )
+        val crlfSpans = scanMarkdownImageSpans("![a](../figures/pic.png)\r\n```\r\n![b](../figures/pic.png)\r\n```\r\n![c](../figures/pic.png)\r\n")
+        val altOk = spans.size > 1 && spans[1].alt.contains("\\(x_{[1]}\\)") && spans[1].alt.contains("\\[y\\]")
+        check.check(
+            "md.upload.scan.inline",
+            spans.map { it.dest } == expectedDests && altOk &&
+                crlfSpans.map { it.dest } == listOf("../figures/pic.png", "../figures/pic.png") &&
+                spans.getOrNull(0)?.let { it.destStart > 0 && editSlice(scanText, it) == "../figures/pic.png" } == true &&
+                spans.getOrNull(2)?.let { editSlice(scanText, it) == "<../figures/with space.png>" } == true,
+            "spans=${spans.size} dests=${spans.map { it.dest }.take(6)}…; crlf spans=${crlfSpans.size}; alt1='${spans.getOrNull(1)?.alt}'",
+        )
+
+        // 2) local-destination classification, percent decoding and path resolution.
+        val localDests = listOf("../figures/pic.png", "./local.png", "pic.png", "..\\figures\\pic.png", "../figures/with%20space.png")
+        val nonLocalDests = listOf(
+            "http://x/a.png", "https://x/a.png", "HTTP://x/a.png", "data:image/png;base64,AAAA",
+            "javascript:alert(1)", "file:///C:/a.png", "/api/attachments/a/download", "/abs/a.png",
+            "//host/a.png", "\\\\host\\share\\a.png", "C:\\a.png", "#frag", "?x=1", "", "   ",
+        )
+        val localFlags = localDests.map { isRelativeLocalMarkdownImageDest(it) }
+        val nonLocalRejected = nonLocalDests.count { !isRelativeLocalMarkdownImageDest(it) }
+        val decoded1 = percentDecodeMarkdownPath("../figures/with%20space.png")
+        val decoded2 = percentDecodeMarkdownPath("a+b%20c.png")
+        val decoded3 = percentDecodeMarkdownPath("%E5%9B%BE%20x.png")
+        val docPath = File(bookDir, "doc.md").apply { writeText("# placeholder\n") }
+        val candPic = resolveLocalMarkdownImageCandidate(docPath, "../figures/pic.png")
+        val candSpace = resolveLocalMarkdownImageCandidate(docPath, "../figures/with%20space.png")
+        val candLocal = resolveLocalMarkdownImageCandidate(docPath, "./local.png")
+        val candAbs = resolveLocalMarkdownImageCandidate(docPath, "/abs.png")
+        val resolvedOk = candPic != null && candPic.canonicalPath == pic.canonicalPath &&
+            candSpace != null && candSpace.canonicalPath == spacePic.canonicalPath &&
+            candLocal != null && candLocal.canonicalPath == localPic.canonicalPath && candAbs == null
+        check.check(
+            "md.upload.scan.classify",
+            localFlags.all { it } && nonLocalRejected == nonLocalDests.size &&
+                decoded1 == "../figures/with space.png" && decoded2 == "a+b c.png" && decoded3 == "图 x.png" &&
+                resolvedOk &&
+                validateImageUploadFile(pic).error == null &&
+                validateImageUploadFile(spacePic).error == null &&
+                validateImageUploadFile(parenPic).error == null &&
+                validateImageUploadFile(localPic).error == null,
+            "local=${localFlags.count { it }}/${localDests.size}; nonLocal rejected=$nonLocalRejected/${nonLocalDests.size}; " +
+                "decode='$decoded1'/'$decoded2'/'$decoded3'; resolve pic=${candPic != null} space=${candSpace != null} local=${candLocal != null} abs=${candAbs == null}",
+        )
+
+        // 3) prepareMarkdownUpload: rewrite valid local refs once per unique file, keep everything else,
+        //    preserve CRLF/Unicode/attrs/code blocks, skip missing/unsupported/>10MB with warnings.
+        val docMd = File(bookDir, "doc.md")
+        val srcText = "# 标题\r\n\r\n" +
+            "![图 1 \\(x_{[1]}\\) \\[y\\]](../figures/pic.png \"标题\"){width=430pt}\r\n\r\n" +
+            "![again](../figures/pic.png)\r\n\r\n" +
+            "![space](<../figures/with space.png>){height=100px}\r\n\r\n" +
+            "![enc](../figures/with%20space.png)\r\n\r\n" +
+            "![local](./local.png)\r\n\r\n" +
+            "![paren](../figures/sub/a(1).png)\r\n\r\n" +
+            "![missing](../figures/nope.png)\r\n\r\n" +
+            "![svg](../figures/vector.svg)\r\n\r\n" +
+            "![huge](../figures/huge.png)\r\n\r\n" +
+            "![remote](https://example.com/a.png)\r\n\r\n" +
+            "![data](data:image/png;base64,AAAA)\r\n\r\n" +
+            "![api](/api/attachments/abc/download)\r\n\r\n" +
+            "![abs](/figures/pic.png)\r\n\r\n" +
+            "```\r\n![code](../figures/code.png)\r\n```\r\n" +
+            "`![inline](../figures/code2.png)`\r\n" +
+            "tail 中文 🚀\r\n"
+        docMd.writeBytes(encodeMarkdownText(srcText))
+        val origDocBytes = docMd.readBytes()
+        val calls = ArrayList<String>()
+        val fakeBase = "http://fake.local"
+        var upIdx = 0
+        val uploader: suspend (File) -> UploadedMarkdownImage = { f ->
+            calls.add(f.name)
+            upIdx++
+            UploadedMarkdownImage(
+                attachId = "att$upIdx",
+                url = "$fakeBase/api/attachments/att$upIdx/download",
+                width = 320,
+                height = 200,
+                md5 = "m$upIdx",
+            )
+        }
+        val prepared = runBlocking {
+            prepareMarkdownUpload(docMd, uploader, deleteUploaded = { error("unexpected rollback $it") })
+        }
+        val outText = decodeMarkdownBytes(prepared.bytes)
+        val att1 = "$fakeBase/api/attachments/att1/download"
+        val att2 = "$fakeBase/api/attachments/att2/download"
+        val att3 = "$fakeBase/api/attachments/att3/download"
+        val att4 = "$fakeBase/api/attachments/att4/download"
+        val expectedLines = listOf(
+            "![图 1 \\(x_{[1]}\\) \\[y\\]]($att1 \"标题\"){width=430pt}",
+            "![again]($att1)",
+            "![space]($att2){height=100px}",
+            "![enc]($att2)",
+            "![local]($att3)",
+            "![paren]($att4)",
+        )
+        val keptLines = listOf(
+            "![missing](../figures/nope.png)",
+            "![svg](../figures/vector.svg)",
+            "![huge](../figures/huge.png)",
+            "![remote](https://example.com/a.png)",
+            "![data](data:image/png;base64,AAAA)",
+            "![api](/api/attachments/abc/download)",
+            "![abs](/figures/pic.png)",
+            "![code](../figures/code.png)",
+            "`![inline](../figures/code2.png)`",
+        )
+        val crlfCount = Regex("\r\n").findAll(outText).count()
+        val srcCrlfCount = Regex("\r\n").findAll(srcText).count()
+        val loneNewlines = outText.replace("\r\n", "").any { it == '\n' || it == '\r' }
+        val parsedImages = MdParser.parse(outText).filterIsInstance<MdBlock.Image>()
+        val parsedByUrl = parsedImages.groupBy { it.src }
+        val skippedDests = prepared.skipped.map { it.dest }
+        val skippedReasons = prepared.skipped.map { it.reason }
+        check.check(
+            "md.upload.prepare.rewrite",
+            calls == listOf("pic.png", "with space.png", "local.png", "a(1).png") &&
+                prepared.uploaded.size == 4 &&
+                prepared.uploaded.map { it.attachId } == listOf("att1", "att2", "att3", "att4") &&
+                prepared.uploaded.map { it.url } == listOf(att1, att2, att3, att4) &&
+                File(prepared.uploaded[0].localPath).canonicalPath == pic.canonicalPath &&
+                expectedLines.all { outText.contains(it) } &&
+                keptLines.all { outText.contains(it) } &&
+                outText.count { it == '\n' } == srcCrlfCount && crlfCount == srcCrlfCount && !loneNewlines &&
+                outText.endsWith("tail 中文 🚀\r\n") &&
+                prepared.localRefCount == 9 && prepared.rewrittenCount == 6 &&
+                skippedDests == listOf("../figures/nope.png", "../figures/vector.svg", "../figures/huge.png") &&
+                skippedReasons[0].contains("not found") && skippedReasons[1].contains("SVG") && skippedReasons[2].contains("10 MB") &&
+                parsedImages.size == 13 && parsedByUrl[att1]?.size == 2 && parsedByUrl[att2]?.size == 2 &&
+                parsedByUrl[att3]?.size == 1 && parsedByUrl[att4]?.size == 1 &&
+                parsedImages.firstOrNull()?.title == "标题" &&
+                parsedImages.firstOrNull()?.width?.value == 430.0 &&
+                docMd.readBytes().contentEquals(origDocBytes),
+            "calls=$calls; uploaded=${prepared.uploaded.map { it.attachId }}; rewritten=${prepared.rewrittenCount}/${prepared.localRefCount}; " +
+                "skipped=$skippedDests reasons=$skippedReasons; crlf=$crlfCount/$srcCrlfCount lone=$loneNewlines; parsedImages=${parsedImages.size}; " +
+                "srcUnchanged=${docMd.readBytes().contentEquals(origDocBytes)}",
+        )
+
+        // 4) URL requiring <...> wrapping is emitted via formatMarkdownImageDestination and parses back.
+        val wrapDoc = File(bookDir, "wrap.md").apply { writeText("![x](../figures/pic.png)\n") }
+        val wrapUrl = "http://fake.local/a b(c).png"
+        val wrapPrepared = runBlocking {
+            prepareMarkdownUpload(wrapDoc, upload = { UploadedMarkdownImage("attw", wrapUrl, 1, 1, "m") })
+        }
+        val wrapText = decodeMarkdownBytes(wrapPrepared.bytes)
+        val wrapSpan = scanMarkdownImageSpans(wrapText).singleOrNull()
+        val wrapParsed = parseMdImageAt(wrapText, 0)
+        check.check(
+            "md.upload.prepare.wrap_url",
+            wrapText == "![x](<$wrapUrl>)\n" && wrapSpan?.dest == wrapUrl && wrapParsed?.src == wrapUrl,
+            "rewritten='${wrapText.trim()}' scanDest='${wrapSpan?.dest}' parserSrc='${wrapParsed?.src}'",
+        )
+
+        // 5) failure rollback + cancel rollback (fake uploader).
+        val failBook = File(root, "failbook").apply { mkdirs() }
+        val failFigs = File(root, "failfigs").apply { mkdirs() }
+        for (n in listOf("a.png", "b.png", "c.png")) File(failFigs, n).writeBytes(png)
+        val failDoc = File(failBook, "fail.md").apply {
+            writeText("![a](../failfigs/a.png)\n\n![b](../failfigs/b.png)\n\n![c](../failfigs/c.png)\n")
+        }
+        val deletedOnFail = ArrayList<String>()
+        var failAttempts = 0
+        val failErr = try {
+            runBlocking {
+                prepareMarkdownUpload(
+                    failDoc,
+                    upload = { f ->
+                        failAttempts++
+                        if (f.name == "b.png") throw RuntimeException("boom 500")
+                        UploadedMarkdownImage("att_${f.name}", "http://fake.local/att_${f.name}", 1, 1, "m")
+                    },
+                    deleteUploaded = { deletedOnFail.add(it) },
+                )
+            }
+            null
+        } catch (e: Throwable) {
+            e
+        }
+        check.check(
+            "md.upload.prepare.failure_rollback",
+            failErr is MarkdownAttachmentUploadException &&
+                failErr.message == "Image attachment upload failed: b.png: boom 500" &&
+                failAttempts == 2 && deletedOnFail == listOf("att_a.png"),
+            "error=${failErr?.message}; attempts=$failAttempts; deleted=$deletedOnFail",
+        )
+
+        val deletedOnCancel = ArrayList<String>()
+        var cancelAttempts = 0
+        val cancelErr = try {
+            runBlocking {
+                prepareMarkdownUpload(
+                    failDoc,
+                    upload = { f ->
+                        cancelAttempts++
+                        UploadedMarkdownImage("c_${f.name}", "http://fake.local/c_${f.name}", 1, 1, "m")
+                    },
+                    deleteUploaded = { deletedOnCancel.add(it) },
+                    isCanceled = { cancelAttempts >= 1 },
+                )
+            }
+            null
+        } catch (e: Throwable) {
+            e
+        }
+        check.check(
+            "md.upload.prepare.cancel_rollback",
+            cancelErr is CloudUploadPreparationCanceled && cancelAttempts == 1 && deletedOnCancel == listOf("c_a.png"),
+            "error=${cancelErr?.javaClass?.simpleName}; attempts=$cancelAttempts; deleted=$deletedOnCancel",
+        )
+    } finally {
+        runCatching { root.deleteRecursively() }
+    }
+}
+
+private fun editSlice(text: String, span: MarkdownImageSpan): String = text.substring(span.destStart, span.destEnd)
+
+// --------------------------------------------------- CloudUploadManager preparation hook (fake)
+
+private fun runCloudUploadManagerHookSelftests(check: Checker) {
+    val root = Files.createTempDirectory("onc-md-upload-mgr").toFile()
+    val http = HttpClient(CIO)
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    try {
+        val md = File(root, "hooked.md").apply { writeText("![a](../figures/a.png)\n") }
+        val deleted = CopyOnWriteArrayList<String>()
+        var hookCalls = 0
+        val gate = CompletableDeferred<Unit>()
+        val progressNote = "Preparing images… 0/1"
+        val mgr = CloudUploadManager(
+            scope = scope,
+            baseUrl = { "http://127.0.0.1:1" },
+            token = { "t" },
+            http = http,
+            prepareUpload = { f, ctx ->
+                hookCalls++
+                if (hookCalls == 1) {
+                    ctx.onProgress(progressNote)
+                    gate.await()
+                }
+                val dir = File(root, "prep-$hookCalls").apply { mkdirs() }
+                val out = File(dir, f.name).apply { writeBytes(f.readBytes()) }
+                PreparedUpload(
+                    file = out,
+                    temporaryDir = dir,
+                    uploadedAttachmentIds = listOf("att_${hookCalls}_1", "att_${hookCalls}_2"),
+                    attachedImages = 2,
+                    skippedImages = listOf("../figures/missing.png: Image file not found"),
+                )
+            },
+            deleteAttachment = { id -> deleted.add(id) },
+        )
+        val enqueueErr = mgr.enqueue(md, null)
+        val sawPreparing = waitUntil(5000) {
+            val t = mgr.tasks.value.firstOrNull()
+            t != null && t.state == CloudUploadState.INITIALIZING && t.statusLabel == progressNote
+        }
+        gate.complete(Unit)
+        val firstTerminal = waitUntil(20000) {
+            mgr.tasks.value.firstOrNull()?.isTerminal == true &&
+                deleted.size == 2 && !File(root, "prep-1").exists()
+        }
+        val t1 = mgr.tasks.value.firstOrNull()
+        val firstOk = enqueueErr == null && sawPreparing && firstTerminal && t1 != null &&
+            t1.state == CloudUploadState.ERROR && !t1.error.isNullOrBlank() &&
+            t1.statusLabel == "Failed" && t1.resultFileId == null &&
+            !File(root, "prep-1").exists() && !File(root, "prep-1/hooked.md").exists() &&
+            deleted.toList() == listOf("att_1_1", "att_1_2")
+        check.check(
+            "md.upload.manager.failure_cleanup",
+            firstOk,
+            "preparingShown=$sawPreparing; state=${t1?.state} error='${t1?.error?.take(60)}'; " +
+                "tempCleaned=${!File(root, "prep-1").exists()}; deleted=${deleted.toList()}",
+        )
+
+        // Retry re-runs preparation from scratch and cleans the second attempt's temp + attachments.
+        if (t1 != null) {
+            mgr.retry(t1.id)
+            val retryDone = waitUntil(20000) {
+                val t = mgr.tasks.value.firstOrNull()
+                t != null && t.state == CloudUploadState.ERROR && hookCalls == 2 &&
+                    deleted.size == 4 && !File(root, "prep-2").exists()
+            }
+            val t2 = mgr.tasks.value.firstOrNull()
+            check.check(
+                "md.upload.manager.retry_reprepare",
+                retryDone && t2?.state == CloudUploadState.ERROR && hookCalls == 2 &&
+                    !File(root, "prep-2").exists() && !File(root, "prep-2/hooked.md").exists() &&
+                    deleted.toList() == listOf("att_1_1", "att_1_2", "att_2_1", "att_2_2"),
+                "hookCalls=$hookCalls; state=${t2?.state}; deleted=${deleted.toList()}",
+            )
+        } else {
+            check.fail("md.upload.manager.retry_reprepare", "first task missing")
+        }
+
+        // Cancel while preparation is running -> CANCELED, no upload started.
+        val cancelMgr = CloudUploadManager(
+            scope = scope,
+            baseUrl = { "http://127.0.0.1:1" },
+            token = { "t" },
+            http = http,
+            prepareUpload = { _, ctx ->
+                ctx.onProgress("Preparing images…")
+                while (!ctx.isCanceled()) delay(10)
+                throw CloudUploadPreparationCanceled()
+            },
+        )
+        cancelMgr.enqueue(md, null)
+        val cancelPreparing = waitUntil(5000) {
+            cancelMgr.tasks.value.firstOrNull()?.statusNote == "Preparing images…"
+        }
+        val cancelId = cancelMgr.tasks.value.firstOrNull()?.id
+        if (cancelId != null) cancelMgr.cancel(cancelId)
+        val cancelTerminal = waitUntil(5000) {
+            cancelMgr.tasks.value.firstOrNull()?.state == CloudUploadState.CANCELED
+        }
+        val ct = cancelMgr.tasks.value.firstOrNull()
+        check.check(
+            "md.upload.manager.cancel_preparing",
+            cancelPreparing && cancelTerminal && ct?.state == CloudUploadState.CANCELED &&
+                ct.error == null && ct.statusLabel == "Canceled",
+            "preparingShown=$cancelPreparing; state=${ct?.state}; error=${ct?.error}",
+        )
+    } finally {
+        scope.cancel()
+        runCatching { http.close() }
+        runCatching { root.deleteRecursively() }
+    }
+}
+
+// ------------------------------------------- Markdown upload attachments (controller + server)
+
+private fun runMarkdownUploadFlowSelftests(check: Checker, ctl: AppController, base: String) {
+    val token = ctl.config.token
+    val cloud = ctl.cloudLibrary
+    val tmpWork = Files.createTempDirectory("onc-md-upload-flow").toFile()
+    val createdFileIds = ArrayList<String>()
+    val prevFolderId = cloud.folderId
+    val tmpRootDir = ctl.paths.tmpDir
+    val mdUploadDirsBefore = tmpRootDir.listFiles()
+        ?.filter { it.name.startsWith("md-upload-") }?.map { it.name }?.toSet() ?: emptySet()
+
+    fun rawAttachment(url: String): Triple<Int, String?, ByteArray> {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.requestMethod = "GET"
+        conn.connectTimeout = 5000
+        conn.readTimeout = 15000
+        if (token.isNotBlank()) conn.setRequestProperty("Authorization", "Bearer $token")
+        val code = conn.responseCode
+        val st = conn.getHeaderField("X-Attachment-State")
+        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+        val payload = stream?.use { it.readBytes() } ?: ByteArray(0)
+        conn.disconnect()
+        return Triple(code, st, payload)
+    }
+
+    try {
+        val folder = runBlocking { LibraryApi.createFolder(base, token, "MD Upload Attach Selftest", null) }
+        cloud.folderId = folder.id
+        cloud.dismissError()
+        cloud.dismissNotice()
+        val attUrlRe = Regex("^" + Regex.escape(base) + "/api/attachments/([A-Za-z0-9\\-]+)/download$")
+
+        val bookDir = File(tmpWork, "book").apply { mkdirs() }
+        val figDir = File(tmpWork, "figures").apply { mkdirs() }
+        val png1 = makeTestPng()
+        val img2 = BufferedImage(240, 160, BufferedImage.TYPE_INT_RGB)
+        val g2 = img2.createGraphics()
+        g2.color = AwtColor(0x10, 0xB9, 0x81)
+        g2.fillRect(0, 0, 240, 160)
+        g2.dispose()
+        val out2 = ByteArrayOutputStream()
+        ImageIO.write(img2, "png", out2)
+        val png2 = out2.toByteArray()
+        File(figDir, "pic1.png").writeBytes(png1)
+        File(figDir, "pic2.png").writeBytes(png2)
+        File(figDir, "vector.svg").writeBytes("<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"4\" height=\"4\"/></svg>".toByteArray())
+
+        // 1) New document upload with relative images (all valid) through controller.enqueueUploads.
+        val docAllText = "# 上传测试 All\r\n\r\n中文段落。\r\n\r\n" +
+            "![图 12-2 \\(x\\)](../figures/pic1.png \"标题\"){width=400pt}\r\n\r\n" +
+            "![第二张](../figures/pic2.png)\r\n\r\n" +
+            "![重复引用](../figures/pic1.png)\r\n"
+        val docAll = File(bookDir, "docAll.md").apply { writeBytes(encodeMarkdownText(docAllText)) }
+        val docAllOrig = docAll.readBytes()
+        val docSkipText = "# 上传测试 Skip\n\n" +
+            "![有效](../figures/pic1.png)\n\n" +
+            "![缺失](../figures/missing.png)\n\n" +
+            "![矢量](../figures/vector.svg)\n"
+        val docSkip = File(bookDir, "docSkip.md").apply { writeBytes(encodeMarkdownText(docSkipText)) }
+
+        cloud.enqueueUploads(listOf(docAll, docSkip))
+        val queuedOk = cloud.uploads.tasks.value.count { it.fileName == "docAll.md" || it.fileName == "docSkip.md" } == 2 &&
+            cloud.error == null
+        val bothTerminal = waitUntil(60000) {
+            val ts = cloud.uploads.tasks.value
+            ts.any { it.fileName == "docAll.md" && it.isTerminal } &&
+                ts.any { it.fileName == "docSkip.md" && it.isTerminal }
+        }
+        val allTask = cloud.uploads.tasks.value.firstOrNull { it.fileName == "docAll.md" }
+        val skipTask = cloud.uploads.tasks.value.firstOrNull { it.fileName == "docSkip.md" }
+        val allContent = allTask?.resultFileId?.let { id ->
+            runCatching { runBlocking { LibraryApi.contentBytes(base, token, id) } }.getOrNull()
+        }
+        val allText = allContent?.let { decodeMarkdownBytes(it) }.orEmpty()
+        val allImages = MdParser.parse(allText).filterIsInstance<MdBlock.Image>()
+        val allUrls = allImages.map { it.src }
+        val allUrlsOk = allImages.size == 3 && allUrls.all { attUrlRe.matches(it) } &&
+            allUrls.getOrNull(0) == allUrls.getOrNull(2) &&
+            allUrls.getOrNull(0) != allUrls.getOrNull(1)
+        val att1Raw = allUrls.getOrNull(0)?.let { rawAttachment(it) }
+        val att2Raw = allUrls.getOrNull(1)?.let { rawAttachment(it) }
+        val downloadOk = att1Raw != null && att2Raw != null &&
+            att1Raw.first == 200 && att1Raw.second == "ready" && att1Raw.third.contentEquals(png1) &&
+            att2Raw.first == 200 && att2Raw.second == "ready" && att2Raw.third.contentEquals(png2)
+        val serverAll = allTask?.resultFileId?.let { id ->
+            runCatching { runBlocking { LibraryApi.list(base, token, folder.id).files.firstOrNull { it.id == id } } }.getOrNull()
+        }
+        val metaOk = serverAll != null && serverAll.name == "docAll.md" && serverAll.folderId == folder.id &&
+            allContent != null && serverAll.size == allContent.size.toLong() &&
+            serverAll.sha256 == sha256Hex(allContent) && allTask?.totalSize == allContent.size.toLong()
+        val bmp1 = if (serverAll != null && allUrls.isNotEmpty()) {
+            runBlocking { cloud.resolveMarkdownImage(serverAll, allUrls[0]) }
+        } else null
+        val bmp2 = if (serverAll != null && allUrls.size > 1) {
+            runBlocking { cloud.resolveMarkdownImage(serverAll, allUrls[1]) }
+        } else null
+        val resolveOk = bmp1 != null && bmp1.width == 320 && bmp1.height == 200 &&
+            bmp2 != null && bmp2.width == 240 && bmp2.height == 160
+        val newDocOk = queuedOk && bothTerminal && allTask != null &&
+            allTask.state == CloudUploadState.DONE && allTask.error == null &&
+            allTask.attachedImages == 2 && allTask.skippedImages.isEmpty() &&
+            allTask.statusLabel == "Completed · 2 images attached" &&
+            !allText.contains("../figures") && allUrlsOk && downloadOk && metaOk && resolveOk &&
+            allText.contains("{width=400pt}") && allText.contains("\"标题\"") && allText.contains("\\(x\\)") &&
+            allImages.firstOrNull()?.title == "标题" && allImages.firstOrNull()?.width?.value == 400.0 &&
+            docAll.readBytes().contentEquals(docAllOrig)
+        if (allTask?.resultFileId != null) createdFileIds.add(allTask.resultFileId!!)
+        check.check(
+            "md.upload.attach.new_document",
+            newDocOk,
+            "queued=$queuedOk terminal=$bothTerminal state=${allTask?.state} err='${allTask?.error?.take(80)}' " +
+                "attached=${allTask?.attachedImages} skipped=${allTask?.skippedImages?.size} label='${allTask?.statusLabel}'; " +
+                "images=${allImages.size} urls=${allUrls.map { it.takeLast(30) }}; download=$downloadOk meta=$metaOk resolver=$resolveOk; " +
+                "relativeLeft=${allText.contains("../figures")} srcUnchanged=${docAll.readBytes().contentEquals(docAllOrig)}",
+        )
+
+        // 2) Skipped images (missing/unsupported): doc still uploads, warnings surface in task + notice,
+        //    original relative paths are kept, and all md-upload-* temp dirs are cleaned.
+        val skipContent = skipTask?.resultFileId?.let { id ->
+            runCatching { runBlocking { LibraryApi.contentBytes(base, token, id) } }.getOrNull()
+        }
+        val skipText = skipContent?.let { decodeMarkdownBytes(it) }.orEmpty()
+        val skipImages = MdParser.parse(skipText).filterIsInstance<MdBlock.Image>()
+        val skipTaskOk = skipTask != null && skipTask.state == CloudUploadState.DONE && skipTask.error == null &&
+            skipTask.attachedImages == 1 && skipTask.skippedImages.size == 2 &&
+            skipTask.statusLabel == "Completed · 1 image attached, 2 images skipped"
+        val skipContentOk = skipImages.size == 3 &&
+            attUrlRe.matches(skipImages[0].src) &&
+            skipImages[1].src == "../figures/missing.png" && skipImages[2].src == "../figures/vector.svg" &&
+            skipTask?.skippedImages?.getOrNull(0)?.contains("missing.png") == true &&
+            skipTask?.skippedImages?.getOrNull(0)?.contains("not found") == true &&
+            skipTask?.skippedImages?.getOrNull(1)?.contains("vector.svg") == true &&
+            skipTask?.skippedImages?.getOrNull(1)?.contains("SVG") == true
+        val skipRaw = if (skipImages.isNotEmpty() && attUrlRe.matches(skipImages[0].src)) rawAttachment(skipImages[0].src) else null
+        val skipDownloadOk = skipRaw != null && skipRaw.first == 200 && skipRaw.second == "ready" && skipRaw.third.contentEquals(png1)
+        val noticeOk = waitUntil(5000) {
+            val n = cloud.notice.orEmpty()
+            n.contains("docSkip.md") && n.contains("1 image attached") &&
+                n.contains("2 images skipped") && n.contains("missing.png")
+        }
+        val tempClean = waitUntil(5000) {
+            val now = tmpRootDir.listFiles()?.filter { it.name.startsWith("md-upload-") }?.map { it.name }?.toSet() ?: emptySet()
+            now == mdUploadDirsBefore
+        }
+        if (skipTask?.resultFileId != null) createdFileIds.add(skipTask.resultFileId!!)
+        check.check(
+            "md.upload.attach.skip_notice_cleanup",
+            skipTaskOk && skipContentOk && skipDownloadOk && noticeOk && tempClean,
+            "state=${skipTask?.state} attached=${skipTask?.attachedImages} skipped=${skipTask?.skippedImages} " +
+                "label='${skipTask?.statusLabel}'; contentOk=$skipContentOk downloadOk=$skipDownloadOk noticeOk=$noticeOk " +
+                "notice='${cloud.notice.orEmpty().take(140)}'; tempClean=$tempClean leftover=${tmpRootDir.listFiles()?.filter { it.name.startsWith("md-upload-") }?.map { it.name }}",
+        )
+
+        // 3) Replace upload: relative images resolve from the picked local file, content is rewritten,
+        //    name/rev semantics are preserved and attachments are registered with noteId = target id.
+        val seedFile = runBlocking {
+            uploadLibraryBytes(base, token, folder.id, "replace-doc.md", encodeMarkdownText("# old\n\nold body\n"))
+        }
+        createdFileIds.add(seedFile.id)
+        val localReplacePng = File(bookDir, "local-replace.png").apply { writeBytes(png1) }
+        val replaceSrc = File(bookDir, "replace-src.md").apply {
+            writeBytes(
+                encodeMarkdownText(
+                    "# replaced\r\n\r\n![r1](../figures/pic2.png){width=200pt}\r\n\r\n![r2](./local-replace.png)\r\n",
+                ),
+            )
+        }
+        val replaceOrig = replaceSrc.readBytes()
+        cloud.dismissNotice()
+        cloud.enqueueReplace(seedFile, replaceSrc)
+        val replaceTerminal = waitUntil(60000) {
+            cloud.uploads.tasks.value.any { it.isReplace && it.fileName == "replace-src.md" && it.isTerminal }
+        }
+        val replaceTask = cloud.uploads.tasks.value.firstOrNull { it.isReplace && it.fileName == "replace-src.md" }
+        val replaceContent = replaceTask?.resultFileId?.let { id ->
+            runCatching { runBlocking { LibraryApi.contentBytes(base, token, id) } }.getOrNull()
+        }
+        val replaceText = replaceContent?.let { decodeMarkdownBytes(it) }.orEmpty()
+        val replaceImages = MdParser.parse(replaceText).filterIsInstance<MdBlock.Image>()
+        val replaceUrls = replaceImages.map { it.src }
+        val replaceServer = runCatching {
+            runBlocking { LibraryApi.list(base, token, folder.id).files.firstOrNull { it.id == seedFile.id } }
+        }.getOrNull()
+        val replaceUrlsOk = replaceImages.size == 2 && replaceUrls.size == 2 &&
+            replaceUrls.all { attUrlRe.matches(it) } && replaceUrls[0] != replaceUrls[1]
+        val r1Raw = replaceUrls.getOrNull(0)?.let { rawAttachment(it) }
+        val r2Raw = replaceUrls.getOrNull(1)?.let { rawAttachment(it) }
+        val replaceDownloadOk = r1Raw != null && r2Raw != null &&
+            r1Raw.first == 200 && r1Raw.second == "ready" && r1Raw.third.contentEquals(png2) &&
+            r2Raw.first == 200 && r2Raw.second == "ready" && r2Raw.third.contentEquals(png1)
+        val replaceResolve = if (replaceServer != null && replaceUrls.isNotEmpty()) {
+            runBlocking { cloud.resolveMarkdownImage(replaceServer, replaceUrls[0]) }
+        } else null
+        val urlAttachIds = replaceUrls.mapNotNull { attUrlRe.find(it)?.groupValues?.get(1) }.toSet()
+        val (attCode, attBody) = httpJson("GET", "$base/api/notes/${seedFile.id}/attachments", token = token)
+        val noteAttachIds = if (attCode == 200) {
+            runCatching {
+                CanvasJson.parseToJsonElement(attBody).jsonObject["data"]!!.jsonArray.mapNotNull {
+                    (it as? JsonObject)?.get("attachId")?.jsonPrimitive?.content
+                }.toSet()
+            }.getOrDefault(emptySet())
+        } else emptySet()
+        val replaceOk = replaceTerminal && replaceTask != null &&
+            replaceTask.state == CloudUploadState.DONE && replaceTask.error == null &&
+            replaceTask.attachedImages == 2 && replaceTask.skippedImages.isEmpty() &&
+            replaceTask.resultFileId == seedFile.id && replaceTask.resultName == "replace-doc.md" &&
+            replaceServer != null && replaceServer.name == "replace-doc.md" && replaceServer.rev == seedFile.rev + 1 &&
+            !replaceText.contains("../figures") && !replaceText.contains("./local-replace.png") &&
+            replaceText.contains("{width=200pt}") && replaceUrlsOk && replaceDownloadOk &&
+            replaceResolve != null && replaceResolve.width == 240 && replaceResolve.height == 160 &&
+            urlAttachIds.size == 2 && noteAttachIds.containsAll(urlAttachIds) &&
+            replaceSrc.readBytes().contentEquals(replaceOrig)
+        check.check(
+            "md.upload.attach.replace",
+            replaceOk,
+            "state=${replaceTask?.state} err='${replaceTask?.error?.take(80)}' attached=${replaceTask?.attachedImages} " +
+                "resultIdMatches=${replaceTask?.resultFileId == seedFile.id} rev=${replaceServer?.rev} (seed=${seedFile.rev}) " +
+                "name='${replaceServer?.name}'; images=${replaceImages.size} download=$replaceDownloadOk " +
+                "resolver=${replaceResolve?.width}x${replaceResolve?.height}; noteAttachments=$noteAttachIds urlIds=$urlAttachIds " +
+                "srcUnchanged=${replaceSrc.readBytes().contentEquals(replaceOrig)}",
+        )
+
+        // 4) Real local sample (read-only): scan all H:\...优化...\book\*.md, verify every local image
+        //    reference resolves to an existing file that passes image upload validation.
+        val bookOpt = runCatching {
+            File("H:/").listFiles()
+                ?.filter { it.isDirectory && it.name.contains("优化") }
+                ?.map { File(it, "book") }
+                ?.firstOrNull { it.isDirectory }
+        }.getOrNull()
+        if (bookOpt == null) {
+            check.check("md.upload.attach.real_samples_scan", true, "H:\\ sample directory not present; skipped read-only scan")
+        } else {
+            val docs = bookOpt.listFiles()
+                ?.filter { it.isFile && it.extension.lowercase() in listOf("md", "markdown") }
+                ?.sortedBy { it.name }.orEmpty()
+            var docsWithLocal = 0
+            var totalLocal = 0
+            val uniqueFiles = LinkedHashSet<String>()
+            val bad = ArrayList<String>()
+            val refsByDoc = HashMap<String, List<MarkdownImageSpan>>()
+            for (doc in docs) {
+                val text = decodeMarkdownBytes(doc.readBytes())
+                val localSpans = scanMarkdownImageSpans(text).filter { isRelativeLocalMarkdownImageDest(it.dest) }
+                refsByDoc[doc.name] = localSpans
+                if (localSpans.isNotEmpty()) docsWithLocal++
+                for (span in localSpans) {
+                    totalLocal++
+                    val candidate = resolveLocalMarkdownImageCandidate(doc, span.dest)
+                    if (candidate == null || !candidate.isFile) {
+                        bad.add("${doc.name}: ${span.dest} missing")
+                        continue
+                    }
+                    uniqueFiles.add(runCatching { candidate.canonicalPath }.getOrDefault(candidate.path))
+                    val err = validateImageUploadFile(candidate).error
+                    if (err != null) bad.add("${doc.name}: ${span.dest} invalid ($err)")
+                }
+            }
+            val lsDoc = docs.firstOrNull { it.name.startsWith("12-") && it.name.contains("最小二乘") }
+                ?: docs.firstOrNull { it.name.startsWith("12-") }
+            val firstDoc = docs.firstOrNull { it.name.startsWith("01-") }
+            val lsRefs = lsDoc?.let { refsByDoc[it.name] }.orEmpty()
+            val firstRefs = firstDoc?.let { refsByDoc[it.name] }.orEmpty()
+            check.check(
+                "md.upload.attach.real_samples_scan",
+                docsWithLocal >= 12 && totalLocal >= 49 && uniqueFiles.size >= 48 && bad.isEmpty() &&
+                    lsRefs.size == 4 && firstRefs.size >= 5,
+                "book=${bookOpt.absolutePath}; docs=${docs.size} docsWithLocalImages=$docsWithLocal localRefs=$totalLocal " +
+                    "uniqueValidImages=${uniqueFiles.size}; 12-doc refs=${lsRefs.size}; 01-doc refs=${firstRefs.size}; bad=${bad.take(5)}",
+            )
+
+            // 5) Copy the real 12-* document + its figures to a temp book/figures tree and upload it
+            //    read-only through the controller queue; verify attachment URLs and bytes.
+            if (lsDoc != null && lsRefs.isNotEmpty()) {
+                val copyRoot = File(tmpWork, "realcopy").apply { mkdirs() }
+                val copyBook = File(copyRoot, "book").apply { mkdirs() }
+                val copyDoc = File(copyBook, lsDoc.name).apply { writeBytes(lsDoc.readBytes()) }
+                val copiedDest = LinkedHashMap<String, File>()
+                for (span in lsRefs) {
+                    val src = resolveLocalMarkdownImageCandidate(lsDoc, span.dest)
+                    if (src == null || !src.isFile) continue
+                    val rel = percentDecodeMarkdownPath(span.dest.trim()).replace('\\', '/')
+                    val target = File(copyBook, rel).normalize()
+                    target.parentFile?.mkdirs()
+                    if (!target.exists()) target.writeBytes(src.readBytes())
+                    copiedDest[span.dest] = target
+                }
+                val uniqueLocalCount = lsRefs.mapNotNull {
+                    resolveLocalMarkdownImageCandidate(lsDoc, it.dest)?.let { f -> runCatching { f.canonicalPath }.getOrDefault(f.path) }
+                }.toSet().size
+                cloud.dismissNotice()
+                cloud.enqueueUploads(listOf(copyDoc))
+                val realTerminal = waitUntil(90000) {
+                    cloud.uploads.tasks.value.any { it.fileName == lsDoc.name && it.isTerminal }
+                }
+                val realTask = cloud.uploads.tasks.value.firstOrNull { it.fileName == lsDoc.name && it.isTerminal }
+                val realContent = realTask?.resultFileId?.let { id ->
+                    runCatching { runBlocking { LibraryApi.contentBytes(base, token, id) } }.getOrNull()
+                }
+                val realText = realContent?.let { decodeMarkdownBytes(it) }.orEmpty()
+                val realImages = MdParser.parse(realText).filterIsInstance<MdBlock.Image>()
+                val realUrls = realImages.map { it.src }
+                val realServerFile = realTask?.resultFileId?.let { id ->
+                    runCatching { runBlocking { LibraryApi.list(base, token, folder.id).files.firstOrNull { it.id == id } } }.getOrNull()
+                }
+                val downloadedByUrl = HashMap<String, ByteArray>()
+                var allDownloadsOk = true
+                for (url in realUrls.distinct()) {
+                    val raw = rawAttachment(url)
+                    if (raw.first != 200 || raw.second != "ready") allDownloadsOk = false
+                    downloadedByUrl[url] = raw.third
+                }
+                var bytesMatchOk = realImages.size == lsRefs.size && realImages.isNotEmpty()
+                if (bytesMatchOk) {
+                    for (i in realImages.indices) {
+                        val expectedBytes = copiedDest[lsRefs[i].dest]?.let { runCatching { it.readBytes() }.getOrNull() }
+                        val got = downloadedByUrl[realImages[i].src]
+                        if (expectedBytes == null || got == null || !got.contentEquals(expectedBytes)) {
+                            bytesMatchOk = false
+                            break
+                        }
+                    }
+                }
+                val realResolve = if (realServerFile != null && realUrls.isNotEmpty()) {
+                    runBlocking { cloud.resolveMarkdownImage(realServerFile, realUrls[0]) }
+                } else null
+                val realOk = realTerminal && realTask != null &&
+                    realTask.state == CloudUploadState.DONE && realTask.error == null &&
+                    realTask.attachedImages == uniqueLocalCount && realTask.skippedImages.isEmpty() &&
+                    !realText.contains("../figures") &&
+                    realImages.size == lsRefs.size && realUrls.all { attUrlRe.matches(it) } &&
+                    allDownloadsOk && bytesMatchOk && realResolve != null &&
+                    realServerFile != null && realContent != null && realServerFile.size == realContent.size.toLong()
+                if (realTask?.resultFileId != null) createdFileIds.add(realTask.resultFileId!!)
+                check.check(
+                    "md.upload.attach.real_sample_upload",
+                    realOk,
+                    "doc='${lsDoc.name}' state=${realTask?.state} err='${realTask?.error?.take(80)}' " +
+                        "attached=${realTask?.attachedImages}/$uniqueLocalCount skipped=${realTask?.skippedImages?.size}; " +
+                        "images=${realImages.size}/${lsRefs.size} urlsOk=${realUrls.all { attUrlRe.matches(it) }} " +
+                        "downloads=$allDownloadsOk bytesMatch=$bytesMatchOk resolver=${realResolve?.width}x${realResolve?.height} " +
+                        "relativeLeft=${realText.contains("../figures")}",
+                )
+            } else {
+                check.fail("md.upload.attach.real_sample_upload", "12-* sample doc not found or has no local refs")
+            }
+        }
+    } finally {
+        runCatching { cloud.folderId = prevFolderId }
+        createdFileIds.forEach { id -> runCatching { runBlocking { LibraryApi.deleteFile(base, token, id) } } }
+        runCatching { tmpWork.deleteRecursively() }
+    }
 }
