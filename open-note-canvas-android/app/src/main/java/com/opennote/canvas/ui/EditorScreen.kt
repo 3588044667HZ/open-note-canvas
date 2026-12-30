@@ -924,7 +924,8 @@ private fun PageSidebar(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = "${p.objects.size} obj" + if (!p.backgroundAssetId.isNullOrBlank()) " · bg" else "",
+                            text = "${if (p.id == app.openPageId) app.currentPage?.objects?.size ?: p.objects.size else p.objects.size} obj" +
+                                if (!p.backgroundAssetId.isNullOrBlank()) " · bg" else "",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

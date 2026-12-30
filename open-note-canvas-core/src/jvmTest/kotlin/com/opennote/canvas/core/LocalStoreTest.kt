@@ -235,4 +235,91 @@ class LocalStoreTest {
             File(dir).deleteRecursively()
         }
     }
+    @Test
+    fun directBlockOpsAndClockCacheMaintainLww() {
+        val store = newTestStore()
+        val kept = CanvasObject("keep", ObjectKind.TEXT, payloadJson = """{"text":"keep"}""", revision = Revision(5, "android-1"))
+        store.upsertTree(
+            CanvasNotebook(
+                id = "nb-d",
+                title = "Direct",
+                sections = listOf(
+                    CanvasSection(
+                        id = "sec-d",
+                        canvasId = "nb-d",
+                        title = "S",
+                        pages = listOf(CanvasPage(id = "p-d", sectionId = "sec-d", title = "P", objects = listOf(kept))),
+                    )
+                ),
+            )
+        )
+        store.invalidateClock()
+        assertEquals(6L, store.nextClock("nb-d"))
+        assertEquals(7L, store.nextClock("nb-d"))
+
+        val stroke = CanvasObject(
+            "o-new",
+            ObjectKind.STROKE,
+            z = "2",
+            payloadJson = """{"points":[[1,2],[3,4]],"color":1,"width":2}""",
+            revision = Revision(8, "android-1"),
+        )
+        val put = CanvasOp(
+            "c-new", "nb-d", "p-d", OpType.PUT_BLOCK, 8,
+            OpPayloads.putBlock(stroke, "p-d"),
+        )
+        store.enqueue(put)
+        assertTrue(store.applyCanvasOp(put, "android-1"))
+        assertTrue(store.isClientOpApplied("c-new"))
+        assertEquals(setOf("keep", "o-new"), store.listBlocks("p-d").map { it.id }.toSet())
+
+        // Direct path still enforces LWW: an older update for the same id is ignored.
+        val stale = stroke.copy(payloadJson = """{"stale":true}""", revision = Revision(7, "android-9"))
+        val staleOp = CanvasOp(
+            "c-stale", "nb-d", "p-d", OpType.PUT_BLOCK, 7,
+            OpPayloads.putBlock(stale, "p-d"),
+        )
+        store.enqueue(staleOp)
+        assertFalse(store.applyCanvasOp(staleOp, "android-9"))
+        assertEquals(stroke.payloadJson, store.getBlock("o-new")?.payloadJson)
+
+        // Delete op via the direct path: stale delete ignored, newer delete tombstones.
+        val staleDelete = CanvasOp(
+            "c-del-stale", "nb-d", "p-d", OpType.DELETE_BLOCK, 6,
+            OpPayloads.deleteBlock("o-new", "p-d", clock = 6, deviceId = "android-9"),
+        )
+        store.enqueue(staleDelete)
+        assertFalse(store.applyCanvasOp(staleDelete, "android-9"))
+        assertFalse(store.getBlock("o-new")!!.deleted)
+
+        val delete = CanvasOp(
+            "c-del", "nb-d", "p-d", OpType.DELETE_BLOCK, 9,
+            OpPayloads.deleteBlock("o-new", "p-d", clock = 9, deviceId = "android-1"),
+        )
+        store.enqueue(delete)
+        assertTrue(store.applyCanvasOp(delete, "android-1"))
+        assertTrue(store.getBlock("o-new")!!.deleted)
+
+        // Server direct apply advances/refreshes the clock cache; the next local clock must win.
+        val remote = CanvasObject(
+            "remote-new",
+            ObjectKind.STROKE,
+            revision = Revision(100, "desktop-1"),
+            payloadJson = """{"points":[[0,0],[1,1]],"color":1,"width":2}""",
+        )
+        val serverOp = ServerOp(
+            seq = 1,
+            deviceId = "desktop-1",
+            type = OpType.PUT_BLOCK,
+            payloadJson = OpPayloads.putBlock(remote, "p-d"),
+            canvasId = "nb-d",
+            pageId = "p-d",
+            clientOpId = "remote-c1",
+            clock = 100,
+        )
+        assertTrue(store.applyServerOp(serverOp))
+        assertTrue(store.nextClock("nb-d") > 100L)
+        assertEquals(setOf("keep", "o-new", "remote-new"), store.listBlocks("p-d").map { it.id }.toSet())
+    }
+
 }

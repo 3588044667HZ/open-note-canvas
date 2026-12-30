@@ -70,7 +70,9 @@ data class PdfReaderUiState(
     val annotationsLoaded: Boolean = false,
     val shaMismatch: Boolean = false,
     val tool: PdfReaderTool = PdfReaderTool.HIGHLIGHT,
+    val lastTool: PdfReaderTool = PdfReaderTool.HIGHLIGHT,
     val color: String = PdfAnnotationPalette.DEFAULT_COLOR,
+    val strokeWidth: Float = PdfStrokeWidths.DEFAULT,
     val panelOpen: Boolean = false,
     val textLayerStatus: TextLayerStatus = TextLayerStatus.LOADING,
     val textFragments: List<TextFragment> = emptyList(),
@@ -539,12 +541,28 @@ class PdfReaderState(
     // ---------- tools / palette / panel ----------
 
     fun setTool(tool: PdfReaderTool) {
-        update { it.copy(tool = tool) }
+        update {
+            if (tool == PdfReaderTool.PAN || tool == PdfReaderTool.ERASER) it.copy(tool = tool)
+            else it.copy(tool = tool, lastTool = tool)
+        }
+    }
+
+    /** Top-bar eye/pen toggle: reading mode uses Pan, annotation mode restores the last tool. */
+    fun toggleReadingMode() {
+        update {
+            if (it.tool == PdfReaderTool.PAN) it.copy(tool = it.lastTool)
+            else it.copy(tool = PdfReaderTool.PAN)
+        }
     }
 
     fun setColor(hex: String) {
         val clean = hex.trim().uppercase()
         if (PdfAnnotationPalette.isValid(clean)) update { it.copy(color = clean) }
+    }
+
+    fun setStrokeWidth(width: Float) {
+        val clean = PdfStrokeWidths.clamp(width)
+        update { it.copy(strokeWidth = clean) }
     }
 
     fun setPanelOpen(open: Boolean) {
@@ -840,6 +858,7 @@ class PdfReaderState(
             return
         }
         val color = ui.color
+        val width = ui.strokeWidth.toDouble()
         update { it.copy(annotationOpBusy = true) }
         scope.launch {
             try {
@@ -872,7 +891,7 @@ class PdfReaderState(
                     color = color,
                     opacity = if (kind == AnnotationKinds.HIGHLIGHT) PdfAnnotationDefaults.HIGHLIGHT_OPACITY
                     else PdfAnnotationDefaults.OPACITY,
-                    width = PdfAnnotationDefaults.WIDTH,
+                    width = width,
                 )
             } finally {
                 if (!closed) update { it.copy(annotationOpBusy = false) }
@@ -893,6 +912,7 @@ class PdfReaderState(
             return
         }
         val color = ui.color
+        val width = ui.strokeWidth.toDouble()
         update { it.copy(annotationOpBusy = true) }
         scope.launch {
             try {
@@ -904,7 +924,7 @@ class PdfReaderState(
                     note = "",
                     color = color,
                     opacity = PdfAnnotationDefaults.OPACITY,
-                    width = PdfAnnotationDefaults.WIDTH,
+                    width = width,
                 )
             } finally {
                 if (!closed) update { it.copy(annotationOpBusy = false) }

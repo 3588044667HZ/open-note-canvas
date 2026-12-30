@@ -275,7 +275,7 @@ class CanvasRepository(
     suspend fun sync(canvasId: String): SyncResult = syncEngine.syncOnce(canvasId)
 
     suspend fun syncAll(): List<SyncResult> {
-        val canvasIds = store.materialize(null).notebooks.filter { !it.deleted }.map { it.id }
+        val canvasIds = store.listCanvasIds()
         return canvasIds.map { syncEngine.syncOnce(it) }
     }
 }

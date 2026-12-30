@@ -101,6 +101,12 @@ object Bi {
     const val BRUSH: String = "\uF1D8" // bi-brush
     const val BRUSH_FILL: String = "\uF1D7" // bi-brush-fill
     const val HIGHLIGHTER: String = "\uF7F8" // bi-highlighter
+    const val TYPE_STRIKETHROUGH: String = "\uF5F5" // bi-type-strikethrough
+    const val BOOKMARK_FILL: String = "\uF199" // bi-bookmark-fill
+    const val GRID: String = "\uF3FC" // bi-grid
+    const val THREE_DOTS_VERTICAL: String = "\uF5D3" // bi-three-dots-vertical
+    const val EYE: String = "\uF341" // bi-eye
+    const val CIRCLE_FILL: String = "\uF287" // bi-circle-fill
     const val INPUT_CURSOR: String = "\uF436" // bi-input-cursor
     const val INPUT_CURSOR_TEXT: String = "\uF435" // bi-input-cursor-text
     const val TEXTAREA: String = "\uF5CC" // bi-textarea

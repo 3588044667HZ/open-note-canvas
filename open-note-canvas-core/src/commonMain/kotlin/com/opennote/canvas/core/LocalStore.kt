@@ -2,6 +2,7 @@ package com.opennote.canvas.core
 
 import app.cash.sqldelight.db.SqlDriver
 import com.opennote.canvas.core.db.CanvasDatabase
+import kotlinx.serialization.json.JsonObject
 
 /**
  * SQLDelight-backed local store. Tables: canvases, sections, pages, blocks, assets,
@@ -13,6 +14,8 @@ class LocalStore private constructor(
     constructor(driver: SqlDriver) : this(CanvasDatabase(driver))
 
     private val q get() = database.canvasQueries
+    private val clockLock = Any()
+    private val maxClockCache = HashMap<String, Long>()
 
     // ---------------------------------------------------------------- outbox
 
@@ -165,6 +168,45 @@ class LocalStore private constructor(
 
     fun getCanvas(canvasId: String): CanvasNotebook? =
         materialize(canvasId).notebook(canvasId)
+
+    /** Lightweight existence checks used by tree merge / direct block writes. */
+    fun canvasExists(canvasId: String): Boolean =
+        q.selectCanvasById(canvasId) { id, _, _, _, _, _ -> id }.executeAsOneOrNull() != null
+
+    fun sectionExists(sectionId: String): Boolean =
+        q.selectSectionById(sectionId) { id, _, _, _, _, _, _ -> id }.executeAsOneOrNull() != null
+
+    fun pageExists(pageId: String): Boolean =
+        q.selectPageById(pageId) { id, _, _, _, _, _, _, _, _, _ -> id }.executeAsOneOrNull() != null
+
+    /** Non-deleted canvas ids without loading pages/objects. */
+    fun listCanvasIds(): List<String> = q.selectActiveCanvasIds().executeAsList()
+
+    /** Highest revision clock in one canvas (direct SQL, avoids materializing the canvas). */
+    fun maxClock(canvasId: String): Long = q.maxClockByCanvas(canvasId).executeAsOne()
+
+    /**
+     * Monotonic next clock for [canvasId]. The high-water mark is cached in memory and advanced
+     * on each allocation, so drawing a stroke does not rescan every block row in the canvas.
+     */
+    fun nextClock(canvasId: String): Long = synchronized(clockLock) {
+        val current = maxClockCache[canvasId] ?: maxClock(canvasId).also { maxClockCache[canvasId] = it }
+        val next = current + 1L
+        maxClockCache[canvasId] = next
+        next
+    }
+
+    fun noteClock(canvasId: String, clock: Long) {
+        if (canvasId.isEmpty() || clock <= 0L) return
+        synchronized(clockLock) {
+            val current = maxClockCache[canvasId] ?: return
+            if (clock > current) maxClockCache[canvasId] = clock
+        }
+    }
+
+    fun invalidateClock() {
+        synchronized(clockLock) { maxClockCache.clear() }
+    }
 
     fun listSections(canvasId: String): List<CanvasSection> {
         val nb = getCanvas(canvasId) ?: return emptyList()
@@ -420,6 +462,7 @@ class LocalStore private constructor(
 
     /** Persists every canvas/section/page/block in [state] (upserts only, no physical deletes). */
     fun saveState(state: MaterializedState) {
+        invalidateClock()
         database.transaction {
             for (nb in state.notebooks) {
                 upsertCanvas(nb)
@@ -435,6 +478,7 @@ class LocalStore private constructor(
 
     /** Upserts a full notebook tree (convenience for tree API refresh). */
     fun upsertTree(notebook: CanvasNotebook) {
+        invalidateClock()
         upsertCanvas(notebook)
         for (sec in notebook.sections) {
             upsertSection(sec)
@@ -450,6 +494,19 @@ class LocalStore private constructor(
      */
     fun applyCanvasOp(op: CanvasOp, deviceId: String = ""): Boolean {
         if (op.clientOpId.isNotEmpty() && isClientOpApplied(op.clientOpId)) return false
+        val payload = OpPayloads.parse(op.payloadJson)
+        val direct = applyBlockOpDirect(
+            type = op.type,
+            payload = payload,
+            pageId = op.pageId,
+            clock = op.clock,
+            deviceId = deviceId,
+        )
+        if (direct != null) {
+            if (op.canvasId.isNotEmpty()) noteClock(op.canvasId, op.clock)
+            markApplied(seq = null, clientOpId = op.clientOpId)
+            return direct
+        }
         val state = materialize(op.canvasId.takeIf { it.isNotEmpty() })
         val after = StateReducer.apply(state, op, deviceId)
         val changed = after.notebooks != state.notebooks
@@ -471,6 +528,20 @@ class LocalStore private constructor(
             removeOutbox(cid)
             return false
         }
+        val payload = OpPayloads.parse(op.payloadJson)
+        val direct = applyBlockOpDirect(
+            type = op.type,
+            payload = payload,
+            pageId = op.pageId,
+            clock = op.clock,
+            deviceId = op.deviceId,
+        )
+        if (direct != null) {
+            (op.canvasId ?: "").takeIf { it.isNotEmpty() }?.let { invalidateClock() }
+            markApplied(op.seq.takeIf { it > 0 }, cid.ifEmpty { null })
+            if (cid.isNotEmpty()) removeOutbox(cid)
+            return direct
+        }
         val canvasId = op.canvasId?.takeIf { it.isNotEmpty() }
         val state = materialize(canvasId)
         val after = StateReducer.apply(state, op)
@@ -480,6 +551,82 @@ class LocalStore private constructor(
         if (cid.isNotEmpty()) removeOutbox(cid)
         return changed
     }
+
+    /**
+     * Fast path for the hot single-object ops (`put_block` / `delete_block`): upserts only the
+     * affected block row instead of materializing the whole canvas and rewriting every object.
+     * Returns null when the op cannot be applied safely in isolation (missing page, block moved
+     * across pages, malformed payload), so the caller falls back to the full reducer.
+     */
+    private fun applyBlockOpDirect(
+        type: String,
+        payload: JsonObject,
+        pageId: String?,
+        clock: Long,
+        deviceId: String,
+    ): Boolean? {
+        return when (type.trim().lowercase()) {
+            OpType.PUT_BLOCK, OpType.UPSERT_BLOCK, OpType.PUT_OBJECT, OpType.SAVE_OBJECT -> {
+                val objEl = payload["object"] as? JsonObject ?: payload
+                val incoming = runCatching {
+                    CanvasJson.decodeFromJsonElement(CanvasObject.serializer(), objEl)
+                }.getOrNull() ?: return null
+                val pid = pageId ?: payload.str("pageId") ?: return null
+                val existing = getBlock(incoming.id)
+                if (existing == null) {
+                    if (!pageExists(pid)) return null
+                    storeBlock(pid, incoming)
+                    true
+                } else {
+                    if (blockPageId(incoming.id) != pid) return null
+                    val winner = LwwResolver.resolve(existing, incoming)
+                    if (winner == existing) false
+                    else {
+                        storeBlock(pid, winner)
+                        true
+                    }
+                }
+            }
+            OpType.DELETE_BLOCK, OpType.DELETE_OBJECT -> {
+                val id = payload.str("id") ?: payload.str("blockId") ?: payload.str("objectId") ?: return null
+                val pid = pageId ?: payload.str("pageId") ?: return null
+                val rev = directRevision(payload, clock, deviceId)
+                val existing = getBlock(id)
+                if (existing == null) {
+                    if (!pageExists(pid)) return null
+                    val kind = payload.str("kind")?.let { ObjectKind.fromWire(it) } ?: ObjectKind.TEXT
+                    storeBlock(pid, CanvasObject(id = id, kind = kind, revision = rev, deleted = true))
+                    true
+                } else {
+                    if (blockPageId(id) != pid) return null
+                    if (!shouldApplyDirect(rev, existing.revision)) false
+                    else {
+                        storeBlock(pid, existing.copy(deleted = true, revision = rev))
+                        true
+                    }
+                }
+            }
+            else -> null
+        }
+    }
+
+    private fun blockPageId(id: String): String? =
+        q.selectBlockById(id) { _, pageId, _, _, _, _, _, _, _, _, _, _ -> pageId }.executeAsOneOrNull()
+
+    private fun directRevision(payload: JsonObject, clock: Long, deviceId: String): Revision {
+        val rev = payload["rev"] as? JsonObject
+        if (rev != null) {
+            val c = rev.long("clock")?.takeIf { it > 0L } ?: clock
+            val d = rev.str("deviceId")?.takeIf { it.isNotEmpty() } ?: deviceId
+            return Revision(c, d)
+        }
+        return Revision(clock, deviceId)
+    }
+
+    private fun shouldApplyDirect(incoming: Revision, existing: Revision): Boolean =
+        LwwResolver.wins(incoming, existing) ||
+            existing == Revision() ||
+            (existing.clock == 0L && existing.deviceId.isEmpty())
 
     private data class SectionRow(
         val id: String,

@@ -77,6 +77,9 @@ data class TextRequest(val x: Float, val y: Float, val kind: ObjectKind)
 
 data class PdfImport(val file: File, val bytes: ByteArray, val mime: String, val pageCount: Int)
 
+private const val EDITOR_POLL_MS = 30_000L
+private const val ACTIVE_EDIT_QUIET_MS = 8_000L
+
 private data class RenderedPdfPageFile(val file: File, val width: Int, val height: Int)
 
 private data class RenderedPdfSet(val totalPages: Int, val pages: List<RenderedPdfPageFile>)
@@ -171,6 +174,8 @@ class AppState(context: Context) {
 
     private var pollJob: Job? = null
     private var disposed = false
+    private var foreground = true
+    private var lastLocalEditAt = 0L
 
     init {
         loadSessionState()
@@ -296,18 +301,34 @@ class AppState(context: Context) {
 
     private fun startPolling() {
         pollJob?.cancel()
+        if (!foreground) {
+            pollJob = null
+            return
+        }
         pollJob = scope.launch {
             while (isActive && !disposed) {
-                delay(SyncProtocol.DEFAULT_POLL_MS)
-                if (paired && repo != null && !syncing) syncNow()
+                val editing = openPageId != null
+                delay(if (editing) EDITOR_POLL_MS else SyncProtocol.DEFAULT_POLL_MS)
+                if (!foreground || !paired || repo == null || syncing) continue
+                // Defer the network sync tick while the user is actively drawing/writing.
+                if (editing && System.currentTimeMillis() - lastLocalEditAt < ACTIVE_EDIT_QUIET_MS) continue
+                syncNow()
             }
         }
     }
 
     fun onResume() {
+        foreground = true
         if (!paired) return
         refreshLocal()
+        startPolling()
         if (!syncing) syncNow()
+    }
+
+    fun onPause() {
+        foreground = false
+        pollJob?.cancel()
+        pollJob = null
     }
 
     fun syncNow(showMessage: Boolean = false) {
@@ -341,7 +362,11 @@ class AppState(context: Context) {
             } else {
                 syncStatus = "Offline / sync failed: ${summary.error ?: "unknown"}"
             }
-            refreshLocal()
+            if (openPageId != null && summary.applied == 0) {
+                refreshEditorPage(localEdit = false)
+            } else {
+                refreshLocal()
+            }
             if (showMessage) {
                 message = if (summary.ok) {
                     "Sync OK: pushed ${summary.pushed}, pulled ${summary.pulled} (seq ${summary.cursor})"
@@ -355,22 +380,26 @@ class AppState(context: Context) {
 
     /** Adds server tree items that are not yet known locally; never clobbers local state. */
     private fun mergeRemoteTree(remote: List<CanvasNotebook>) {
-        val state = store.materialize(null)
+        var added = false
         for (nb in remote) {
-            if (store.getCanvas(nb.id) == null) {
+            if (!store.canvasExists(nb.id)) {
                 store.upsertCanvas(nb.copy(sections = emptyList()))
+                added = true
             }
             for (sec in nb.sections) {
-                if (state.section(sec.id) == null) {
+                if (!store.sectionExists(sec.id)) {
                     store.upsertSection(sec.copy(pages = emptyList()))
+                    added = true
                 }
                 for (page in sec.pages) {
-                    if (store.getPage(page.id) == null) {
+                    if (!store.pageExists(page.id)) {
                         store.upsertPage(page.copy(objects = emptyList()), saveObjects = false)
+                        added = true
                     }
                 }
             }
         }
+        if (added) store.invalidateClock()
     }
 
     private suspend fun uploadPendingAssets(r: CanvasRepository) {
@@ -394,8 +423,10 @@ class AppState(context: Context) {
     // -------------------------------------------------------------- local state
 
     fun refreshLocal() {
-        tree = runCatching { store.listTree() }.getOrDefault(emptyList())
-        pendingCount = runCatching { store.pendingCount() }.getOrDefault(0L)
+        val nextTree = runCatching { store.listTree() }.getOrDefault(emptyList())
+        if (nextTree != tree) tree = nextTree
+        val nextPending = runCatching { store.pendingCount() }.getOrDefault(0L)
+        if (nextPending != pendingCount) pendingCount = nextPending
         lastSyncAt = session.lastSyncAt
         val pid = openPageId
         if (pid != null) {
@@ -408,7 +439,7 @@ class AppState(context: Context) {
                 selectedObjectId = null
             } else {
                 val visible = page.copy(objects = sortObjectsByZ(page.objects.filter { !it.deleted }))
-                currentPage = visible
+                if (visible != currentPage) currentPage = visible
                 if (selectedObjectId != null && visible.objects.none { it.id == selectedObjectId }) {
                     selectedObjectId = null
                 }
@@ -420,6 +451,76 @@ class AppState(context: Context) {
             }
         }
         if (paired) deviceId = session.deviceId
+    }
+
+    /**
+     * Lightweight refresh after a local editor mutation: reloads only the open page and pending
+     * count instead of materializing the entire notebook tree (critical for large free-canvas
+     * pages where every stroke used to trigger a full DB scan + JSON decode).
+     */
+    private fun refreshEditorPage(localEdit: Boolean = true) {
+        if (localEdit) lastLocalEditAt = System.currentTimeMillis()
+        val nextPending = runCatching { store.pendingCount() }.getOrDefault(0L)
+        if (nextPending != pendingCount) pendingCount = nextPending
+        val pid = openPageId
+        if (pid == null) {
+            refreshLocal()
+            return
+        }
+        val page = runCatching { store.getPage(pid) }.getOrNull()
+        if (page == null || page.deleted) {
+            openPageId = null
+            openNotebookId = null
+            openSectionId = null
+            currentPage = null
+            selectedObjectId = null
+            return
+        }
+        val visible = page.copy(objects = sortObjectsByZ(page.objects.filter { !it.deleted }))
+        if (visible != currentPage) currentPage = visible
+        if (selectedObjectId != null && visible.objects.none { it.id == selectedObjectId }) {
+            selectedObjectId = null
+        }
+        val shas = buildList {
+            visible.backgroundAssetId?.let { add(it) }
+            visible.objects.forEach { o -> o.asset?.sha256?.let { add(it) } }
+        }.distinct()
+        for (sha in shas) ensureAsset(sha)
+        if (paired) deviceId = session.deviceId
+    }
+
+    private fun syncPendingCount() {
+        val next = runCatching { store.pendingCount() }.getOrDefault(pendingCount)
+        if (next != pendingCount) pendingCount = next
+    }
+
+    /**
+     * In-memory editor update for a saved object: keeps the canvas responsive on large pages
+     * without re-reading every block row from SQLite after each stroke/edit.
+     */
+    private fun applyLocalUpsert(saved: CanvasObject) {
+        val page = currentPage ?: return
+        val index = page.objects.indexOfFirst { it.id == saved.id }
+        val next = if (index >= 0) {
+            ArrayList(page.objects).also { it[index] = saved }
+        } else {
+            page.objects + saved
+        }
+        currentPage = page.copy(objects = next.filter { !it.deleted })
+        lastLocalEditAt = System.currentTimeMillis()
+        syncPendingCount()
+        saved.asset?.sha256?.let { ensureAsset(it) }
+        if (selectedObjectId != null && currentPage?.objects?.none { it.id == selectedObjectId } == true) {
+            selectedObjectId = null
+        }
+    }
+
+    private fun applyLocalDelete(objectId: String) {
+        val page = currentPage ?: return
+        currentPage = page.copy(objects = page.objects.filterNot { it.id == objectId })
+        if (selectedObjectId == objectId) selectedObjectId = null
+        lastLocalEditAt = System.currentTimeMillis()
+        syncPendingCount()
     }
 
     private fun nextOrderKey(): String =
@@ -639,8 +740,7 @@ class AppState(context: Context) {
             payloadJson = payload,
             revision = Revision(),
         )
-        r.saveObject(page.id, obj, canvasId)
-        refreshLocal()
+        applyLocalUpsert(r.saveObject(page.id, obj, canvasId))
     }
 
     fun addShape(x1: Float, y1: Float, x2: Float, y2: Float, shape: String, color: Long, width: Float) {
@@ -665,8 +765,7 @@ class AppState(context: Context) {
             payloadJson = payload,
             revision = Revision(),
         )
-        r.saveObject(page.id, obj, canvasId)
-        refreshLocal()
+        applyLocalUpsert(r.saveObject(page.id, obj, canvasId))
     }
 
     fun confirmText(req: TextRequest, text: String, style: TextPayload = TextPayload()) {
@@ -701,8 +800,7 @@ class AppState(context: Context) {
                 revision = Revision(),
             )
         }
-        r.saveObject(page.id, obj, canvasId)
-        refreshLocal()
+        applyLocalUpsert(r.saveObject(page.id, obj, canvasId))
     }
 
     fun addTable(x: Float, y: Float) {
@@ -711,7 +809,7 @@ class AppState(context: Context) {
         val r = repo ?: return
         val obj = defaultTable(x, y).copy(z = nextZ(page))
         val saved = r.saveObject(page.id, obj, canvasId)
-        refreshLocal()
+        applyLocalUpsert(saved)
         selectObject(saved.id)
     }
 
@@ -721,7 +819,7 @@ class AppState(context: Context) {
         val r = repo ?: return
         val obj = defaultList(x, y).copy(z = nextZ(page))
         val saved = r.saveObject(page.id, obj, canvasId)
-        refreshLocal()
+        applyLocalUpsert(saved)
         selectObject(saved.id)
     }
 
@@ -731,7 +829,7 @@ class AppState(context: Context) {
         val r = repo ?: return
         val obj = defaultChecklist(x, y).copy(z = nextZ(page))
         val saved = r.saveObject(page.id, obj, canvasId)
-        refreshLocal()
+        applyLocalUpsert(saved)
         selectObject(saved.id)
     }
 
@@ -754,8 +852,7 @@ class AppState(context: Context) {
         } else {
             obj.copy(rect = movedRect, revision = rev)
         }
-        r.saveObject(pageId, newObj, canvasId)
-        refreshLocal()
+        applyLocalUpsert(r.saveObject(pageId, newObj, canvasId))
     }
 
     fun updateTable(obj: CanvasObject, table: TablePayload) {
@@ -770,8 +867,7 @@ class AppState(context: Context) {
             rect = rect,
             revision = Revision(clock, r.deviceId),
         )
-        r.saveObject(page.id, newObj, canvasId)
-        refreshLocal()
+        applyLocalUpsert(r.saveObject(page.id, newObj, canvasId))
     }
 
     fun updateList(obj: CanvasObject, list: ListPayload) {
@@ -784,8 +880,7 @@ class AppState(context: Context) {
             payloadJson = InkCodec.listToJson(norm),
             revision = Revision(clock, r.deviceId),
         )
-        r.saveObject(page.id, newObj, canvasId)
-        refreshLocal()
+        applyLocalUpsert(r.saveObject(page.id, newObj, canvasId))
     }
 
     fun updateText(obj: CanvasObject, payload: TextPayload) {
@@ -797,8 +892,7 @@ class AppState(context: Context) {
             payloadJson = InkCodec.textToJson(payload),
             revision = Revision(clock, r.deviceId),
         )
-        r.saveObject(page.id, newObj, canvasId)
-        refreshLocal()
+        applyLocalUpsert(r.saveObject(page.id, newObj, canvasId))
     }
 
     fun deleteObject(objectId: String) {
@@ -807,8 +901,7 @@ class AppState(context: Context) {
         val r = repo ?: return
         val obj = page.objects.firstOrNull { it.id == objectId } ?: return
         r.deleteObject(page.id, obj, canvasId)
-        if (selectedObjectId == objectId) selectedObjectId = null
-        refreshLocal()
+        applyLocalDelete(objectId)
     }
 
     // ------------------------------------------------------------------ assets

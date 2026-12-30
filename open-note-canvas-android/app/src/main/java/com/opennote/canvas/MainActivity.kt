@@ -40,6 +40,11 @@ class MainActivity : ComponentActivity() {
         if (::appState.isInitialized) appState.onResume()
     }
 
+    override fun onPause() {
+        if (::appState.isInitialized) appState.onPause()
+        super.onPause()
+    }
+
     override fun onDestroy() {
         if (::appState.isInitialized) appState.dispose()
         super.onDestroy()

@@ -249,4 +249,19 @@ class PdfAnnotationsTest {
         val sorted = PdfAnnotationInfo.sort(listOf(highlight, bookmark, ink, note))
         assertEquals(listOf("an3", "an2", "an1", "an4"), sorted.map { it.id })
     }
+
+    @Test
+    fun strokeWidthPresetsClampAndFormatLabels() {
+        assertEquals(listOf(1.5f, 2.5f, 4f, 6f), PdfStrokeWidths.PRESETS)
+        assertEquals(2.5f, PdfStrokeWidths.DEFAULT, 1e-6f)
+        assertEquals(PdfStrokeWidths.MIN, PdfStrokeWidths.clamp(-3f), 1e-6f)
+        assertEquals(PdfStrokeWidths.MAX, PdfStrokeWidths.clamp(99f), 1e-6f)
+        assertEquals(2.5f, PdfStrokeWidths.clamp(Float.NaN), 1e-6f)
+        assertEquals(3.25f, PdfStrokeWidths.clamp(3.25f), 1e-6f)
+        assertEquals("1.5", PdfStrokeWidths.label(1.5f))
+        assertEquals("2.5", PdfStrokeWidths.label(2.5f))
+        assertEquals("4", PdfStrokeWidths.label(4f))
+        assertEquals("8", PdfStrokeWidths.label(99f))
+        assertEquals("1", PdfStrokeWidths.label(0f))
+    }
 }

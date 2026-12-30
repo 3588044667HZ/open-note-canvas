@@ -474,3 +474,62 @@ Cloud Library 的 `.pptx` 现在可点击名称 / **Preview** 进入离线 PPTX 
 - APK `app/build/outputs/apk/debug/app-debug.apk`：31,482,218 字节（约 30.02 MiB），2026-12-21 18:49:48。
 - 单测 193 项全部通过（0 failed / 0 skipped）：原 128 项（`DocxMathTest` 19 + `PdfAnnotationsTest` 9 + `PdfAnnotationUxTest` 9 + `PdfExportJvmTest` 3 + `PdfExportTest` 5 + `PdfFullscreenTest` 9 + `PdfNavigationTest` 12 + `PdfNotebookImportTest` 12 + `PreviewFullscreenTest` 4 + `RecentStoreTest` 18 + `UnifiedNoteSearchTest` 20 + `CloudPptxPreviewTest` 8）全过 + 新增 `MarkdownEditTest` 41 + `MarkdownEditorStateTest` 24。
 - 未做模拟器/真机交互验证（模拟器仍不稳定）：编辑器 UI、全屏系统栏隐藏/恢复、BasicTextField 选区/滚动、对话框与真实服务端 create/replace/409 流程由编译、纯逻辑与状态机单测覆盖；首次真机使用建议核对工具栏光标、未保存确认与冲突重载提示。
+
+## PDF Reader 界面交互优化（参考云记布局，2026-12-28）
+
+**改动**
+
+- `ui/PdfReaderChrome.kt`（新增）：PDF Reader 新 chrome。`ReaderTopBar` 改为主题色紧凑图标顶栏（返回 / 缩略图 / 书签 / 编辑页面；宽屏显示文件名；右侧阅读模式眼睛、标注模式笔、全屏、更多菜单），导出 PDF、打开为笔记、下载原文件、缩放/Fit 收纳到溢出菜单；`ReaderToolBar` 改为单行横向滚动工具栏（撤销/重做 / 6 个标注工具图标 / 5 个颜色圆点 / 4 个笔宽示意）；新增页内浮层：右上角 `< 当前页 / 总页数 >` 翻页胶囊（点数字打开缩略图）、右侧可折叠笔宽面板（1.5/2.5/4/6 pt，彩色笔图标 + 数值）、右下缩放胶囊、左下 `n of N` 页数、底部居中短暂操作提示 chip。
+- `ui/PdfAnnotationReader.kt`（修改）：装配上述顶栏、工具栏与页内浮层，移除原 4 行文字按钮栏与固定底部提示行；通知/加载条保留；全屏浮层改为图标胶囊（退出全屏 + 阅读模式；底部翻页/大纲）。
+- `library/PdfAnnotations.kt`（修改）：新增 `PdfStrokeWidths`（预设 1.5/2.5/4/6 pt、MIN 1 / MAX 8 / DEFAULT 2.5、clamp/label）。
+- `library/PdfReaderState.kt`（修改）：`PdfReaderUiState` 新增 `lastTool`、`strokeWidth`；`setTool` 记录最后的标注工具；新增 `toggleReadingMode()`（Pan ↔ 最近标注工具）、`setStrokeWidth()`；Pen 墨迹与文本标注保存使用当前 `strokeWidth`，实时墨迹预览同步。
+- `ui/BootstrapIcons.kt`（修改）：补充 `TYPE_STRIKETHROUGH`、`BOOKMARK_FILL`、`GRID`、`THREE_DOTS_VERTICAL`、`EYE`、`CIRCLE_FILL` 图标码点。
+- `app/src/test/.../PdfAnnotationsTest.kt`（修改）：新增 `strokeWidthPresetsClampAndFormatLabels`。
+
+**验证（2026-12-28）**
+
+- `:app:testDebugUnitTest :app:assembleDebug --no-daemon`：BUILD SUCCESSFUL；单测 **355 项，0 failed / 0 errors / 0 skipped**。
+- APK：`app/build/outputs/apk/debug/app-debug.apk`，52,269,268 字节，2026-12-28 20:45（最新构建以实际输出为准）。
+- 未在真机/模拟器截图验收（当前无连接设备）；布局、触控热区、状态栏着色与浮层遮挡需在设备上确认。
+
+## 自由画布长时间运行 CPU 发热优化（2026-12-30）
+
+**问题定位**
+
+- 每次落笔/图形提交在 core 热路径做 O(全部对象) 重活：`Repository.saveObject` → `nextClock` 调 `store.materialize(canvasId)`（加载并解码整个画布所有页面/对象）；`LocalStore.applyCanvasOp` 对 `put_block` 仍再次 `materialize` + `StateReducer` + `saveState`（重写画布全部对象）；随后 Android `AppState.refreshLocal()` 又 `listTree()`（materialize 整个数据库）+ `getPage()`。长画布下每笔都接近全库扫描/重写，越画越热。
+- `CanvasView` 每帧对每个对象调用 `InkCodec.strokeOf/shapeOf/...` 重新解析 payload JSON，平移/缩放/实时笔迹时对数千条笔迹每帧重复解析并分配 `Path`/`Paint`；每 10 秒轮询还会触发一次整页重绘。
+- 同步轮询未区分前后台/编辑态：后台仍每 10s 唤醒；每次 `syncNow` 还通过 `store.materialize(null)` + 逐 notebook `getCanvas()`（内部再次 materialize）合并远端树并全量刷新 tree。
+
+**修复**
+
+- core `LocalStore`：新增 `maxClockByCanvas` / `selectActiveCanvasIds` SQL；`LocalStore.maxClock/nextClock` 内存高水位缓存（远端直写/全量保存时失效），`SyncEngine.nextClock` 改用之；`applyCanvasOp/applyServerOp` 对 `put_block/upsert_block/put_object/save_object/delete_block/delete_object` 增加按行直写快路径（保持 LWW/idempotency/outbox 语义，缺失页面或跨页等回退完整 reducer）；`Repository.syncAll` 改用 `listCanvasIds()`；新增 `canvasExists/sectionExists/pageExists`。
+- Android `AppState`：新增 `refreshEditorPage()` 仅重载当前页 + pending 数；落笔/图形/文字/表格/列表/移动/编辑/删除改为 `applyLocalUpsert/applyLocalDelete` 直接内存更新 `currentPage`（不再每次 stroke 扫描整库）；`mergeRemoteTree` 用存在性查询替代多次 materialize；同步成功后编辑态且无远端应用变更时只做轻量刷新；`refreshLocal` 仅在数据实际变化时写 Compose state。
+- Android 轮询/生命周期：`MainActivity.onPause` → `AppState.onPause()` 取消轮询；`onResume` 恢复轮询；编辑态轮询降到 30s，且最近 8s 有本地编辑时延后一拍，避免边写边同步抢 CPU。
+- `CanvasView`：新增 `CanvasDrawCache` 按 object id + payloadJson 缓存解码结果（笔迹/形状/便签/文本/列表/表格），仅 payload 变化时重新解析；复用绘制 `Paint`；`EditorScreen` 侧栏当前页对象数读取 `currentPage`。
+- 测试：core `LocalStoreTest` 新增 `directBlockOpsAndClockCacheMaintainLww`（直写 LWW、删除墓碑、clock 缓存与远端时钟推进）；core `jvmTest` **156 项通过**。
+
+**验证（2026-12-30）**
+
+- `open-note-canvas-core` `jvmTest`：BUILD SUCCESSFUL，156 tests / 0 failed。
+- `:app:testDebugUnitTest :app:assembleDebug --no-daemon`：BUILD SUCCESSFUL，Android 单测 **355 项通过**（0 failed / 0 skipped）。
+- APK：`app/build/outputs/apk/debug/app-debug.apk`（以最新构建为准）。
+- 未做真机长时间画布压测；建议在设备上用大页面连续书写/静置观察 CPU 与温度确认。
+
+## 对照云记画布架构的位图缓存（2026-12-30 补充）
+
+**云记反编译代码结论（`H:/yunji-rev/_analysis/jadx/sources/com/jideos/drawpanel`）**
+
+- `DrawPanelV2` 是 `PaperViewGroup`（`FrameLayout` 多层 View），`onFinishInflate` 绑定 `DrawPanelL1V2`、`DrawBgLayer`、`DrawShowLayer`、`DrawTemporaryShowLayer`、`HandWritingShowLayer` 等层；父容器 `PaperViewGroup.onDraw` 为空，不做整体重放（`view/DrawPanelV2.java:1011-1042`、`draw/paper/PaperViewGroup.java:286-287`）。
+- **底图缓存层**：`DrawBgLayer` 持有 buffer / HD / strokes 多组位图结果（`draw/paper/DrawBgLayer.java:69,111-165`）；`onDraw` 只把缓存位图画到 Canvas（`:1011-1050`）。可见区域由 `getWillShowBitmapBlockInfo()` 按 view 可见矩形和 scale 计算（`:792-827`）；刷新按 `ViewStatus` 判断是否需要/能否复用，再启动协程任务 `refreshHD` / `refreshStrokes` / `refreshBuffer`（`:1117-1140,1265-1273`），同一时刻只保留一个在途任务，按 `AddCount/RefreshCount` 合并请求（`:959-967,1085-1100`）。
+- **已完成笔迹增量写入底图**：提交笔迹走 `drawBottomLayer(list, isIncrement, ...)`，`isIncrement=true` 时不清空位图，只用同步 Canvas 把新增对象画到 strokes 位图并 `invalidate`（`:894-917,1566-1600`）；`DrawPaperSubWithStrokeLayer` 用 `drawStrokesToBitmap` 按矩阵把世界坐标映射进位图（`draw/paper/DrawPaperSubWithStrokeLayer.java`）。
+- **实时笔迹独立层**：`DrawPanelL1V2.onDraw` 只画当前正在写的 `Pen` 路径/补充路径以及播放记录，不遍历已完成笔迹（`view/DrawPanelL1V2.java:653-733`）。抬笔后当前路径清空、底图增量更新；`DrawShowLayer` 也只在 `onDraw` 绘制合并后的 `BitmapLoadResult.penBitmap`（`draw/paper/DrawShowLayer.java:439-470`），`HandWritingShowLayer` 作为独立临时层只持有当前动画路径并自行 `invalidate`（`draw/paper/HandWritingShowLayer.java:39,258,364`）。
+- **平移/缩放**：缓存的位图带 `ViewStatus` / `matrixToViewCanvas`，绘制阶段按矩阵缩放平移已有位图；手势中不逐笔重放，稳定后再按新可见块异步刷新清晰结果；`DrawBgLayer.getWillShowBitmapBlockInfo` 在父容器滚动中直接放弃刷新（`:799-801`），避免滚动/手势中抢 CPU。
+- **资源释放**：`DrawBgLayer.onDetachedFromWindow` 取消 `mJobHD/mJobBuffer/mJobStrokes` 并 `recycle` 位图（`:977-1006`）；位图展示/替换/复用都有锁和 status 校验，避免重复分配。
+
+**落到 open-note-canvas Android 的实现**
+
+- 新增 `ui/CanvasBitmapLayer.kt`：把**已完成对象**离屏渲染进视口大小的 ARGB 位图（按当前 scale 映射世界坐标，面积上限 6M 像素，含 4% 视口边距）；Compose `Canvas` 每帧只画这张位图 + 当前 live stroke/live shape + 选中框，不再重放全部对象。
+- 同视口、同资源版本且旧对象引用未变的纯追加修改，走 `tryAppend()` 增量把新增对象直接画进已有位图（对应云记 `isIncrement=true`），不为每笔重新分配/重画整页。
+- 平移/缩放时先按新矩阵拉伸现有位图（立即可见），手势停止 140ms 后后台协程按新视口重渲染；编辑（删除/修改/图片加载）立即后台重渲染，不延迟反馈。
+- 后台渲染使用 `Dispatchers.Default` + generation token；取消时在对象循环里检查并回收未发布位图；`close()` 在 `DisposableEffect(page.id)` 释放。渲染进行中若只追加了新对象，不重启整页渲染，完成后把追加后缀补画进位图。
+- 新增 `CanvasBitmapLayerTest` 覆盖视口覆盖范围、像素密度与面积上限；Android 单测 **357 项通过**，APK 构建成功。

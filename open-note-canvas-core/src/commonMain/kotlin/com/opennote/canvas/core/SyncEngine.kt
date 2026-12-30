@@ -107,7 +107,8 @@ class SyncEngine(
 
     /** Next monotonic local clock for [canvasId] (or whole library when null). */
     fun nextClock(canvasId: String? = null): Long =
-        store.materialize(canvasId?.takeIf { it.isNotEmpty() }).maxClock() + 1L
+        if (canvasId.isNullOrEmpty()) store.materialize(null).maxClock() + 1L
+        else store.nextClock(canvasId)
 
     /** Applies [op] locally and enqueues it in the FIFO outbox. */
     fun enqueueLocalOp(op: CanvasOp): CanvasOp {

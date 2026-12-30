@@ -7,6 +7,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
@@ -16,6 +17,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
@@ -27,6 +29,7 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
@@ -42,8 +45,10 @@ import com.opennote.canvas.core.RectI
 import com.opennote.canvas.data.AssetStore
 import com.opennote.canvas.data.InkCodec
 import com.opennote.canvas.data.InkPoint
+import com.opennote.canvas.data.ListPayload
 import com.opennote.canvas.data.ShapePayload
 import com.opennote.canvas.data.StickyPayload
+import com.opennote.canvas.data.StrokePayload
 import com.opennote.canvas.data.TablePayload
 import com.opennote.canvas.data.TextPayload
 import com.opennote.canvas.data.configureTextPaint
@@ -52,6 +57,8 @@ import com.opennote.canvas.data.drawShape
 import com.opennote.canvas.data.drawTable
 import com.opennote.canvas.data.drawWrappedText
 import com.opennote.canvas.data.highlightColorOf
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.roundToInt
@@ -176,6 +183,209 @@ private data class LiveShape(val start: Offset, val end: Offset, val shape: Stri
 
 private data class DragPreview(val objId: String, val dx: Float, val dy: Float)
 
+private sealed interface CachedDraw {
+    data class Stroke(val payload: StrokePayload) : CachedDraw
+    data class Shape(val payload: ShapePayload) : CachedDraw
+    data class Sticky(val payload: StickyPayload) : CachedDraw
+    data class Text(val payload: TextPayload?, val list: ListPayload?) : CachedDraw
+    data class Table(val payload: TablePayload) : CachedDraw
+}
+
+/**
+ * Decodes each object's payload JSON once per payload revision instead of on every pan/zoom/
+ * live-stroke frame. A large free canvas otherwise re-parsed thousands of stroke point arrays
+ * on each redraw and burned CPU/GC continuously.
+ */
+private class CanvasDrawCache {
+    private val entries = HashMap<String, Pair<String, CachedDraw?>>()
+
+    val size: Int get() = entries.size
+
+    fun get(obj: CanvasObject): CachedDraw? {
+        val hit = entries[obj.id]
+        if (hit != null && hit.first == obj.payloadJson) return hit.second
+        val decoded = when (obj.kind) {
+            ObjectKind.STROKE -> InkCodec.strokeOf(obj.payloadJson)?.let { CachedDraw.Stroke(it) }
+            ObjectKind.SHAPE -> CachedDraw.Shape(InkCodec.shapeOf(obj.payloadJson) ?: ShapePayload())
+            ObjectKind.STICKY -> CachedDraw.Sticky(InkCodec.stickyOf(obj.payloadJson) ?: StickyPayload())
+            ObjectKind.TEXT -> {
+                val list = InkCodec.listOf(obj.payloadJson)
+                if (list != null) CachedDraw.Text(null, list)
+                else CachedDraw.Text(InkCodec.textOf(obj.payloadJson) ?: TextPayload(), null)
+            }
+            ObjectKind.TABLE -> CachedDraw.Table(InkCodec.tableOf(obj.payloadJson) ?: TablePayload())
+            else -> null
+        }
+        entries[obj.id] = obj.payloadJson to decoded
+        return decoded
+    }
+
+    fun trim(activeIds: Set<String>) {
+        if (entries.size <= activeIds.size + 32) return
+        entries.keys.retainAll(activeIds)
+    }
+}
+
+/** Identity-compared snapshot input so snapshotFlow never runs deep equals over all objects. */
+private class CanvasRenderInput(
+    val viewport: IntSize,
+    val scale: Float,
+    val offset: Offset,
+    val objects: List<CanvasObject>,
+    val assetsVersion: Int,
+) {
+    override fun equals(other: Any?): Boolean = this === other
+    override fun hashCode(): Int = System.identityHashCode(this)
+}
+
+private fun pendingSuffix(objects: List<CanvasObject>, rendered: List<CanvasObject>): List<CanvasObject>? {
+    if (objects.size <= rendered.size) return emptyList()
+    for (i in rendered.indices) {
+        if (objects[i] !== rendered[i]) return null
+    }
+    return objects.subList(rendered.size, objects.size)
+}
+
+private fun DrawScope.drawScreenObject(
+    obj: CanvasObject,
+    ddx: Float,
+    ddy: Float,
+    sc: Float,
+    off: Offset,
+    drawCache: CanvasDrawCache,
+    assets: AssetStore,
+    stickyPaint: android.graphics.Paint,
+    bodyPaint: android.graphics.Paint,
+) {
+    fun sx(wx: Float): Float = wx * sc + off.x
+    fun sy(wy: Float): Float = wy * sc + off.y
+    when (obj.kind) {
+        ObjectKind.STROKE -> {
+            val sp = (drawCache.get(obj) as? CachedDraw.Stroke)?.payload ?: return
+            if (sp.points.isEmpty()) return
+            val col = Color(sp.color.toInt())
+            val sw = (sp.width * sc).coerceAtLeast(1f)
+            if (sp.points.size == 1) {
+                val p = sp.points[0]
+                drawCircle(col, radius = sw / 2f, center = Offset(sx(p.x + ddx), sy(p.y + ddy)))
+            } else {
+                val path = Path()
+                val p0 = sp.points[0]
+                path.moveTo(sx(p0.x + ddx), sy(p0.y + ddy))
+                for (i in 1 until sp.points.size) {
+                    val p = sp.points[i]
+                    path.lineTo(sx(p.x + ddx), sy(p.y + ddy))
+                }
+                drawPath(path, col, style = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round))
+            }
+        }
+        ObjectKind.SHAPE -> {
+            val sp = (drawCache.get(obj) as? CachedDraw.Shape)?.payload ?: ShapePayload()
+            val r = obj.rect ?: RectI()
+            drawShape(
+                canvas = drawContext.canvas.nativeCanvas,
+                sp = sp,
+                left = sx(r.x + ddx),
+                top = sy(r.y + ddy),
+                w = r.w * sc,
+                h = r.h * sc,
+                scale = sc,
+            )
+        }
+        ObjectKind.STICKY -> {
+            val sp = (drawCache.get(obj) as? CachedDraw.Sticky)?.payload ?: StickyPayload()
+            val r = obj.rect ?: RectI(0, 0, 320, 200)
+            val tl = Offset(sx(r.x + ddx), sy(r.y + ddy))
+            val sz = Size(r.w * sc, r.h * sc)
+            val corner = CornerRadius(10f * sc, 10f * sc)
+            drawRoundRect(Color(sp.color.toInt()), topLeft = tl, size = sz, cornerRadius = corner)
+            drawRoundRect(Color(0x33000000), topLeft = tl, size = sz, cornerRadius = corner, style = Stroke(1.5f))
+            val paint = stickyPaint
+            paint.color = sp.textColor.toInt()
+            paint.textSize = 24f * sc
+            paint.isUnderlineText = false
+            paint.typeface = android.graphics.Typeface.DEFAULT
+            drawWrappedText(
+                canvas = drawContext.canvas.nativeCanvas,
+                text = sp.text,
+                x = tl.x + 16f * sc,
+                y = tl.y + 16f * sc + 24f * sc,
+                paint = paint,
+                maxWidth = (sz.width - 32f * sc).coerceAtLeast(10f),
+                lineHeight = 30f * sc,
+            )
+        }
+        ObjectKind.TEXT -> {
+            val r = obj.rect ?: RectI()
+            val cached = drawCache.get(obj) as? CachedDraw.Text
+            val lp = cached?.list
+            if (lp != null) {
+                drawList(
+                    canvas = drawContext.canvas.nativeCanvas,
+                    lp = lp,
+                    left = sx(r.x + ddx),
+                    top = sy(r.y + ddy),
+                    widthUnits = r.w.toFloat(),
+                    scale = sc,
+                )
+            } else {
+                val sp = cached?.payload ?: TextPayload()
+                val paint = bodyPaint
+                configureTextPaint(paint, sp, sp.fontSize * sc)
+                drawWrappedText(
+                    canvas = drawContext.canvas.nativeCanvas,
+                    text = sp.text,
+                    x = sx(r.x + ddx) + 4f * sc,
+                    y = sy(r.y + ddy) + sp.fontSize * sc,
+                    paint = paint,
+                    maxWidth = maxOf(r.w.toFloat() * sc, 300f * sc),
+                    lineHeight = sp.fontSize * 1.35f * sc,
+                    highlightColor = highlightColorOf(sp),
+                )
+            }
+        }
+        ObjectKind.TABLE -> {
+            val r = obj.rect ?: RectI()
+            val tp = (drawCache.get(obj) as? CachedDraw.Table)?.payload ?: TablePayload()
+            drawTable(
+                canvas = drawContext.canvas.nativeCanvas,
+                raw = tp,
+                left = sx(r.x + ddx),
+                top = sy(r.y + ddy),
+                scale = sc,
+            )
+        }
+        ObjectKind.IMAGE -> {
+            val r = obj.rect ?: RectI()
+            val bmp = obj.asset?.sha256?.let { assets.peek(it) }
+            val dstOffset = IntOffset(sx(r.x + ddx).roundToInt(), sy(r.y + ddy).roundToInt())
+            val dstSize = IntSize((r.w * sc).roundToInt().coerceAtLeast(1), (r.h * sc).roundToInt().coerceAtLeast(1))
+            if (bmp != null) {
+                drawImage(image = bmp.asImageBitmap(), dstOffset = dstOffset, dstSize = dstSize)
+            } else {
+                drawRect(Color(0xFFD6EDE4), topLeft = Offset(dstOffset.x.toFloat(), dstOffset.y.toFloat()), size = Size(dstSize.width.toFloat(), dstSize.height.toFloat()))
+                drawRect(Color(0xFF1F6A58), topLeft = Offset(dstOffset.x.toFloat(), dstOffset.y.toFloat()), size = Size(dstSize.width.toFloat(), dstSize.height.toFloat()), style = Stroke(2f))
+            }
+        }
+        else -> {
+            val r = obj.rect ?: return
+            drawRect(Color(0x22000000), topLeft = Offset(sx(r.x + ddx), sy(r.y + ddy)), size = Size(r.w * sc, r.h * sc), style = Stroke(2f))
+        }
+    }
+}
+
+private fun DrawScope.drawObjectSelection(obj: CanvasObject, ddx: Float, ddy: Float, sc: Float, off: Offset) {
+    val r = obj.rect ?: return
+    val left = r.x * sc + off.x + ddx * sc
+    val top = r.y * sc + off.y + ddy * sc
+    drawRect(
+        color = Color(0xFF1F6A58),
+        topLeft = Offset(left - 4f, top - 4f),
+        size = Size(r.w * sc + 8f, r.h * sc + 8f),
+        style = Stroke(width = 2f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 6f), 0f)),
+    )
+}
+
 private fun centroid(points: List<Offset>): Offset {
     var x = 0f
     var y = 0f
@@ -231,8 +441,54 @@ fun CanvasView(
     val onMoveObjectState = rememberUpdatedState(onMoveObject)
     val onSelectState = rememberUpdatedState(onSelect)
     val livePoints = remember { mutableStateListOf<InkPoint>() }
+    val drawCache = remember(page.id) { CanvasDrawCache() }
+    val stickyPaint = remember { android.graphics.Paint().apply { isAntiAlias = true } }
+    val bodyPaint = remember { android.graphics.Paint().apply { isAntiAlias = true } }
+    val hintPaint = remember {
+        android.graphics.Paint().apply {
+            isAntiAlias = true
+            textAlign = android.graphics.Paint.Align.CENTER
+        }
+    }
     var liveShape by remember { mutableStateOf<LiveShape?>(null) }
     var dragPreview by remember { mutableStateOf<DragPreview?>(null) }
+    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+    val bitmapLayer = remember(page.id) { CanvasBitmapLayer(assets) }
+    DisposableEffect(page.id) {
+        onDispose { bitmapLayer.close() }
+    }
+    LaunchedEffect(page.id) {
+        var lastViewportSpec: Triple<IntSize, Float, Offset>? = null
+        snapshotFlow {
+            CanvasRenderInput(
+                viewport = viewportSize,
+                scale = transform.scale,
+                offset = transform.offset,
+                objects = objectsState.value,
+                assetsVersion = assets.version,
+            )
+        }.collectLatest { input ->
+            val sz = input.viewport
+            if (sz.width <= 0 || sz.height <= 0) return@collectLatest
+            val (worldRect, pxPerWorld) = CanvasBitmapLayer.viewportRenderSpec(
+                scale = input.scale,
+                offsetX = input.offset.x,
+                offsetY = input.offset.y,
+                viewportWidth = sz.width.toFloat(),
+                viewportHeight = sz.height.toFloat(),
+            )
+            if (bitmapLayer.tryAppend(input.objects, worldRect, pxPerWorld, input.assetsVersion)) {
+                return@collectLatest
+            }
+            val viewportSpec = Triple(input.viewport, input.scale, input.offset)
+            val viewportChanged = lastViewportSpec != viewportSpec
+            lastViewportSpec = viewportSpec
+            // Let pan/zoom gestures settle before spending CPU on a fresh high-res bitmap; edits
+            // (delete/update/image load) refresh immediately so the canvas never looks stale.
+            if (bitmapLayer.frame != null && viewportChanged) delay(140)
+            bitmapLayer.requestFull(input.objects, worldRect, pxPerWorld, input.assetsVersion, this)
+        }
+    }
     val density = LocalDensity.current
     val fitPaddingPx = remember(density) { with(density) { 12.dp.toPx() } }
 
@@ -252,6 +508,7 @@ fun CanvasView(
             .clipToBounds()
             .background(Color(0xFFEFE8D4))
             .onSizeChanged { size ->
+                viewportSize = size
                 transform.attachViewport(size.width.toFloat(), size.height.toFloat(), fitPaddingPx)
             }
             .pointerInput(page.id, tool) {
@@ -410,6 +667,9 @@ fun CanvasView(
         Canvas(modifier = Modifier.fillMaxSize()) {
             val assetTick = assets.version // subscribe to bitmap cache updates
             val objects = objectsState.value
+            if (drawCache.size > objects.size + 32) {
+                drawCache.trim(objects.mapTo(HashSet()) { it.id })
+            }
             val sc = transform.scale
             val off = transform.offset
             transform.syncViewportSize(size.width, size.height)
@@ -465,134 +725,40 @@ fun CanvasView(
             }
 
             val drag = dragPreview
-            for (obj in objects) {
-                val dragging = drag != null && drag.objId == obj.id
+            val frame = bitmapLayer.frame
+            if (frame != null && drag == null) {
+                val dstLeft = frame.worldRect.left * sc + off.x
+                val dstTop = frame.worldRect.top * sc + off.y
+                val dstW = frame.worldRect.width * sc
+                val dstH = frame.worldRect.height * sc
+                drawImage(
+                    image = frame.image,
+                    srcOffset = IntOffset.Zero,
+                    srcSize = IntSize(frame.bitmap.width, frame.bitmap.height),
+                    dstOffset = IntOffset(dstLeft.roundToInt(), dstTop.roundToInt()),
+                    dstSize = IntSize(dstW.roundToInt().coerceAtLeast(1), dstH.roundToInt().coerceAtLeast(1)),
+                )
+                val pending = pendingSuffix(objects, frame.objects)
+                if (pending != null) {
+                    for (obj in pending) {
+                        drawScreenObject(obj, 0f, 0f, sc, off, drawCache, assets, stickyPaint, bodyPaint)
+                    }
+                }
+            } else {
+                for (obj in objects) {
+                    val dragging = drag != null && drag.objId == obj.id
+                    val ddx = if (dragging) drag!!.dx else 0f
+                    val ddy = if (dragging) drag!!.dy else 0f
+                    drawScreenObject(obj, ddx, ddy, sc, off, drawCache, assets, stickyPaint, bodyPaint)
+                }
+            }
+
+            val selected = selectedObjectId?.let { id -> objects.firstOrNull { it.id == id } }
+            if (selected != null) {
+                val dragging = drag != null && drag.objId == selected.id
                 val ddx = if (dragging) drag!!.dx else 0f
                 val ddy = if (dragging) drag!!.dy else 0f
-                when (obj.kind) {
-                    ObjectKind.STROKE -> {
-                        val sp = InkCodec.strokeOf(obj.payloadJson) ?: continue
-                        if (sp.points.isEmpty()) continue
-                        val col = Color(sp.color.toInt())
-                        val sw = (sp.width * sc).coerceAtLeast(1f)
-                        if (sp.points.size == 1) {
-                            val p = sp.points[0]
-                            drawCircle(col, radius = sw / 2f, center = Offset(sx(p.x + ddx), sy(p.y + ddy)))
-                        } else {
-                            val path = Path()
-                            val p0 = sp.points[0]
-                            path.moveTo(sx(p0.x + ddx), sy(p0.y + ddy))
-                            for (i in 1 until sp.points.size) {
-                                val p = sp.points[i]
-                                path.lineTo(sx(p.x + ddx), sy(p.y + ddy))
-                            }
-                            drawPath(path, col, style = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round))
-                        }
-                    }
-                    ObjectKind.SHAPE -> {
-                        val sp = InkCodec.shapeOf(obj.payloadJson) ?: ShapePayload()
-                        val r = obj.rect ?: RectI()
-                        drawShape(
-                            canvas = drawContext.canvas.nativeCanvas,
-                            sp = sp,
-                            left = sx(r.x + ddx),
-                            top = sy(r.y + ddy),
-                            w = r.w * sc,
-                            h = r.h * sc,
-                            scale = sc,
-                        )
-                    }
-                    ObjectKind.STICKY -> {
-                        val sp = InkCodec.stickyOf(obj.payloadJson) ?: StickyPayload()
-                        val r = obj.rect ?: RectI(0, 0, 320, 200)
-                        val tl = Offset(sx(r.x + ddx), sy(r.y + ddy))
-                        val sz = Size(r.w * sc, r.h * sc)
-                        val corner = CornerRadius(10f * sc, 10f * sc)
-                        drawRoundRect(Color(sp.color.toInt()), topLeft = tl, size = sz, cornerRadius = corner)
-                        drawRoundRect(Color(0x33000000), topLeft = tl, size = sz, cornerRadius = corner, style = Stroke(1.5f))
-                        val paint = android.graphics.Paint().apply {
-                            isAntiAlias = true
-                            setColor(sp.textColor.toInt())
-                            textSize = 24f * sc
-                        }
-                        drawWrappedText(
-                            canvas = drawContext.canvas.nativeCanvas,
-                            text = sp.text,
-                            x = tl.x + 16f * sc,
-                            y = tl.y + 16f * sc + 24f * sc,
-                            paint = paint,
-                            maxWidth = (sz.width - 32f * sc).coerceAtLeast(10f),
-                            lineHeight = 30f * sc,
-                        )
-                    }
-                    ObjectKind.TEXT -> {
-                        val r = obj.rect ?: RectI()
-                        val lp = InkCodec.listOf(obj.payloadJson)
-                        if (lp != null) {
-                            drawList(
-                                canvas = drawContext.canvas.nativeCanvas,
-                                lp = lp,
-                                left = sx(r.x + ddx),
-                                top = sy(r.y + ddy),
-                                widthUnits = r.w.toFloat(),
-                                scale = sc,
-                            )
-                        } else {
-                            val sp = InkCodec.textOf(obj.payloadJson) ?: TextPayload()
-                            val paint = android.graphics.Paint()
-                            configureTextPaint(paint, sp, sp.fontSize * sc)
-                            drawWrappedText(
-                                canvas = drawContext.canvas.nativeCanvas,
-                                text = sp.text,
-                                x = sx(r.x + ddx) + 4f * sc,
-                                y = sy(r.y + ddy) + sp.fontSize * sc,
-                                paint = paint,
-                                maxWidth = maxOf(r.w.toFloat() * sc, 300f * sc),
-                                lineHeight = sp.fontSize * 1.35f * sc,
-                                highlightColor = highlightColorOf(sp),
-                            )
-                        }
-                    }
-                    ObjectKind.TABLE -> {
-                        val r = obj.rect ?: RectI()
-                        val tp = InkCodec.tableOf(obj.payloadJson) ?: TablePayload()
-                        drawTable(
-                            canvas = drawContext.canvas.nativeCanvas,
-                            raw = tp,
-                            left = sx(r.x + ddx),
-                            top = sy(r.y + ddy),
-                            scale = sc,
-                        )
-                    }
-                    ObjectKind.IMAGE -> {
-                        val r = obj.rect ?: RectI()
-                        val bmp = obj.asset?.sha256?.let { assets.peek(it) }
-                        val dstOffset = IntOffset(sx(r.x + ddx).roundToInt(), sy(r.y + ddy).roundToInt())
-                        val dstSize = IntSize((r.w * sc).roundToInt().coerceAtLeast(1), (r.h * sc).roundToInt().coerceAtLeast(1))
-                        if (bmp != null) {
-                            drawImage(image = bmp.asImageBitmap(), dstOffset = dstOffset, dstSize = dstSize)
-                        } else {
-                            drawRect(Color(0xFFD6EDE4), topLeft = Offset(dstOffset.x.toFloat(), dstOffset.y.toFloat()), size = Size(dstSize.width.toFloat(), dstSize.height.toFloat()))
-                            drawRect(Color(0xFF1F6A58), topLeft = Offset(dstOffset.x.toFloat(), dstOffset.y.toFloat()), size = Size(dstSize.width.toFloat(), dstSize.height.toFloat()), style = Stroke(2f))
-                        }
-                    }
-                    else -> {
-                        val r = obj.rect ?: continue
-                        drawRect(Color(0x22000000), topLeft = Offset(sx(r.x + ddx), sy(r.y + ddy)), size = Size(r.w * sc, r.h * sc), style = Stroke(2f))
-                    }
-                }
-
-                if (obj.id == selectedObjectId) {
-                    val r = obj.rect
-                    if (r != null) {
-                        drawRect(
-                            color = Color(0xFF1F6A58),
-                            topLeft = Offset(sx(r.x + ddx) - 4f, sy(r.y + ddy) - 4f),
-                            size = Size(r.w * sc + 8f, r.h * sc + 8f),
-                            style = Stroke(width = 2f, pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 6f), 0f)),
-                        )
-                    }
-                }
+                drawObjectSelection(selected, ddx, ddy, sc, off)
             }
 
             // Live stroke preview
@@ -635,12 +801,9 @@ fun CanvasView(
             }
 
             if (objects.isEmpty() && bgSha.isNullOrBlank() && livePoints.isEmpty() && liveShape == null) {
-                val paint = android.graphics.Paint().apply {
-                    isAntiAlias = true
-                    setColor(0xFF8A7F6F.toInt())
-                    textAlign = android.graphics.Paint.Align.CENTER
-                    textSize = 30f
-                }
+                val paint = hintPaint
+                paint.color = 0xFF8A7F6F.toInt()
+                paint.textSize = 30f
                 drawContext.canvas.nativeCanvas.drawText(
                     "One finger draws - two fingers pan and zoom",
                     size.width / 2f,

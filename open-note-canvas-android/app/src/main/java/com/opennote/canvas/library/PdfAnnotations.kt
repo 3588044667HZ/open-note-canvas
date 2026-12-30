@@ -71,6 +71,22 @@ object PdfAnnotationDefaults {
     fun isValidId(id: String): Boolean = idRegex.matches(id)
 }
 
+/** Stroke widths for ink/underline/strikeout annotations (PDF points). */
+object PdfStrokeWidths {
+    val PRESETS: List<Float> = listOf(1.5f, 2.5f, 4.0f, 6.0f)
+    const val MIN = 1.0f
+    const val MAX = 8.0f
+    const val DEFAULT = PdfAnnotationDefaults.WIDTH.toFloat()
+
+    fun clamp(value: Float): Float = if (!value.isFinite()) DEFAULT else value.coerceIn(MIN, MAX)
+
+    fun label(value: Float): String {
+        val clean = clamp(value)
+        return if (clean == clean.toInt().toFloat()) clean.toInt().toString()
+        else String.format(Locale.US, "%.1f", clean)
+    }
+}
+
 /** Normalized page rect: origin top-left, x right, y down, all coordinates in 0..1. */
 data class NormRect(
     val x0: Float,

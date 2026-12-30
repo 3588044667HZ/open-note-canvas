@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -42,6 +43,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
@@ -75,6 +78,10 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -110,6 +117,7 @@ import com.opennote.canvas.library.PdfPanelTab
 import com.opennote.canvas.library.PdfReaderState
 import com.opennote.canvas.library.PdfReaderTool
 import com.opennote.canvas.library.PdfReaderUiState
+import com.opennote.canvas.library.PdfStrokeWidths
 import com.opennote.canvas.library.PdfViewport
 import com.opennote.canvas.library.PdfZoom
 import com.opennote.canvas.library.TextLayerStatus
@@ -118,6 +126,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -171,11 +180,25 @@ fun PdfAnnotationReaderOverlay(
     var notePoint by remember(file.id) { mutableStateOf<NormPoint?>(null) }
     var editingNote by remember(file.id) { mutableStateOf<LibraryAnnotation?>(null) }
     var confirmClear by remember { mutableStateOf(false) }
+    var widthPaletteExpanded by rememberSaveable(file.id) { mutableStateOf(true) }
+    var hintText by remember(file.id) { mutableStateOf<String?>(null) }
+    val readerReady = !ui.loading && ui.error == null && ui.pageCount > 0
+    val readerBusy = ui.annotationOpBusy || ui.savingCount > 0 || ui.deletingIds.isNotEmpty() ||
+        ui.clearing || ui.bookmarkBusy
     LaunchedEffect(ui.pageEditNotice) {
         if (ui.pageEditNotice != null) {
             delay(4000L)
             reader.clearPageEditNotice()
         }
+    }
+    LaunchedEffect(ui.tool, ui.zoom, ui.textLayerStatus, ui.loading, ui.error, fullscreen) {
+        if (ui.loading || ui.error != null || fullscreen) {
+            hintText = null
+            return@LaunchedEffect
+        }
+        hintText = toolHint(ui)
+        delay(2200L)
+        hintText = null
     }
     val outlineEntries = remember(ui.outline) {
         PdfOutline.flatten(ui.outline, emptySet()).map { row ->
@@ -215,7 +238,7 @@ fun PdfAnnotationReaderOverlay(
                         .fillMaxSize()
                         .then(
                             if (PdfFullscreen.topBarVisible(fullscreen)) {
-                                Modifier.statusBarsPadding().navigationBarsPadding()
+                                Modifier.navigationBarsPadding()
                             } else {
                                 Modifier
                             },
@@ -236,8 +259,25 @@ fun PdfAnnotationReaderOverlay(
                                 outlineOpen = false
                                 editPagesOpen = true
                             },
+                            onPages = {
+                                reader.setPanelTab(PdfPanelTab.PAGES)
+                                reader.setPanelOpen(true)
+                            },
+                            onAnnotations = {
+                                reader.setPanelTab(PdfPanelTab.ANNOTATIONS)
+                                reader.setPanelOpen(true)
+                            },
                         )
-                        if (ui.exporting) {
+                        val historyEnabled = readerReady && !ui.shaMismatch && ui.annotationsLoaded &&
+                            !ui.annotationsLoading && ui.annotationsError == null && !readerBusy
+                        ReaderToolBar(
+                            reader = reader,
+                            ui = ui,
+                            ready = readerReady,
+                            undoEnabled = historyEnabled && ui.canUndo,
+                            redoEnabled = historyEnabled && ui.canRedo,
+                        )
+                        if (ui.exporting || readerBusy) {
                             LinearProgressIndicator(Modifier.fillMaxWidth())
                         }
                         ui.pageEditNotice?.let { msg ->
@@ -266,33 +306,75 @@ fun PdfAnnotationReaderOverlay(
                             )
                         }
                     }
-                    when {
-                        ui.loading -> CloudLoadingBox(
-                            modifier = Modifier.weight(1f).fillMaxWidth(),
-                            hint = loadingHint(ui),
-                        )
-                        ui.error != null -> CloudErrorBox(
-                            modifier = Modifier.weight(1f).fillMaxWidth(),
-                            message = ui.error!!,
-                        ) { reader.start() }
-                        else -> PdfPageArea(
-                            reader = reader,
-                            modifier = Modifier.weight(1f).fillMaxWidth(),
-                            fullscreen = fullscreen,
-                            onTapForNote = { notePoint = it },
-                        )
-                    }
-                    if (PdfFullscreen.hintVisible(fullscreen)) {
-                        Text(
-                            text = toolHint(ui),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 3.dp),
-                        )
+                    Box(Modifier.weight(1f).fillMaxWidth()) {
+                        when {
+                            ui.loading -> CloudLoadingBox(
+                                modifier = Modifier.fillMaxSize(),
+                                hint = loadingHint(ui),
+                            )
+                            ui.error != null -> CloudErrorBox(
+                                modifier = Modifier.fillMaxSize(),
+                                message = ui.error!!,
+                            ) { reader.start() }
+                            else -> PdfPageArea(
+                                reader = reader,
+                                modifier = Modifier.fillMaxSize(),
+                                fullscreen = fullscreen,
+                                onTapForNote = { notePoint = it },
+                            )
+                        }
+                        if (!fullscreen && readerReady) {
+                            PdfPageNavigatorPill(
+                                ui = ui,
+                                ready = readerReady,
+                                onPrev = { reader.previousPage() },
+                                onNext = { reader.nextPage() },
+                                onPages = {
+                                    reader.setPanelTab(PdfPanelTab.PAGES)
+                                    reader.setPanelOpen(true)
+                                },
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(10.dp),
+                            )
+                            Text(
+                                text = "${ui.pageIndex + 1} of ${ui.pageCount}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                                modifier = Modifier
+                                    .align(Alignment.BottomStart)
+                                    .padding(start = 14.dp, bottom = 12.dp),
+                            )
+                            if (ui.tool != PdfReaderTool.PAN) {
+                                PdfWidthPalette(
+                                    ui = ui,
+                                    expanded = widthPaletteExpanded,
+                                    onToggle = { widthPaletteExpanded = !widthPaletteExpanded },
+                                    onSelect = { width -> reader.setStrokeWidth(width) },
+                                    modifier = Modifier
+                                        .align(Alignment.CenterEnd)
+                                        .padding(end = 8.dp),
+                                )
+                            }
+                            PdfZoomPill(
+                                ui = ui,
+                                ready = readerReady,
+                                onZoomOut = { reader.zoomOut() },
+                                onZoomIn = { reader.zoomIn() },
+                                onReset = { reader.resetZoom() },
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(end = 10.dp, bottom = 10.dp),
+                            )
+                            hintText?.let { hint ->
+                                ReaderHintChip(
+                                    text = hint,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .padding(start = 16.dp, end = 16.dp, bottom = 52.dp),
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -417,246 +499,7 @@ private fun toolHint(ui: PdfReaderUiState): String = when {
     else -> "Strikeout: drag a box across text"
 }
 
-// ---------- top bar ----------
-
-@Composable
-private fun ReaderTopBar(
-    reader: PdfReaderState,
-    ui: PdfReaderUiState,
-    onClose: () -> Unit,
-    onDownload: () -> Unit,
-    onOpenAsCanvasNote: (() -> Unit)? = null,
-    pdfImporting: Boolean = false,
-    onFullscreen: () -> Unit = {},
-    onOutline: () -> Unit = {},
-    onEdit: () -> Unit = {},
-) {
-    val file = reader.file
-    val bookmarked = ui.annotations.any {
-        it.kind == AnnotationKinds.BOOKMARK && it.pageIndex == ui.pageIndex
-    }
-    val ready = !ui.loading && ui.error == null && ui.pageCount > 0
-    val bookmarkEnabled = ready && !ui.bookmarkBusy && !ui.shaMismatch &&
-        ui.annotationsLoaded && !ui.annotationsLoading
-    val busy = ui.annotationOpBusy || ui.savingCount > 0 || ui.deletingIds.isNotEmpty() ||
-        ui.clearing || ui.bookmarkBusy
-    val historyEnabled = ready && !ui.shaMismatch && ui.annotationsLoaded && !ui.annotationsLoading &&
-        ui.annotationsError == null && !busy
-    val undoEnabled = historyEnabled && ui.canUndo
-    val redoEnabled = historyEnabled && ui.canRedo
-
-    Surface(tonalElevation = 2.dp) {
-        Column(Modifier.fillMaxWidth()) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TextButton(
-                    onClick = onClose,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                    modifier = Modifier.height(34.dp),
-                ) { Text("Close", fontSize = 12.sp) }
-                Text(
-                    text = file.name,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
-                )
-                TextButton(
-                    onClick = onFullscreen,
-                    contentPadding = PaddingValues(horizontal = 5.dp, vertical = 0.dp),
-                    modifier = Modifier.height(34.dp),
-                ) { Text("Fullscreen", fontSize = 11.sp, maxLines = 1) }
-                TextButton(
-                    onClick = { reader.exportAnnotatedPdf() },
-                    enabled = ready && !ui.exporting,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                    modifier = Modifier.height(34.dp),
-                ) { Text(if (ui.exporting) "Exporting…" else "Export PDF", fontSize = 11.sp, maxLines = 1) }
-                if (onOpenAsCanvasNote != null) {
-                    TextButton(
-                        onClick = onOpenAsCanvasNote,
-                        enabled = ready && !pdfImporting,
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                        modifier = Modifier.height(34.dp),
-                    ) { Text(if (pdfImporting) "Importing…" else "Open as note", fontSize = 11.sp, maxLines = 1) }
-                }
-                TextButton(
-                    onClick = onDownload,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                    modifier = Modifier.height(34.dp),
-                ) { Text("Download", fontSize = 12.sp) }
-            }
-
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TextButton(
-                    onClick = { reader.previousPage() },
-                    enabled = ready && ui.pageIndex > 0,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                    modifier = Modifier.height(34.dp),
-                ) { Text("Prev", fontSize = 12.sp) }
-                Text(
-                    text = "${if (ui.pageCount > 0) ui.pageIndex + 1 else 0} / ${ui.pageCount.coerceAtLeast(1)}",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                TextButton(
-                    onClick = { reader.nextPage() },
-                    enabled = ready && ui.pageIndex < ui.pageCount - 1,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                    modifier = Modifier.height(34.dp),
-                ) { Text("Next", fontSize = 12.sp) }
-                TextButton(
-                    onClick = onOutline,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                    modifier = Modifier.height(34.dp),
-                ) {
-                    BiIcon(Bi.LIST_NESTED, contentDescription = "Outline", size = 15.sp)
-                    Text("Outline", fontSize = 12.sp, maxLines = 1)
-                }
-                TextButton(
-                    onClick = onEdit,
-                    enabled = ready && reader.sourcePdfFile() != null && !ui.exporting,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                    modifier = Modifier.height(34.dp),
-                ) {
-                    BiIcon(Bi.PENCIL_SQUARE, contentDescription = "Edit pages", size = 14.sp)
-                    Spacer(Modifier.width(3.dp))
-                    Text("Edit", fontSize = 12.sp, maxLines = 1)
-                }
-                Spacer(Modifier.width(6.dp))
-                TextButton(
-                    onClick = { reader.zoomOut() },
-                    enabled = ready && ui.zoom > PdfZoom.MIN + 1e-4f,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                    modifier = Modifier.height(34.dp),
-                ) { Text("−", fontSize = 16.sp) }
-                Text(
-                    text = "${PdfZoom.percent(ui.zoom)}%",
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                TextButton(
-                    onClick = { reader.zoomIn() },
-                    enabled = ready && ui.zoom < PdfZoom.MAX - 1e-4f,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                    modifier = Modifier.height(34.dp),
-                ) { Text("+", fontSize = 16.sp) }
-                TextButton(
-                    onClick = { reader.resetZoom() },
-                    enabled = ready && (ui.zoom > PdfZoom.MIN + 1e-4f || ui.panX != 0f || ui.panY != 0f),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                    modifier = Modifier.height(34.dp),
-                ) { Text("Fit", fontSize = 12.sp) }
-                Spacer(Modifier.width(6.dp))
-                TextButton(
-                    onClick = { reader.toggleBookmark(ui.pageIndex) },
-                    enabled = bookmarkEnabled,
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                    modifier = Modifier.height(34.dp),
-                ) {
-                    val color = if (bookmarked) Color(0xFFF9A825) else MaterialTheme.colorScheme.primary
-                    Text(
-                        text = if (bookmarked) "★ Bookmark" else "☆ Bookmark",
-                        fontSize = 12.sp,
-                        color = if (bookmarkEnabled) color else color.copy(alpha = 0.5f),
-                    )
-                }
-                TextButton(
-                    onClick = { reader.setPanelOpen(!ui.panelOpen) },
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                    modifier = Modifier.height(34.dp),
-                ) { Text("Panels (${ui.annotations.size})", fontSize = 12.sp, maxLines = 1) }
-            }
-
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                TextButton(
-                    onClick = { reader.undo() },
-                    enabled = undoEnabled,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                    modifier = Modifier.height(32.dp),
-                ) { Text("Undo", fontSize = 12.sp, maxLines = 1) }
-                TextButton(
-                    onClick = { reader.redo() },
-                    enabled = redoEnabled,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                    modifier = Modifier.height(32.dp),
-                ) { Text("Redo", fontSize = 12.sp, maxLines = 1) }
-                for (tool in PdfReaderTool.entries) {
-                    if (ui.tool == tool) {
-                        FilledTonalButton(
-                            onClick = { reader.setTool(tool) },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                            modifier = Modifier.height(32.dp),
-                        ) { Text(tool.label, fontSize = 12.sp, maxLines = 1) }
-                    } else {
-                        TextButton(
-                            onClick = { reader.setTool(tool) },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                            modifier = Modifier.height(32.dp),
-                        ) { Text(tool.label, fontSize = 12.sp, maxLines = 1) }
-                    }
-                }
-            }
-
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    text = "Color",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                for (hex in PdfAnnotationPalette.COLORS) {
-                    val selected = ui.color.equals(hex, ignoreCase = true)
-                    Box(
-                        Modifier
-                            .size(26.dp)
-                            .clip(CircleShape)
-                            .background(Color(PdfAnnotationPalette.parseColor(hex)))
-                            .border(
-                                width = if (selected) 2.5.dp else 1.dp,
-                                color = if (selected) MaterialTheme.colorScheme.primary else Color(0xFFB0BEC5),
-                                shape = CircleShape,
-                            )
-                            .clickable { reader.setColor(hex) },
-                    )
-                }
-                Spacer(Modifier.weight(1f))
-                if (ui.exporting) {
-                    Text(
-                        text = "Exporting PDF...",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                } else if (busy) {
-                    Text(
-                        text = "Saving...",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                }
-            }
-        }
-    }
-}
+// ---------- notices ----------
 
 @Composable
 private fun NoticeBanner(
@@ -702,37 +545,45 @@ private fun ReaderFullscreenControls(
     onOutline: () -> Unit = {},
 ) {
     val ready = !ui.loading && ui.error == null && ui.pageCount > 0
-    val controlColors = ButtonDefaults.textButtonColors(
-        contentColor = Color.White,
-        disabledContentColor = Color.White.copy(alpha = 0.38f),
-    )
-    // Layout-only overlay: only the two compact Surface bars (and their buttons) take touches, so
-    // the rest of the page keeps receiving pan gestures underneath.
+    // Layout-only overlay: only the compact floating pills take touches, so the rest of the page
+    // keeps receiving pan gestures underneath.
     Box(Modifier.fillMaxSize()) {
         Surface(
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .statusBarsPadding()
-                .padding(8.dp),
-            shape = RoundedCornerShape(20.dp),
+                .padding(10.dp),
+            shape = RoundedCornerShape(50),
             color = ReaderFullscreenControlBackground,
             contentColor = Color.White,
             tonalElevation = 0.dp,
             shadowElevation = 2.dp,
         ) {
-            TextButton(
-                onClick = onExitFullscreen,
-                colors = controlColors,
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                modifier = Modifier.height(36.dp),
-            ) { Text("Exit fullscreen", fontSize = 12.sp, maxLines = 1) }
+            Row(
+                modifier = Modifier.height(38.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ReaderOverlayIconButton(
+                    icon = Bi.FULLSCREEN_EXIT,
+                    description = "Exit fullscreen",
+                    enabled = true,
+                    onClick = onExitFullscreen,
+                    sizeDp = 38,
+                )
+                Text(
+                    text = "Reading mode",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(start = 2.dp, end = 10.dp),
+                )
+            }
         }
         Surface(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            shape = RoundedCornerShape(22.dp),
+                .padding(horizontal = 12.dp, vertical = 12.dp),
+            shape = RoundedCornerShape(50),
             color = ReaderFullscreenControlBackground,
             contentColor = Color.White,
             tonalElevation = 0.dp,
@@ -740,15 +591,15 @@ private fun ReaderFullscreenControls(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.padding(horizontal = 4.dp),
+                modifier = Modifier.height(42.dp).padding(horizontal = 4.dp),
             ) {
-                TextButton(
-                    onClick = { reader.previousPage() },
+                ReaderOverlayIconButton(
+                    icon = Bi.CHEVRON_LEFT,
+                    description = "Previous page",
                     enabled = ready && ui.pageIndex > 0,
-                    colors = controlColors,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                    modifier = Modifier.height(40.dp),
-                ) { Text("Prev", fontSize = 13.sp, maxLines = 1) }
+                    onClick = { reader.previousPage() },
+                    sizeDp = 36,
+                )
                 Text(
                     text = "${if (ui.pageCount > 0) ui.pageIndex + 1 else 0} / ${ui.pageCount.coerceAtLeast(1)}",
                     style = MaterialTheme.typography.labelLarge,
@@ -756,23 +607,27 @@ private fun ReaderFullscreenControls(
                     color = Color.White,
                     modifier = Modifier.padding(horizontal = 6.dp),
                 )
-                TextButton(
-                    onClick = { reader.nextPage() },
+                ReaderOverlayIconButton(
+                    icon = Bi.CHEVRON_RIGHT,
+                    description = "Next page",
                     enabled = ready && ui.pageIndex < ui.pageCount - 1,
-                    colors = controlColors,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                    modifier = Modifier.height(40.dp),
-                ) { Text("Next", fontSize = 13.sp, maxLines = 1) }
-                TextButton(
+                    onClick = { reader.nextPage() },
+                    sizeDp = 36,
+                )
+                Box(
+                    modifier = Modifier
+                        .padding(horizontal = 4.dp)
+                        .width(1.dp)
+                        .height(20.dp)
+                        .background(Color.White.copy(alpha = 0.25f)),
+                )
+                ReaderOverlayIconButton(
+                    icon = Bi.LIST_NESTED,
+                    description = "Outline",
+                    enabled = true,
                     onClick = onOutline,
-                    colors = controlColors,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                    modifier = Modifier.height(40.dp),
-                ) {
-                    BiIcon(Bi.LIST_NESTED, contentDescription = "Outline", tint = Color.White, size = 16.sp)
-                    Spacer(Modifier.width(4.dp))
-                    Text("Outline", fontSize = 13.sp, maxLines = 1)
-                }
+                    sizeDp = 36,
+                )
             }
         }
     }
@@ -1086,7 +941,7 @@ private fun PageAnnotationCanvas(
         }
 
         if (livePen.size >= 2) {
-            val stroke = (PdfAnnotationDefaults.WIDTH.toFloat() * ptToPx).coerceAtLeast(1.5f)
+            val stroke = (ui.strokeWidth * ptToPx).coerceAtLeast(1.5f)
             val path = Path()
             path.moveTo(livePen[0].x * w, livePen[0].y * h)
             for (i in 1 until livePen.size) {

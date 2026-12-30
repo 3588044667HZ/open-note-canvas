@@ -91,6 +91,9 @@ VALUES (?, ?, ?, ?, ?, ?, ?);
 selectAllCanvases:
 SELECT id, title, order_key, rev_clock, rev_device, deleted FROM canvases ORDER BY order_key ASC, id ASC;
 
+selectActiveCanvasIds:
+SELECT id FROM canvases WHERE deleted = 0 ORDER BY order_key ASC, id ASC;
+
 selectCanvasById:
 SELECT id, title, order_key, rev_clock, rev_device, deleted FROM canvases WHERE id = ?;
 
@@ -200,3 +203,19 @@ SELECT client_op_id FROM applied_client_ops WHERE client_op_id = ?;
 
 selectAllAppliedClientOps:
 SELECT client_op_id FROM applied_client_ops;
+
+maxClockByCanvas:
+SELECT COALESCE(MAX(rev_clock), 0) FROM (
+    SELECT rev_clock FROM canvases WHERE id = :canvasId
+    UNION ALL
+    SELECT rev_clock FROM sections WHERE canvas_id = :canvasId
+    UNION ALL
+    SELECT pages.rev_clock AS rev_clock FROM pages
+        INNER JOIN sections ON pages.section_id = sections.id
+        WHERE sections.canvas_id = :canvasId
+    UNION ALL
+    SELECT blocks.rev_clock AS rev_clock FROM blocks
+        INNER JOIN pages ON blocks.page_id = pages.id
+        INNER JOIN sections ON pages.section_id = sections.id
+        WHERE sections.canvas_id = :canvasId
+);
