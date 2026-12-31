@@ -6,6 +6,9 @@ html, body {
   background: #EFE8D4;
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
+  overflow-x: hidden;
+  /* 排版在首次显示前一次性完成；禁用浏览器滚动锚定，避免 WebView 慢速拖动时自动回调位置 */
+  overflow-anchor: none;
 }
 
 body {

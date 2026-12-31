@@ -7,8 +7,6 @@
   var lastScale = 1;
   var resizeTimer = null;
   var lazyMode = false;
-  var lazyScrollScheduled = false;
-  var lazyObserver = null;
   var outlineTimer = null;
 
   function hideStatus() {
@@ -695,7 +693,6 @@
 
   var LAZY_BLOCK_THRESHOLD = 48;
   var LAZY_CHUNK_BLOCKS = 12;
-  var LAZY_MARGIN_PX = 900;
 
   function buildLazyChunks() {
     if (!contentEl) return 0;
@@ -746,53 +743,31 @@
     }
   }
 
-  function prepareLazyChunk(chunk) {
-    if (!chunk || chunk.dataset.docxChunkScale === String(lastScale)) return;
-    var sec = chunk.closest ? chunk.closest('section.docx') : null;
-    prepareChunk(chunk, sectionContentWidth(sec, 320), lastScale);
-  }
-
-  function observeLazyChunks() {
-    if (!lazyMode || lazyObserver || !window.IntersectionObserver) return;
-    try {
-      lazyObserver = new IntersectionObserver(function (entries) {
-        for (var i = 0; i < entries.length; i++) {
-          if (entries[i] && entries[i].isIntersecting) prepareLazyChunk(entries[i].target);
-        }
-      }, { root: null, rootMargin: LAZY_MARGIN_PX + 'px 0px', threshold: 0 });
-      var chunks = contentEl.querySelectorAll('.docx-lazy-chunk');
-      for (var j = 0; j < chunks.length; j++) lazyObserver.observe(chunks[j]);
-    } catch (e) {
-      lazyObserver = null;
-    }
-  }
-
-  function prepareVisibleChunks() {
-    if (!lazyMode) return;
+  // 一次性把所有惰性分块排版好并测量真实高度，再开启 content-visibility:auto。
+  // 这样滚动过程中不再修改 DOM/表格宽度/制表位，也不会因 420px 估算高度与真实高度
+  // 不一致触发滚动锚定跳动（慢速拖动时表现为抖动且滚动位置不动）。
+  function prepareAllLazyChunks() {
     var chunks = contentEl.querySelectorAll('.docx-lazy-chunk');
     if (!chunks.length) return;
-    var vh = window.innerHeight || document.documentElement.clientHeight || 800;
-    var scaleKey = String(lastScale);
-    for (var i = 0; i < chunks.length; i++) {
-      var chunk = chunks[i];
-      if (chunk.dataset.docxChunkScale === scaleKey) continue;
-      var rect = chunk.getBoundingClientRect();
-      if (rect.bottom < -LAZY_MARGIN_PX || rect.top > vh + LAZY_MARGIN_PX) continue;
-      prepareLazyChunk(chunk);
+    var i;
+    for (i = 0; i < chunks.length; i++) {
+      chunks[i].style.contentVisibility = 'visible';
     }
-  }
-
-  function scheduleLazyPrepare() {
-    if (!lazyMode || lazyScrollScheduled) return;
-    lazyScrollScheduled = true;
-    setTimeout(function () {
-      lazyScrollScheduled = false;
-      try {
-        prepareVisibleChunks();
-      } catch (e) {
-        /* ignore */
-      }
-    }, 40);
+    for (i = 0; i < chunks.length; i++) {
+      var chunk = chunks[i];
+      var sec = chunk.closest ? chunk.closest('section.docx') : null;
+      prepareChunk(chunk, sectionContentWidth(sec, 320), lastScale);
+    }
+    var scale = lastScale > 0 ? lastScale : 1;
+    var heights = [];
+    for (i = 0; i < chunks.length; i++) {
+      var h = chunks[i].getBoundingClientRect().height / scale;
+      heights.push(Math.max(1, Math.ceil(h)));
+    }
+    for (i = 0; i < chunks.length; i++) {
+      chunks[i].style.containIntrinsicSize = 'auto ' + heights[i] + 'px';
+      chunks[i].style.contentVisibility = '';
+    }
   }
 
   function applyLayout() {
@@ -841,12 +816,7 @@
     }
 
     if (lazyMode) {
-      // 先清空分块排版标记，再只处理视口附近的分块；其余分块由 content-visibility 跳过并按需准备
-      var lazyChunks = contentEl.querySelectorAll('.docx-lazy-chunk');
-      for (var c = 0; c < lazyChunks.length; c++) {
-        lazyChunks[c].dataset.docxChunkScale = '';
-      }
-      prepareVisibleChunks();
+      prepareAllLazyChunks();
     } else {
       for (var k = 0; k < sections.length; k++) {
         var s = sections[k];
@@ -908,7 +878,6 @@
       resizeTimer = null;
       try {
         applyLayout();
-        prepareVisibleChunks();
       } catch (e) {
         /* 布局重算失败不应遮挡已渲染内容 */
       }
@@ -932,6 +901,34 @@
     } else {
       outlineTimer = setTimeout(send, 80);
     }
+  }
+
+  function waitForImages(root, timeoutMs) {
+    var imgs = root ? root.querySelectorAll('img') : [];
+    if (!imgs.length) return Promise.resolve();
+    return new Promise(function (resolve) {
+      var remaining = imgs.length;
+      var done = false;
+      function finish() {
+        if (done) return;
+        done = true;
+        resolve();
+      }
+      function oneDone() {
+        remaining--;
+        if (remaining <= 0) finish();
+      }
+      for (var i = 0; i < imgs.length; i++) {
+        var img = imgs[i];
+        if (img.complete) {
+          oneDone();
+          continue;
+        }
+        img.addEventListener('load', oneDone, { once: true });
+        img.addEventListener('error', oneDone, { once: true });
+      }
+      setTimeout(finish, timeoutMs || 1500);
+    });
   }
 
   async function run() {
@@ -974,9 +971,14 @@
       } catch (e) {
         /* ignore */
       }
+      // 图片（docx-preview 以 data URL 内嵌）加载完成后再测量分块高度，避免滚动时图片撑高导致跳动
+      try {
+        await waitForImages(contentEl, 1500);
+      } catch (e) {
+        /* ignore */
+      }
 
       lazyMode = buildLazyChunks() > 0;
-      observeLazyChunks();
       applyLayout();
       hideStatus();
 
@@ -998,8 +1000,6 @@
   }
 
   window.addEventListener('resize', scheduleLayout);
-  window.addEventListener('scroll', scheduleLazyPrepare, { passive: true });
-  document.addEventListener('scroll', scheduleLazyPrepare, true);
   if (window.visualViewport && window.visualViewport.addEventListener) {
     window.visualViewport.addEventListener('resize', scheduleLayout);
   }
